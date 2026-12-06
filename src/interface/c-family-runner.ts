@@ -30,6 +30,7 @@ export interface CFamilyRequest {
   ruleConfigFile?: string
   astBackend?: 'tree-sitter' | 'clang'
   dumpAllCG?: boolean
+  callgraphOnly?: boolean
 }
 
 interface CFamilyRunState {
@@ -39,9 +40,24 @@ interface CFamilyRunState {
   results: any[]
   graphs: any[]
   entryPointCount: number
+  phaseTimings: {
+    preprocessMs: number
+    uastConversionMs: number
+    callgraphBuildMs: number
+    workerWallMs: number
+    totalMs: number
+    precompileUnitTotals: Record<string, number>
+    uastConversionUnitTotals: Record<string, number>
+  }
 }
 
 type DomainSymbolIndex = ReturnType<typeof buildSymbolIndex>
+
+function addTimingTotals(target: Record<string, number>, timings: object | undefined): void {
+  for (const [name, value] of Object.entries(timings || {})) {
+    if (typeof value === 'number' && Number.isFinite(value)) target[name] = (target[name] || 0) + value
+  }
+}
 
 /**
  * Isolated compiler tasks never change the old global preprocessor configuration.
@@ -215,6 +231,7 @@ async function executeDomainWorker(
         ruleConfigFile: resolvedRules,
         reportDir: workerReport,
         dumpAllCG: request.dumpAllCG,
+        callgraphOnly: request.callgraphOnly,
         units: ready.map((u) => ({
           ast: u.ast,
           moduleFile: u.moduleFile,
@@ -263,17 +280,18 @@ function collectDomainResults(
   domain: any,
   ready: FamilyParsedUnit[],
   index: DomainSymbolIndex,
-  workerReport: string
+  workerReport: string,
+  callgraphOnly: boolean
 ): void {
   const { domainId } = domain
   const summary = read(path.join(workerReport, 'scan_summary.json'))
   const completion = read(path.join(workerReport, 'worker-state.json'))
   if (completion.exceptionCount || completion.timedOutEntryPoints)
     throw new Error(`Incomplete engine execution: ${JSON.stringify(completion)}`)
-  if (!Number.isInteger(summary.entryPointCount) || summary.entryPointCount < 1)
+  if (!callgraphOnly && (!Number.isInteger(summary.entryPointCount) || summary.entryPointCount < 1))
     throw new Error('No analyzed entrypoints in selected link domain')
-  domain.entryPointCount = summary.entryPointCount
-  state.entryPointCount += summary.entryPointCount || 0
+  domain.entryPointCount = summary.entryPointCount || 0
+  state.entryPointCount += domain.entryPointCount
   const sarif = path.join(workerReport, 'report.sarif')
   const rawResults = fs.existsSync(sarif) ? read(sarif).runs.flatMap((run: any) => run.results || []) : []
   if ((summary.findingCount || 0) !== rawResults.length) throw new Error('Worker SARIF and scan summary disagree')
@@ -295,7 +313,15 @@ function collectDomainResults(
     state.results.push(mapReport(finding, ready, names))
   }
   const cg = path.join(workerReport, 'callgraph.json')
-  if (fs.existsSync(cg)) state.graphs.push({ profileId, domainId, graph: mapReport(read(cg), ready, names) })
+  if (fs.existsSync(cg)) {
+    const graph = read(cg)
+    if (callgraphOnly && (!graph.nodes || !Object.keys(graph.nodes).length))
+      throw new Error('Callgraph-only execution produced an empty call graph')
+    state.graphs.push({ profileId, domainId, graph: mapReport(graph, ready, names) })
+  } else if (callgraphOnly) {
+    throw new Error('Callgraph-only execution produced no call graph artifact')
+  }
+  if (Number.isFinite(summary.startAnalyzeMs)) state.phaseTimings.callgraphBuildMs += summary.startAnalyzeMs
 }
 
 /**
@@ -342,12 +368,18 @@ async function analyzeDomain(
     if (!valid.length) throw new Error('No prepared translation units in this domain')
     for (const unit of valid) retainLibraryBodies(unit, modeledAPIs(originalRules))
     const index = buildSymbolIndex(valid)
+    const conversionStarted = Date.now()
+    for (const unit of valid) addTimingTotals(state.phaseTimings.precompileUnitTotals, unit.timings)
     const ready = await parseDomainUnits(valid, index, state, request.astBackend)
+    state.phaseTimings.uastConversionMs += Date.now() - conversionStarted
+    for (const unit of ready) addTimingTotals(state.phaseTimings.uastConversionUnitTotals, unit.timings)
     if (!ready.length) throw new Error('No parsed translation units in this domain')
     const directory = path.join(report, 'domains', createHash('sha256').update(domainId).digest('hex'))
     fs.mkdirSync(directory, { recursive: true })
+    const workerStarted = Date.now()
     const workerReport = await executeDomainWorker(request, directory, originalRules, index, ready)
-    collectDomainResults(state, profileId, domain, ready, index, workerReport)
+    state.phaseTimings.workerWallMs += Date.now() - workerStarted
+    collectDomainResults(state, profileId, domain, ready, index, workerReport, !!request.callgraphOnly)
     for (const unit of ready) {
       const row = manifest.units.find((r: any) => r.unitId === unit.prepared.context.unitId)
       if (row.status === 'parsed') row.status = selected.length === valid.length ? 'analyzed' : 'partial'
@@ -429,7 +461,24 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     fs.writeFileSync(temporary, JSON.stringify(manifest, null, 2))
     fs.renameSync(temporary, manifestPath)
   }
-  const state: CFamilyRunState = { report, manifest, save, results: [], graphs: [], entryPointCount: 0 }
+  const runStarted = Date.now()
+  const state: CFamilyRunState = {
+    report,
+    manifest,
+    save,
+    results: [],
+    graphs: [],
+    entryPointCount: 0,
+    phaseTimings: {
+      preprocessMs: 0,
+      uastConversionMs: 0,
+      callgraphBuildMs: 0,
+      workerWallMs: 0,
+      totalMs: 0,
+      precompileUnitTotals: {},
+      uastConversionUnitTotals: {},
+    },
+  }
   try {
     if (request.astBackend && !['tree-sitter', 'clang'].includes(request.astBackend))
       throw new Error('Unknown astBackend')
@@ -463,6 +512,7 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     save()
     const products = path.join(report, 'units')
     fs.mkdirSync(products)
+    const preprocessStarted = Date.now()
     const prepared = await parallelMap(contexts, request.workers, async (context) => {
       const unit = await preprocessUnit(context, products)
       const row = manifest.units.find((r: any) => r.unitId === context.unitId)
@@ -472,6 +522,7 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
       save()
       return unit
     })
+    state.phaseTimings.preprocessMs = Date.now() - preprocessStarted
     for (const domainId of [...new Set(contexts.map((c) => c.domainId))]) {
       // eslint-disable-next-line no-await-in-loop -- Finish each isolated domain and its manifest checkpoint before starting the next worker.
       await analyzeDomain(request, state, profile.profileId, domainId, prepared, originalRules)
@@ -488,6 +539,7 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
       if (['pending', 'prepared', 'parsed'].includes(unit.status)) unit.status = 'analysis_failed'
   } finally {
     const { results, graphs, entryPointCount } = state
+    state.phaseTimings.totalMs = Date.now() - runStarted
     manifest.finished = new Date().toISOString()
     save()
     fs.writeFileSync(
@@ -495,6 +547,8 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
       JSON.stringify({ version: '2.1.0', runs: [{ tool: { driver: { name: 'yasa', version: 'c-family' } }, results }] })
     )
     fs.writeFileSync(path.join(report, 'callgraph.json'), JSON.stringify({ domains: graphs }))
+    const phaseTimings = { ...state.phaseTimings }
+    fs.writeFileSync(path.join(report, 'phase-timings.json'), JSON.stringify(phaseTimings, null, 2))
     fs.writeFileSync(
       path.join(report, 'scan_summary.json'),
       JSON.stringify(
@@ -505,6 +559,7 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
           fileCount: manifest.units.length,
           entryPointCount,
           analyzedUnits: manifest.units.filter((u: any) => u.status === 'analyzed').length,
+          phaseTimings,
         },
         null,
         2
@@ -535,6 +590,7 @@ export async function runCfamilyCLI(directory: string | null, args: string[]): P
     .option('--checkerIds <ids>')
     .option('--astBackend <backend>', 'UAST frontend: tree-sitter or clang', 'tree-sitter')
     .option('--dumpAllCG')
+    .option('--callgraphOnly')
   try {
     program.parse(args, { from: 'user' })
     const options = program.opts()
@@ -559,7 +615,8 @@ export async function runCfamilyCLI(directory: string | null, args: string[]): P
       reportDir: options.report,
       ruleConfigFile: options.ruleConfigFile,
       astBackend: options.astBackend,
-      dumpAllCG: options.dumpAllCG || options.checkerIds?.split(',').includes('callgraph'),
+      dumpAllCG: options.dumpAllCG || options.checkerIds?.split(',').includes('callgraph') || Boolean(options.callgraphOnly),
+      callgraphOnly: Boolean(options.callgraphOnly),
     })
     process.exitCode = result.status === 'complete' ? 0 : 2
     console.log(JSON.stringify(result))

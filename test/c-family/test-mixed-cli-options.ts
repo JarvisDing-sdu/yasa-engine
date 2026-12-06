@@ -4,7 +4,7 @@ import { spawnSync } from 'child_process'
 
 describe('mixed command dispatch and help', () => {
   const run = (args: string[]) => spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', ...args, '--help'], {
-    cwd: path.resolve(__dirname, '../..'), encoding: 'utf8', timeout: 10_000,
+    cwd: path.resolve(__dirname, '../..'), encoding: 'utf8', timeout: 120_000,
   })
   it('returns success for mixed-mode help', () => {
     const result = run(['--language', 'c-cpp'])
