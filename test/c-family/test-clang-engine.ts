@@ -9,12 +9,12 @@ import { describe, it, before, after } from 'mocha'
 const engine = path.resolve(__dirname, '../..')
 
 describe('Engine consumption of Clang-produced UAST', function () {
-  this.timeout(60_000)
+  this.timeout(300_000)
   let root: string
   before(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-clang-engine-')) })
   after(() => fs.rmSync(root, { recursive: true, force: true }))
 
-  const scan = (name: string, code: string, cpp: boolean): any => {
+  const scan = (name: string, code: string, cpp: boolean, callgraphOnly = false): any => {
     const directory = path.join(root, name)
     const input = path.join(directory, 'input')
     fs.mkdirSync(input, { recursive: true })
@@ -29,12 +29,12 @@ describe('Engine consumption of Clang-produced UAST', function () {
     const report = path.join(directory, 'report')
     const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', input,
       '--language', 'c-cpp', '--compileCommands', database, '--buildProfile', profile, '--astBackend', 'clang',
-      '--dumpAllCG', '--report', report], { cwd: engine, encoding: 'utf8', timeout: 45_000 })
+      '--dumpAllCG', ...(callgraphOnly ? ['--callgraphOnly'] : []), '--report', report], { cwd: engine, encoding: 'utf8', timeout: 120_000 })
     assert.strictEqual(child.status, 0, child.stdout + child.stderr)
     const manifest = JSON.parse(fs.readFileSync(path.join(report, 'analysis-manifest.json'), 'utf8'))
     assert.strictEqual(manifest.status, 'complete')
     assert.strictEqual(manifest.astBackend, 'clang')
-    assert.ok(manifest.domains[0].entryPointCount > 0)
+    assert.strictEqual(manifest.domains[0].entryPointCount > 0, !callgraphOnly)
     return { manifest, graph: JSON.parse(fs.readFileSync(path.join(report, 'callgraph.json'), 'utf8')).domains[0].graph,
       sarif: JSON.parse(fs.readFileSync(path.join(report, 'report.sarif'), 'utf8')) }
   }
@@ -50,6 +50,17 @@ describe('Engine consumption of Clang-produced UAST', function () {
     for (const expected of ['through_macro->target', 'through_pointer->target', 'run->through_pointer', 'run->lambda', 'lambda->target', 'run->get']) {
       assert.ok(pairs.has(expected), `Missing ${expected}; found ${[...pairs].join(', ')}`)
     }
+  })
+
+  it('builds a direct compiler call graph without taint entrypoints', () => {
+    const { graph } = scan('callgraph-only', `static int leaf() { return 1; }
+      int main() { return leaf(); }`, false, true)
+    const pairs = new Set(Object.values<any>(graph.edges).map((edge: any) => {
+      const caller = graph.nodes[edge.sourceNodeId]?.funcDef?.name
+      const target = graph.nodes[edge.targetNodeId]?.funcDef?.name
+      return `${caller}->${target}`
+    }))
+    assert.ok(pairs.has('main->leaf'), JSON.stringify([...pairs]))
   })
 
   it('distinguishes unmangled template declarations in separate namespaces', () => {

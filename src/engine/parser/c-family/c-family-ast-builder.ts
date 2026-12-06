@@ -4,12 +4,23 @@ import type { CompilerPreparedUnit } from './compiler-preprocess'
 import type { FamilySymbol } from './symbol-index'
 import { projectText, mapOrigin, RawCoordinates } from './source-map'
 
+export interface UastConversionTimings {
+  inputPreparationMs: number
+  clangUastMs: number
+  bindSymbolsMs: number
+  processAstMs: number
+  mapLocationsMs: number
+  writeUastMs: number
+  totalMs: number
+}
+
 export interface FamilyParsedUnit {
   prepared: CompilerPreparedUnit
   ast: any
   status: 'parsed' | 'partial' | 'failed'
   diagnostics: { code: string; message: string }[]
   moduleFile: string
+  timings?: UastConversionTimings
 }
 
 const position = (loc: { line: number; column: number }) => `${loc.line}:${loc.column}`
@@ -145,8 +156,20 @@ export async function parsePreparedUnit(
   const { context } = prepared
   const moduleFile = path.join(prepared.directory, context.unitId + (context.language === 'cpp' ? '.cpp' : '.c'))
   const result: FamilyParsedUnit = { prepared, ast: null, status: 'failed', diagnostics: [], moduleFile }
+  const startedAt = Date.now()
+  const timings: UastConversionTimings = {
+    inputPreparationMs: 0,
+    clangUastMs: 0,
+    bindSymbolsMs: 0,
+    processAstMs: 0,
+    mapLocationsMs: 0,
+    writeUastMs: 0,
+    totalMs: 0,
+  }
+  result.timings = timings
   if (prepared.status !== 'prepared') return result
   try {
+    const inputStarted = Date.now()
     const raw = fs.readFileSync(
       path.join(prepared.directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i'),
       'utf8'
@@ -158,21 +181,27 @@ export async function parsePreparedUnit(
       const end = Buffer.from(raw).subarray(0, range.end).toString().length
       text = text.slice(0, begin) + raw.slice(begin, end) + text.slice(end)
     }
+    timings.inputPreparationMs = Date.now() - inputStarted
     result.diagnostics.push(...prepared.diagnostics)
     let ast: any
     if (backend === 'clang') {
+      const conversionStarted = Date.now()
       ast = await require('./clang-uast').convertClangAstFile(path.join(prepared.directory, 'compiler-ast.json'), {
         raw, sourceMap: prepared.sourceMap, sourcefile: moduleFile, originalSourcefile: context.sourceFile,
         language: context.language, languageVersion: context.standard || undefined, retainedRanges: prepared.libraryBodies,
         validated: true,
       })
+      timings.clangUastMs = Date.now() - conversionStarted
     } else {
       const { Parser } = require('@ant-yasa/uast-parser-cpp')
       const parser = new Parser({ language: context.language })
       await parser.init()
       ast = parser.parsePreprocessed(text, { sourcefile: moduleFile, languageVersion: context.standard || undefined })
     }
+    const bindStarted = Date.now()
     bindCompilerSymbols(ast, prepared, symbols, coordinates)
+    timings.bindSymbolsMs = Date.now() - bindStarted
+    const processStarted = Date.now()
     const { processParsedAst } = require('../parser-core')
     result.ast = processParsedAst(
       ast,
@@ -180,6 +209,8 @@ export async function parsePreparedUnit(
       { sourcefile: moduleFile, language: context.language },
       { unit: 'file', needsSourcefile: true }
     )
+    timings.processAstMs = Date.now() - processStarted
+    const mapStarted = Date.now()
     const mapped = new Set<any>()
     const map = (node: any): void => {
       if (!node || typeof node !== 'object' || mapped.has(node)) return
@@ -215,16 +246,22 @@ export async function parsePreparedUnit(
       for (const [key, value] of Object.entries(node)) if (!['parent', 'loc', '_meta'].includes(key)) map(value)
     }
     map(result.ast)
+    timings.mapLocationsMs = Date.now() - mapStarted
     if (backend === 'clang') {
       for (const [kind, count] of Object.entries(ast._meta.clangBackend.unsupported))
         result.diagnostics.push({ code: 'clang_conversion_partial', message: `${kind}: ${count}` })
     } else result.diagnostics.push(...collectDiagnostics(prepared, coordinates, ast))
     result.status = result.diagnostics.length ? 'partial' : 'parsed'
+    const writeStarted = Date.now()
     fs.writeFileSync(path.join(prepared.directory, 'project.txt'), text)
     fs.writeFileSync(path.join(prepared.directory, 'uast.json'),
       require('../../../util/deep-json').stringifyJsonWithFallback(ast, (key: string, value: any) => key === 'parent' ? undefined : value))
+    timings.writeUastMs = Date.now() - writeStarted
   } catch (error: any) {
     result.diagnostics.push({ code: 'parse_failed', message: String(error.message) })
+  } finally {
+    timings.totalMs = Date.now() - startedAt
+    fs.writeFileSync(path.join(prepared.directory, 'parse-timing.json'), JSON.stringify(timings, null, 2))
   }
   return result
 }

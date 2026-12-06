@@ -17,6 +17,14 @@ const takesValue = new Set(['-o', '-MF', '-MT', '-MQ', '-MJ'])
 const preprocessValues = new Set(['-I', '-isystem', '-iquote', '-idirafter', '-include', '-imacros', '-D', '-U'])
 const actions = new Set(['-c', '-S', '-E', '-M', '-MM', '-MD', '-MMD', '-MP', '-MG', '--'])
 
+export interface CompilerPreprocessTimings {
+  dependencySnapshotMs: number
+  clangPreprocessMs: number
+  astDumpMs: number
+  declarationReadMs: number
+  totalMs: number
+}
+
 export interface CompilerPreparedUnit {
   context: BuildContext
   text: string
@@ -29,6 +37,7 @@ export interface CompilerPreparedUnit {
   metadata?: CompilerMetadata
   directory: string
   libraryBodies?: { begin: number; end: number }[]
+  timings?: CompilerPreprocessTimings
 }
 
 /**
@@ -120,13 +129,18 @@ async function readDeclarationMetadata(
   directory: string,
   env: NodeJS.ProcessEnv,
   timeout: number,
-  consumer?: CompilerAstConsumer
+  consumer?: CompilerAstConsumer,
+  timings?: CompilerPreprocessTimings
 ): Promise<CompilerMetadata> {
   const compiler = context.argv[0]
   const astFile = path.join(directory, 'compiler-ast.json')
   const rawFile = path.join(directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i')
+  // Warnings promoted by project-wide -Werror flags are not semantic AST
+  // failures. Strip only the promotion flags for the declaration dump stage;
+  // the original compile command and preprocessing flags remain unchanged.
+  const semanticArgs = compilerArguments(context, true).filter((arg) => !/^-Werror(?:=.*)?$/.test(arg))
   const args = [
-    ...compilerArguments(context, true),
+    ...semanticArgs,
     '-x',
     context.language === 'cpp' ? 'c++-cpp-output' : 'cpp-output',
     '-fsyntax-only',
@@ -139,6 +153,7 @@ async function readDeclarationMetadata(
   const { spawn } = await import('child_process')
   const stderr = fs.openSync(path.join(directory, 'declarations.stderr'), 'w')
   let child: ReturnType<typeof spawn> | undefined
+  const astStarted = Date.now()
   try {
     const compilerChild = spawn(compiler, args, { cwd: context.directory, env, timeout, stdio: ['ignore', 'pipe', stderr] })
     child = compilerChild
@@ -154,7 +169,11 @@ async function readDeclarationMetadata(
     child?.kill()
     throw error
   } finally { fs.closeSync(stderr) }
-  return readCompilerDeclarations(astFile, consumer)
+  if (timings) timings.astDumpMs = Date.now() - astStarted
+  const declarationStarted = Date.now()
+  const metadata = await readCompilerDeclarations(astFile, consumer)
+  if (timings) timings.declarationReadMs = Date.now() - declarationStarted
+  return metadata
 }
 
 /**
@@ -170,6 +189,7 @@ export async function preprocessUnit(
 ): Promise<CompilerPreparedUnit> {
   const directory = path.join(outDir, context.unitId)
   fs.mkdirSync(directory, { recursive: true })
+  const startedAt = Date.now()
   const result: CompilerPreparedUnit = {
     context,
     directory,
@@ -180,6 +200,7 @@ export async function preprocessUnit(
     compilerId: '',
     diagnostics: [],
     status: 'failed',
+    timings: { dependencySnapshotMs: 0, clangPreprocessMs: 0, astDumpMs: 0, declarationReadMs: 0, totalMs: 0 },
   }
   fs.writeFileSync(path.join(directory, 'context.json'), JSON.stringify(context, null, 2))
   const compiler = context.argv[0]
@@ -208,6 +229,7 @@ export async function preprocessUnit(
     const rawFile = path.join(directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i')
     const depFile = path.join(directory, 'dependencies.d')
     const beforeFile = path.join(directory, 'dependencies-before.d')
+    const dependencyStarted = Date.now()
     await run(
       [
         ...compilerArguments(context),
@@ -222,12 +244,14 @@ export async function preprocessUnit(
       ],
       'dependency-snapshot'
     )
+    if (result.timings) result.timings.dependencySnapshotMs = Date.now() - dependencyStarted
     const before = new Map(
       dependencyFiles(fs.readFileSync(beforeFile, 'utf8'), context.directory).map((file) => [
         file,
         sha(fs.readFileSync(file)),
       ])
     )
+    const preprocessStarted = Date.now()
     await run(
       [
         ...compilerArguments(context),
@@ -245,6 +269,7 @@ export async function preprocessUnit(
       ],
       'preprocess'
     )
+    if (result.timings) result.timings.clangPreprocessMs = Date.now() - preprocessStarted
     const raw = fs.readFileSync(rawFile, 'utf8')
     const decoded = decodeLineMarkers(raw, context.directory)
     result.text = decoded.text
@@ -261,7 +286,14 @@ export async function preprocessUnit(
     ) {
       throw new Error('Input dependencies changed during compiler preprocessing')
     }
-    result.metadata = await readDeclarationMetadata(context, directory, env, timeout, astConsumer?.(raw, decoded.sourceMap))
+    result.metadata = await readDeclarationMetadata(
+      context,
+      directory,
+      env,
+      timeout,
+      astConsumer?.(raw, decoded.sourceMap),
+      result.timings
+    )
     if (result.dependencies.some((d) => sha(fs.readFileSync(d.file)) !== d.sha256))
       throw new Error('Input dependencies changed during declaration analysis')
     const environmentNames = [
@@ -288,6 +320,7 @@ export async function preprocessUnit(
       unitId: context.unitId,
     })
   }
+  if (result.timings) result.timings.totalMs = Date.now() - startedAt
   fs.writeFileSync(
     path.join(directory, 'prepared.json'),
     JSON.stringify({ ...result, text: undefined, metadata: undefined }, null, 2)
