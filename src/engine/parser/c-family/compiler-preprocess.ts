@@ -9,7 +9,8 @@ import type { SourceSegment } from './source-map'
 import { decodeLineMarkers } from './source-map'
 import type { AstNode, CompilerMetadata, CompilerAstConsumer } from './compiler-declarations'
 import { declarationsFromTree, declarationsFromRoots, readCompilerDeclarations } from './compiler-declarations'
-import { compilerAstBatches, nativeCompilerAstBudget, preservesNativeIntegers } from './compiler-ast-batches'
+import { CompilerAstPlan, compilerAstBatches, nativeCompilerAstBudget, preservesNativeIntegers } from './compiler-ast-batches'
+import { CompilerVersionCache } from './compiler-version'
 import { compactCompilerJson } from './compiler-json'
 
 const execute = promisify(execFile)
@@ -164,7 +165,8 @@ async function dumpCompilerAst(
   directory: string,
   env: NodeJS.ProcessEnv,
   timeout: number,
-  timings?: CompilerPreprocessTimings
+  timings?: CompilerPreprocessTimings,
+  plan?: CompilerAstPlan
 ): Promise<string> {
   const compiler = context.argv[0]
   const astFile = path.join(directory, 'compiler-ast.json')
@@ -198,24 +200,26 @@ async function dumpCompilerAst(
         else reject(new Error(`Compiler declaration analysis failed (${code}, ${signal})`))
       })
     })
-    await Promise.all([completion, pipeline(compilerChild.stdout!, compactCompilerJson(), fs.createWriteStream(astFile))])
+    await Promise.all([completion, pipeline(compilerChild.stdout!, compactCompilerJson(plan), fs.createWriteStream(astFile))])
   } catch (error) {
     child?.kill()
     throw error
   } finally { fs.closeSync(stderr) }
+  plan?.seal(astFile)
   if (timings) timings.astDumpMs = Date.now() - astStarted
   return astFile
 }
 
 /** Keep full-TU metadata until wrapper selection; replay only bounded declaration groups. */
-function decodeGraphAst(file: string): { metadata: CompilerMetadata; inner: Iterable<AstNode>; batched: boolean } | undefined {
-  if (fs.statSync(file).size <= nativeCompilerAstBudget) {
+function decodeGraphAst(file: string, plan?: CompilerAstPlan): { metadata: CompilerMetadata; inner: Iterable<AstNode>; batched: boolean } | undefined {
+  const stat = fs.statSync(file, { bigint: true })
+  if (stat.size <= BigInt(nativeCompilerAstBudget)) {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file))
-    if (!preservesNativeIntegers(text)) return undefined
+    if ((!plan || plan.mayHaveWideInteger || !plan.matches(stat)) && !preservesNativeIntegers(text)) return undefined
     const root = JSON.parse(text)
     return { metadata: declarationsFromTree(root), inner: root.inner || [], batched: false }
   }
-  const batches = compilerAstBatches(file)
+  const batches = compilerAstBatches(file, nativeCompilerAstBudget, plan)
   if (!batches) return undefined
   function* roots(groups: Iterable<AstNode[]>) {
     for (const inner of groups) yield { kind: 'TranslationUnitDecl', inner }
@@ -237,7 +241,8 @@ export async function preprocessUnit(
   outDir: string,
   astConsumer?: (raw: string, sourceMap: SourceSegment[]) => CompilerAstConsumer,
   dependencyCache = new DependencyDigestCache(),
-  prepareUast?: (unit: CompilerPreparedUnit, raw: string, root: { inner?: Iterable<AstNode> }) => Promise<void>
+  prepareUast?: (unit: CompilerPreparedUnit, raw: string, root: { inner?: Iterable<AstNode> }) => Promise<void>,
+  versions?: CompilerVersionCache
 ): Promise<CompilerPreparedUnit> {
   const directory = path.join(outDir, context.unitId)
   fs.mkdirSync(directory, { recursive: true })
@@ -261,12 +266,13 @@ export async function preprocessUnit(
   const run = async (args: string[], name: string): Promise<string> => {
     fs.writeFileSync(path.join(directory, `${name}.argv.json`), JSON.stringify([compiler, ...args], null, 2))
     try {
-      const output = await execute(compiler, args, {
+      const invoke = () => execute(compiler, args, {
         cwd: context.directory,
         env,
         timeout,
         maxBuffer: 256 * 1024 * 1024,
       })
+      const output = name === 'compiler-version' && versions ? await versions.query(compiler, context.directory, env, timeout, invoke) : await invoke()
       fs.writeFileSync(path.join(directory, `${name}.stderr`), output.stderr)
       return output.stdout
     } catch (error: any) {
@@ -338,12 +344,16 @@ export async function preprocessUnit(
     ) {
       throw new Error('Input dependencies changed during compiler preprocessing')
     }
-    const astFile = await dumpCompilerAst(context, directory, env, timeout, result.timings)
+    // Small expanded inputs usually fit the native JSON fast path. Avoid paying
+    // for speculative batch planning on them. A larger-than-expected dump still
+    // gets the ordinary file-based planner, with the same 96 MiB read limit.
+    const plan = prepareUast && !astConsumer && raw.length >= 512 * 1024 ? new CompilerAstPlan() : undefined
+    const astFile = await dumpCompilerAst(context, directory, env, timeout, result.timings, plan)
     const declarationStarted = Date.now()
     if (prepareUast && !astConsumer) {
       let decoded
       try {
-        decoded = decodeGraphAst(astFile)
+        decoded = decodeGraphAst(astFile, plan)
       } catch (error) {
         if (!(error instanceof RangeError)) throw error
       }
