@@ -15,6 +15,7 @@ const { yasaLog } = require('../../util/format-util')
 const {
   parseFile: parseFileCore,
   processParsedAst: processParsedAstCore,
+  processLocalClangWorkerAst,
   processProjectAst: processProjectAstCore,
   loadAstFromCache: loadAstFromCacheCore,
   saveAstToCache: saveAstToCacheCore,
@@ -27,6 +28,7 @@ const PREPROCESS_PARSE_CODE_STAGE = 'preProcess.parseCode'
 const CPU_COUNT = os.cpus().length
 const DEFAULT_WORKER_COUNT = Math.min(Math.ceil(CPU_COUNT * 0.4), 16)
 const MAX_CONCURRENCY = Math.max(CPU_COUNT, 16) * 2
+const MIN_FILES_FOR_WORKER = 10
 
 // ================ 语言解析器配置接口 ================
 
@@ -927,18 +929,37 @@ class BaseParser {
     options: Record<string, any>,
     sourceCodeCache?: Map<string, string[]>
   ): Promise<{ result: Record<string, any> }> {
-    const language = options.language!
-    const enableIncremental = this.shouldEnableIncremental(language)
-
     // parseAsFiles 模式下，先调用 config.parseProject 做语言特定的初始化（如 PHP tree-sitter WASM 加载）
     if (config.parseProject) {
       await config.parseProject(rootDir, options)
     }
 
-    performanceTracker.record('preProcess.parseCode.loadFiles').start()
+    const loadTimer = performanceTracker.record('preProcess.parseCode.loadFiles')
+    loadTimer.start()
     // 1. 先获取文件列表（使用 globby，只获取路径，不读取内容）
     const filePaths = globby.sync(config.filePatterns, { cwd: rootDir })
     const fullFilePaths = filePaths.map((file: string) => path.join(rootDir, file))
+    if (options.language === 'c' && Config.rawClang) {
+      loadTimer.end()
+      const { loadRawClangAsts } = require('./c/raw-clang-store') as typeof import('./c/raw-clang-store')
+      const prepared = await loadRawClangAsts(Config.rawClang, fullFilePaths)
+      const useWorkerHashes = this.useWorkers && prepared.length >= MIN_FILES_FOR_WORKER
+      const result: Record<string, any> = {}
+      const timer = performanceTracker.record('preProcess.parseCode.parseFiles')
+      timer.start()
+      for (const { file, ast, source } of prepared) {
+        SourceLine.storeCode(file, source)
+        if (sourceCodeCache && sourceCodeCache !== SourceLine.getGlobalAnalyzer()?.sourceCodeCache) {
+          sourceCodeCache.set(file, source.split('\n'))
+        }
+        result[file] = useWorkerHashes ? processLocalClangWorkerAst(ast, file)
+          : processParsedAstCore(ast, null, { sourcefile: file }, config)
+      }
+      timer.end()
+      return { result }
+    }
+    const language = options.language!
+    const enableIncremental = this.shouldEnableIncremental(language)
 
     // 2. 批量异步并行读取所有文件内容（限制并发数）
     type FileContent = { file: string; content: string }
@@ -1059,7 +1080,6 @@ class BaseParser {
     }
 
     // 根据文件数量决定使用 Worker 线程还是 Promise 并发解析
-    const MIN_FILES_FOR_WORKER = 10
     const shouldUseWorkers = this.useWorkers && files.length >= MIN_FILES_FOR_WORKER
     const workerPool = shouldUseWorkers ? this.getWorkerPool() : null
 

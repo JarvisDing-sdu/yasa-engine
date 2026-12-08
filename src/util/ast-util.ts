@@ -216,13 +216,25 @@ function annotateAST(node: any, options?: AnnotateOptions): any[] {
   return adjustASTNode(node)
 }
 
+function isLineColumn(position: any): boolean {
+  return typeof position?.line === 'number' && typeof position.column === 'number' && Object.keys(position).length === 2
+}
+
+/** Plain worker locations contain only source coordinates, with no nested AST nodes. */
+function isPlainSourceLocation(loc: any): boolean {
+  return typeof loc.sourcefile === 'string' && Object.keys(loc).length === 3 && isLineColumn(loc.start) && isLineColumn(loc.end)
+}
+
 /**
  * 给uast分配hash
  * 遍历 AST 节点树，为每个有 type 的节点计算并分配 nodehash
  * @param obj 根 AST 节点
  * @param visited 已访问节点集合（内部使用，外部调用时无需传入）
  */
-function addNodeHash(obj: any, visited: WeakSet<any> = new WeakSet(), astManager = getGlobalASTManager()): void {
+function addNodeHash(
+  obj: any, visited: WeakSet<any> = new WeakSet(), astManager = getGlobalASTManager(),
+  { skipPlainSourceLocations = false } = {}
+): void {
   const pending: any[] = [obj]
   while (pending.length) {
     obj = pending.pop()
@@ -309,7 +321,10 @@ function addNodeHash(obj: any, visited: WeakSet<any> = new WeakSet(), astManager
         }
       } else if (Object.prototype.hasOwnProperty.call(obj, key)) {
         const child = obj[key]
-        if (child && typeof child === 'object') children.push(child)
+        if (child && typeof child === 'object') {
+          if (skipPlainSourceLocations && key === 'loc' && isPlainSourceLocation(child)) continue
+          children.push(child)
+        }
       }
     }
     for (let i = children.length - 1; i >= 0; i--) pending.push(children[i])
@@ -1188,6 +1203,7 @@ module.exports = {
   prettyPrintAST,
   annotateAST,
   getFunctionDisplayName,
+  isPlainSourceLocation,
   addNodeHash,
   setGlobalASTManager,
   getGlobalASTManager,

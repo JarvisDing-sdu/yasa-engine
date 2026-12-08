@@ -152,7 +152,8 @@ async function execute(dir: any, args: any[] = [], printf?: any) {
   }
   const optionEnd = args.indexOf('--')
   const optionArgs = optionEnd < 0 ? args : args.slice(0, optionEnd)
-  if (optionArgs.some((arg: unknown) => typeof arg === 'string' && (arg === '--cCompileCommands' || arg.startsWith('--cCompileCommands=')))) {
+  if ((optionArgs.includes('--dumpAST') || optionArgs.includes('--dumpAllAST')) &&
+      optionArgs.some((arg: unknown) => typeof arg === 'string' && (arg === '--cCompileCommands' || arg.startsWith('--cCompileCommands=')))) {
     const { runCompilerDumpCLI } = require('./compiler-dump')
     return runCompilerDumpCLI(args)
   }
@@ -383,6 +384,10 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
       }
       Config.language = lang
     })
+    .option('--cAstBackend <backend>', 'C 解析器：tree-sitter（默认）或 clang')
+    .option('--cCompileCommands <file>', 'Clang C 解析使用的 compile_commands.json')
+    .option('--cCompiler <command>', '用于 C 解析的 Clang 可执行文件（默认 clang）')
+    .option('--cClangPlugin <file>', '仅导出项目声明的可选 Clang 插件，须匹配 --cCompiler')
     .option('--cDefine <macros>', 'C 预处理宏定义，逗号分隔，等同 -D（如 FEATURE,LEVEL=2）', (list: any) => {
       for (const item of String(list).split(',').filter(Boolean)) {
         const eq = item.indexOf('=')
@@ -783,6 +788,24 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
     handleException(null, 'There is no sourcePath specified to analyze', 'There is no sourcePath specified to analyze')
     setExitCode(ErrorCode.config_error)
     return null
+  }
+
+  const { cAstBackend, cCompileCommands, cCompiler, cClangPlugin } = program.opts()
+  Config.rawClang = undefined
+  if (cAstBackend || cCompileCommands || cCompiler || cClangPlugin) {
+    if (Config.language !== 'c' || !['clang', 'tree-sitter'].includes(cAstBackend) ||
+        (cAstBackend === 'clang' ? !cCompileCommands : cCompileCommands || cCompiler || cClangPlugin)) {
+      console.error('Use --language c --cAstBackend clang --cCompileCommands <file> [--cCompiler <command>] [--cClangPlugin <file>] or --language c --cAstBackend tree-sitter')
+      setExitCode(ErrorCode.config_error)
+      return null
+    }
+    if (cAstBackend === 'clang') {
+      Config.rawClang = {
+        database: path.resolve(cCompileCommands),
+        compiler: cCompiler && cCompiler.includes(path.sep) ? path.resolve(cCompiler) : cCompiler,
+        plugin: cClangPlugin && path.resolve(cClangPlugin),
+      }
+    }
   }
 
   if (reportPath && reportPath !== '') {

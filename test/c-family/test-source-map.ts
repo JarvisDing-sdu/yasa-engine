@@ -50,7 +50,9 @@ describe('compiler source provenance', () => {
     const raw = 'extern int a;\r\n// 🐈 é\r\nint 变量;\n'
     const bytes = Buffer.from(raw)
     const coordinates = new RawCoordinates(bytes)
-    for (let offset = 0; offset <= bytes.length; offset++) {
+    const offsets = Array.from({ length: bytes.length + 1 }, (_, index) => index)
+    // Visiting tokens can jump from a macro expansion back into earlier source lines.
+    for (const offset of [...offsets, ...offsets.reverse()]) {
       const prefix = bytes.toString('utf8', 0, offset)
       const lines = prefix.split('\n')
       assert.strictEqual(coordinates.stringOffset(offset), prefix.length)

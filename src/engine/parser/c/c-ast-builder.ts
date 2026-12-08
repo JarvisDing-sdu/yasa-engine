@@ -12,6 +12,7 @@ let initPromise: Promise<void> | null = null
  * 多次调用安全，只初始化一次
  */
 async function ensureInitialized(): Promise<void> {
+  if (Config.rawClang) return
   if (!cParser) {
     cParser = new CUastParser({ language: 'c' })
     initPromise = cParser.init()
@@ -94,6 +95,10 @@ async function parseProject(_rootDir: string, _options?: Record<string, unknown>
  * @returns UAST 节点
  */
 function parseSingleFile(code: string, options?: Record<string, unknown>): unknown {
+  if (typeof options?.cClangUastDir === 'string') {
+    const { readRawClangAst } = require('./raw-clang-store') as typeof import('./raw-clang-store')
+    return readRawClangAst(options.cClangUastDir, String(options.sourcefile))
+  }
   if (!cParser || initPromise) {
     throw new Error('C parser 未初始化，请先调用 ensureInitialized()')
   }

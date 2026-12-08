@@ -395,7 +395,14 @@ class CAnalyzer extends Analyzer {
     const { options } = this
     options.sourcefile = fileName
     this.sourceCodeCache.set(fileName, source.split(/\n/))
-    this.uast = Parser.parseSingleFile(fileName, options, this.sourceCodeCache)
+    if (this.languageId === 'c' && config.rawClang) {
+      const { withRawClangAsts } = require('../../../parser/c/raw-clang-store') as typeof import('../../../parser/c/raw-clang-store')
+      this.uast = await withRawClangAsts(config.rawClang, [fileName], dir =>
+        Parser.parseSingleFile(fileName, { ...options, cClangUastDir: dir }, this.sourceCodeCache))
+      if (!this.uast) throw new Error(`Failed to load Clang UAST for ${fileName}`)
+    } else {
+      this.uast = Parser.parseSingleFile(fileName, options, this.sourceCodeCache)
+    }
     this.performanceTracker.end('preProcess.parseCode')
 
     if (this.uast) {

@@ -115,6 +115,64 @@ describe('parallel parser recovery', function () {
     }
   })
 
+  it('preserves worker hashes, parents, metadata and registration order when handed an in-memory Clang tree', function () {
+    const { processParsedAst, processLocalClangWorkerAst } = require('../../src/engine/parser/parser-core')
+    const { serialize, deserialize } = require('node:v8')
+    const sourceLine = require('../../src/engine/analyzer/common/source-line')
+    const registry = require('../../src/util/global-registry')
+    const manager = registry.getGlobalASTManager()
+    const previousAnalyzer = sourceLine.getGlobalAnalyzer()
+    sourceLine.setGlobalAnalyzer({ sourceCodeCache: new Map() })
+    const file = 'aliased.c'
+    sourceLine.storeCode(file, 'int main(void) {return 1;}')
+    const loc = { sourcefile: file, start: { line: 1, column: 1 }, end: { line: 1, column: 26 } }
+    const optional = { unknown: undefined, vector: [null, undefined, -0, NaN] }
+    const position = { column: -0, line: Number.POSITIVE_INFINITY }
+    const plainLoc = { end: position, sourcefile: file, start: position }
+    const originalLocation = { physicalFile: file, start: { line: Number.NaN }, sourcefile: file }
+    const extension = { first: optional, second: optional, loc: plainLoc, originalLocation, again: originalLocation }
+    const leaf = { type: 'Identifier', name: 'x', loc, _meta: { extension, another: extension } }
+    const shared = { type: 'FunctionDefinition', body: [leaf], loc }
+    const varDecl = (name: string) => ({ type: 'VariableDeclaration', loc, id: { type: 'Identifier', name, loc }, init: shared })
+    const extendedLoc = { ...loc, start: { ...loc.start, macro: { type: 'Identifier', name: 'MACRO' } } }
+    const ast = { type: 'CompileUnit', loc: extendedLoc, body: [varDecl('first'), varDecl('last'), leaf] }
+    const config = { unit: 'file', needsSourcefile: true }
+    const options = { sourcefile: file }
+    const observe = (run: () => any) => {
+      const sequence: string[] = []
+      registry.setGlobalASTManager({ register(node: any) { sequence.push(node._meta.nodehash) } })
+      const result = run()
+      assert.match(result.loc.start.macro._meta.nodehash, /^[0-9a-f]{32}$/)
+      assert.ok(sequence.includes(result.loc.start.macro._meta.nodehash))
+      assert.strictEqual(result.body[0].init.parent, result.body[0])
+      assert.strictEqual(result.body[1].init.parent, result.body[1])
+      assert.strictEqual(result.body[0].init.body[0].parent, result.body[0].init)
+      assert.strictEqual(result.body[1].init.body[0].parent, result.body[1].init)
+      assert.strictEqual(result.body[2].parent, result)
+      const metadata = result.body[0].init.body[0]._meta
+      assert.deepStrictEqual(Object.keys(metadata.extension.loc), ['end', 'sourcefile', 'start'])
+      assert.deepStrictEqual(Object.keys(metadata.extension.loc.start), ['column', 'line'])
+      assert.deepStrictEqual(metadata.extension.loc.start, { column: 0, line: null })
+      assert.notStrictEqual(metadata.extension.loc.start, metadata.extension.loc.end)
+      assert.deepStrictEqual(metadata.extension.originalLocation.start, { line: null })
+      assert.notStrictEqual(metadata.extension.originalLocation.start, metadata.extension.again.start)
+      assert.notStrictEqual(metadata.extension.first, metadata.extension.second)
+      assert.notStrictEqual(metadata.extension.second, metadata.another.second)
+      return { sequence, result }
+    }
+    try {
+      const expected = observe(() => {
+        const detached = processParsedAst(deserialize(serialize(ast)), null, options, config, false, 'serialize')
+        return processParsedAst(JSON.parse(JSON.stringify(detached)), null, options, config, true, 'restore')
+      })
+      const direct = observe(() => processLocalClangWorkerAst(ast, file))
+      assert.deepStrictEqual(direct, expected)
+    } finally {
+      sourceLine.setGlobalAnalyzer(previousAnalyzer)
+      registry.setGlobalASTManager(manager)
+    }
+  })
+
   it('registers files in input order and completes the queue when workers exit', async function () {
     const childProcess = require('child_process')
     const registry = require('../../src/util/global-registry')
@@ -179,6 +237,97 @@ describe('parallel parser recovery', function () {
       registry.setGlobalASTManager(originalManager)
       Config.workerCount = previousCount
       fs.rmSync(project, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('raw C Clang CLI', function () {
+  this.timeout(30000)
+
+  it('analyzes configured Clang ASTs with one worker and cleans up after success and compiler errors', function () {
+    const { spawnSync } = require('node:child_process') as typeof import('node:child_process')
+    if (spawnSync('clang', ['--version']).status !== 0) this.skip()
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-cli-clang-test-'))
+    const input = path.join(dir, 'src')
+    const temporary = path.join(dir, 'temporary')
+    const database = path.join(dir, 'compile_commands.json')
+    const main = path.join(input, 'main.c')
+    const run = (report: string, workers = 1) => spawnSync(process.execPath, [
+      '--import', 'tsx', 'src/main.ts', '--language', 'c', '--sourcePath', input,
+      '--cAstBackend', 'clang', '--cCompileCommands', database, '--workerCount', String(workers),
+      '--ruleConfigFile', 'resource/example-rule-config/rule_config_c.json',
+      '--checkerIds', 'callgraph', '--dumpAllCG', '--report', report,
+    ], {
+      cwd: path.resolve(__dirname, '../..'), encoding: 'utf8',
+      env: { ...process.env, TMPDIR: temporary, TMP: temporary, TEMP: temporary },
+    })
+    const checkCleanup = () => assert.deepStrictEqual(fs.readdirSync(temporary).filter(name => name.startsWith('yasa-raw-clang-')), [])
+    try {
+      fs.mkdirSync(input)
+      fs.mkdirSync(temporary)
+      // Exceed the parser worker threshold and supply enough TUs to compile two concurrently.
+      for (let i = 0; i < 9; i++) fs.writeFileSync(path.join(input, i + '.h'), '/* header */\n')
+      fs.writeFileSync(path.join(input, '0.h'), '#ifdef CONFIGURED\nstatic int in_header(void) { return 3; }\n#endif\n')
+      fs.writeFileSync(path.join(input, '8.h'), '')
+      const fragment = path.join(input, 'fragment.c')
+      const inactive = path.join(input, 'inactive.c')
+      fs.writeFileSync(fragment, 'int in_fragment(void) { return 1; }\n')
+      fs.writeFileSync(inactive, '#if 0\nint inactive(void) { return 7; }\n#endif\n')
+      fs.writeFileSync(main, '#include "0.h"\n#include "fragment.c"\n#include "inactive.c"\nint main(void) { return in_header() + in_fragment(); }\n')
+      const optional = path.join(input, 'optional.c')
+      fs.writeFileSync(optional, 'int unbuilt(void) { return 4; }\n')
+      const entry = { directory: input, file: main, arguments: ['clang', '-DCONFIGURED', '-c', main] }
+      const more = ['other_1', 'other_2'].map(name => {
+        const file = path.join(input, name + '.c')
+        fs.writeFileSync(file, `int ${name}(void) { return 5; }\n`)
+        return { directory: input, file, arguments: ['clang', '-c', file] }
+      })
+      fs.writeFileSync(database, JSON.stringify([entry, entry, ...more]))
+      const success = path.join(dir, 'success')
+      const ok = run(success)
+      assert.strictEqual(ok.status, 0, ok.stdout + ok.stderr)
+      const log = ok.stdout.split('\n').find(line => line.startsWith('RAW_CLANG '))
+      const stats = JSON.parse(log!.slice('RAW_CLANG '.length)).stats
+      assert.strictEqual(stats.units, 3)
+      assert.deepStrictEqual(stats.sourceFilesWithoutCompileCommands.sort(), [fragment, inactive, optional].sort())
+      assert.deepStrictEqual(stats.skippedSourceFiles, [optional])
+      const summary = JSON.parse(fs.readFileSync(path.join(success, 'scan_summary.json'), 'utf8'))
+      assert.strictEqual(summary.fileCount, 14)
+      const graph = JSON.parse(fs.readFileSync(path.join(success, 'callgraph.json'), 'utf8'))
+      const callsHeader = Object.values(graph.edges).some((edge: any) =>
+        graph.nodes[edge.sourceNodeId]?.funcDef?.name === 'main' && graph.nodes[edge.targetNodeId]?.funcDef?.name === 'in_header')
+      assert.ok(callsHeader)
+      assert.ok(Object.values(graph.nodes).some((node: any) => node.funcDef?.name === 'in_fragment'))
+      assert.ok(!Object.values(graph.nodes).some((node: any) => node.funcDef?.name === 'unbuilt'))
+      checkCleanup()
+
+      const parallel = path.join(dir, 'parallel')
+      const twoWorkers = run(parallel, 2)
+      assert.strictEqual(twoWorkers.status, 0, twoWorkers.stdout + twoWorkers.stderr)
+      const baseline = JSON.parse(fs.readFileSync(path.join(parallel, 'callgraph.json'), 'utf8'))
+      const sites = (cg: any) => ({
+        nodes: Object.entries(cg.nodes).map(([id, n]: [string, any]) => [id, n.funcDef?.name, n.funcDef?.loc]),
+        edges: Object.values(cg.edges).map((e: any) => [e.sourceNodeId, e.targetNodeId, e.callSite?.loc]),
+      })
+      assert.deepStrictEqual(sites(graph), sites(baseline))
+      checkCleanup()
+
+      fs.writeFileSync(main, '#error compilation must fail\n')
+      const failed = path.join(dir, 'failure')
+      const result = run(failed)
+      assert.ok(result.status !== null && result.status > 0, result.stderr)
+      assert.ok(!fs.existsSync(path.join(failed, 'callgraph.json')))
+      checkCleanup()
+
+      fs.writeFileSync(database, '[]')
+      const unmatched = path.join(dir, 'unmatched')
+      const missing = run(unmatched)
+      assert.ok(missing.status !== null && missing.status > 0, missing.stderr)
+      assert.match(missing.stdout + missing.stderr, /No C translation units/)
+      assert.ok(!fs.existsSync(path.join(unmatched, 'callgraph.json')))
+      checkCleanup()
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
     }
   })
 })

@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.20)
+project(YasaProjectAst LANGUAGES C CXX)
+
+find_package(LLVM CONFIG REQUIRED)
+find_package(Clang CONFIG REQUIRED)
+add_library(yasa-project-ast MODULE project-ast.cpp pch-audit.cpp)
+target_compile_features(yasa-project-ast PRIVATE cxx_std_17)
+target_include_directories(yasa-project-ast SYSTEM PRIVATE ${CLANG_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+target_link_libraries(yasa-project-ast PRIVATE clang-cpp LLVM)
+set_target_properties(yasa-project-ast PROPERTIES PREFIX "")
+
+add_executable(yasa-clang-driver clang-driver.cpp)
+target_compile_features(yasa-clang-driver PRIVATE cxx_std_17)
+target_include_directories(yasa-clang-driver SYSTEM PRIVATE ${CLANG_INCLUDE_DIRS} ${LLVM_INCLUDE_DIRS})
+target_link_libraries(yasa-clang-driver PRIVATE clang-cpp LLVM)
+target_compile_definitions(yasa-clang-driver PRIVATE YASA_CLANG_EXECUTABLE="${LLVM_TOOLS_BINARY_DIR}/clang${CMAKE_EXECUTABLE_SUFFIX}")

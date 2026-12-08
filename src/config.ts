@@ -19,6 +19,7 @@ export interface IncrementalRuntimeConfig {
 }
 
 export interface IConfig {
+  rawClang?: { database: string; compiler?: string; plugin?: string }
   // General
   YASA_MEMORY?: number
   envMode?: string

@@ -132,6 +132,77 @@ against that exact preprocessed input, then mapped to presumed original start
 lines. Project header definitions participate in the UAST. System definitions
 are excluded from the standalone export. Original columns remain unknown.
 
+### Build a C call graph with Clang
+
+The single-language C analyzer uses Tree-sitter by default. Select Clang to read
+macros and include paths from the translation units in a build target's
+`compile_commands.json`. Run this command from the engine directory.
+
+```sh
+node --import tsx src/main.ts --language c --sourcePath /path/to/project \
+  --cAstBackend clang --cCompileCommands /path/to/build/compile_commands.json \
+  --checkerIds callgraph --dumpAllCG --report /path/to/report
+```
+
+The analyzer compiles C entries in the source path and maps active declarations
+back to the project's C source files and headers. When several translation
+units expand a declaration at the same header location, the first expansion is
+retained. Use a compilation database for a single configuration. Selecting a
+header alone requires examining the database's C translation units for active
+declarations in that header. A macro defined locally before a shared include can
+therefore select a different call target in a later translation unit at the same
+site. A function with a textual include inside its body also retains its enclosing
+file's coordinate space for those included statements. The `RAW_CLANG` log entry includes the translation
+unit count, compiler output size and converter diagnostics.
+`sourceFilesWithoutCompileCommands` lists project C source files with no
+matching compilation entry. The analyzer retains those included by a selected
+translation unit, even if preprocessing leaves them empty. `skippedSourceFiles`
+lists the remainder, excluded from the analysis file count. An empty translation
+unit selection or a failed compiler invocation returns a nonzero status.
+
+Clang defaults to `clang` on the executable search path and streams its AST JSON
+directly. To emit only project declarations, build the optional plugin with the
+headers and libraries from the same LLVM/Clang installation as the driver.
+Clang plugins use the compiler's C++ ABI.
+
+```sh
+LLVM_PREFIX=/path/to/llvm
+cmake -S native/clang-project-ast -B build/clang-project-ast \
+  -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$LLVM_PREFIX/lib/cmake/llvm" -DClang_DIR="$LLVM_PREFIX/lib/cmake/clang" \
+  -DCMAKE_C_COMPILER="$LLVM_PREFIX/bin/clang" -DCMAKE_CXX_COMPILER="$LLVM_PREFIX/bin/clang++"
+cmake --build build/clang-project-ast
+node --import tsx src/main.ts --language c --sourcePath /path/to/project \
+  --cAstBackend clang --cCompileCommands /path/to/build/compile_commands.json \
+  --cCompiler "$LLVM_PREFIX/bin/clang" --cClangPlugin build/clang-project-ast/yasa-project-ast.so \
+  --workerCount 4 --checkerIds callgraph --dumpAllCG --report /path/to/report
+```
+
+For Homebrew LLVM, set `LLVM_PREFIX=$(brew --prefix llvm)`.
+
+For repeated CLI use, compile the engine to CommonJS once from the engine
+directory. The following invocation starts a fresh analysis with one worker.
+
+```sh
+./node_modules/.bin/tsc -p tsconfig.json
+node dist/main.js --language c --sourcePath /path/to/project \
+  --cAstBackend clang --cCompileCommands /path/to/build/compile_commands.json \
+  --cCompiler "$LLVM_PREFIX/bin/clang" --cClangPlugin build/clang-project-ast/yasa-project-ast.so \
+  --workerCount 1 --checkerIds callgraph --dumpAllCG --report /path/to/report
+```
+
+CMake also builds `yasa-clang-driver` next to the plugin. With a matching
+compiler, `--workerCount 1` keeps one Clang process alive and creates a fresh
+compiler instance for each translation unit. A higher count lets Clang parse
+independent units concurrently. YASA consumes the results in database order.
+The `transport` field in `RAW_CLANG` records which path ran.
+
+Units with identical flags and the same initial header may share a precompiled
+header during the scan. The first unit uses the full source. Clang checks the
+include guard and context-sensitive macros before YASA enables reuse.
+`precompiledHeaderUnits` reports how many units used it.
+
+### Analyze a mixed C and C++ build profile
+
 The mixed-language analysis CLI accepts `--astBackend clang` with its existing
 compilation database and build profile. It binds native declaration IDs to the
 compiler symbol index, then passes UAST to the existing C-family analyzer.

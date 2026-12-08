@@ -9,7 +9,7 @@ import type { ConstantResolver } from './compiler-constants'
 import { decodeClangString } from './clang-string'
 
 type Ast = { kind?: string; id?: string; name?: string; inner?: Ast[]; [key: string]: any }
-type Context = { scopes: string[]; languageLinkage: string; inFunction?: boolean; inTemplate?: boolean; aggregateFieldDefault?: boolean; defaultStack?: string[]; localTypes?: Set<string>; fixedPointers?: Map<string, Destruction>; bindingObject?: { id: string; name: string } }
+type Context = { scopes: string[]; languageLinkage: string; inFunction?: boolean; inTemplate?: boolean; aggregateFieldDefault?: boolean; defaultStack?: string[]; localTypes?: Set<string>; fixedPointers?: Map<string, Destruction>; bindingObject?: { id: string; name: string }; cLabels?: { unindexedBody?: Ast } }
 type Destruction = {
   owner: string; trivial: boolean; method?: Ast; implicitBody: boolean; simpleMembers: boolean
   virtual: boolean; final: boolean; hasBases: boolean; plainLayout: boolean; declaresDeallocator: boolean
@@ -147,9 +147,10 @@ export interface ClangUastOptions {
 export class ClangUastConverter {
   private implicitArrayBudget = 4096
   private caseRangeBudget = 4096
-  private readonly coordinates: RawCoordinates
-  private readonly bytes: Buffer
-  private readonly unsupported = new Map<string, number>()
+  private coordinates: RawCoordinates
+  private bytes: Buffer
+  private physicalSource?: string
+  private unsupported = new Map<string, number>()
   private readonly body: any[] = []
   private readonly recordFields = new Map<string, Array<string | undefined>>()
   private readonly recordMembers = new Map<string, Set<string>>()
@@ -194,13 +195,30 @@ export class ClangUastConverter {
   private readonly pendingDefaults: Array<{ arguments: any[]; index: number; key: string; context: Context; parameterIndex: number }> = []
   private readonly labelOffsets = new Map<string, number>()
 
-  constructor(private readonly options: ClangUastOptions) {
-    this.bytes = Buffer.from(options.raw)
-    this.coordinates = new RawCoordinates(this.bytes)
+  constructor(private options: ClangUastOptions, sourceBytes = Buffer.from(options.raw),
+    coordinates = new RawCoordinates(sourceBytes)) {
+    this.coordinates = coordinates
+    this.bytes = sourceBytes
+  }
+
+  /** Direct source AST offsets are relative to the physical file of each declaration. */
+  useSource(options: ClangUastOptions, coordinates: RawCoordinates, bytes: Buffer, unsupported = this.unsupported): void {
+    this.options = options
+    this.coordinates = coordinates
+    this.bytes = bytes
+    this.unsupported = unsupported
+    const first = options.sourceMap[0]
+    this.physicalSource = options.sourceMap.length === 1 && first.generatedStartLine === 1 &&
+      first.origin.line === 1 && !first.origin.system && first.origin.file === options.sourcefile &&
+      first.origin.physicalFile === options.sourcefile ? options.sourcefile : undefined
   }
 
   private offset(location: any): number | undefined {
-    const value = location?.expansionLoc?.offset ?? location?.offset
+    // The project plugin sends statement starts as offsets and ends as
+    // [offset, token length, optional macro flag]. Synthetic ranges can reuse
+    // an end point as their start (for instance, a member name).
+    const value = typeof location === 'number' ? location : Array.isArray(location) ? location[0] :
+      location?.expansionLoc?.offset ?? location?.offset
     return Number.isSafeInteger(value) && value >= 0 ? value : undefined
   }
 
@@ -222,18 +240,26 @@ export class ClangUastConverter {
     if (start !== undefined) {
       const position = this.coordinates.location(start)
       value.loc = { sourcefile: this.options.sourcefile, start: position,
-        end: this.coordinates.location(end === undefined ? start : end + (final?.tokLen || 0)) }
-      const origin = mapOrigin(this.options.sourceMap, position.line)
+        end: this.coordinates.location(end === undefined ? start : end + (Array.isArray(final) ? final[1] : final?.tokLen || 0)) }
       value._meta = { ...value._meta, clang: { kind: node.kind, id: node.id, type: node.type?.qualType, mangledName: node.mangledName }, originalColumnKnown: false }
-      if (origin) value._meta.originalLocation = { sourcefile: origin.file, physicalFile: origin.physicalFile, start: { line: origin.line } }
+      if (this.physicalSource && position.line >= 1 && position.line <= this.options.sourceMap[0].generatedEndLine) {
+        value._meta.originalLocation = { sourcefile: this.physicalSource, physicalFile: this.physicalSource, start: { line: position.line } }
+      } else {
+        const origin = mapOrigin(this.options.sourceMap, position.line)
+        if (origin) value._meta.originalLocation = { sourcefile: origin.file, physicalFile: origin.physicalFile, start: { line: origin.line } }
+      }
     }
     return value
   }
 
   private text(node: Ast): string {
     const start = this.begins(node)
-    const end = this.offset(node.range?.end)
-    return start === undefined || end === undefined ? '' : this.bytes.subarray(start, end + (node.range?.end?.tokLen || 0)).toString('utf8')
+    const point = node.range?.end
+    const end = this.offset(point)
+    // A macro's expansion token contributes to its displayed extent, but
+    // Clang supplies no physical spelling length on the outer macro location.
+    const spellingLength = Array.isArray(point) ? (point[2] ? 0 : point[1]) : point?.tokLen || 0
+    return start === undefined || end === undefined ? '' : this.bytes.subarray(start, end + spellingLength).toString('utf8')
   }
 
   private identifier(name: string, node: Ast, declarationId?: string): any {
@@ -371,7 +397,8 @@ export class ClangUastConverter {
 
   private lowerSimpleBackedges(body: Ast): Ast {
     if (this.options.language !== 'c' || body.kind !== 'CompoundStmt') return body
-    const top = [...(body.inner || [])]
+    if (!body.inner?.some(node => node.kind === 'LabelStmt' && node.declId && node.inner?.[0])) return body
+    const top = [...body.inner]
     const nodes = (roots: Ast[]): Ast[] => {
       const pending = [...roots], result: Ast[] = []
       while (pending.length) { const node = pending.pop()!; result.push(node); pending.push(...(node.inner || [])) }
@@ -443,21 +470,42 @@ export class ClangUastConverter {
     if (node.previousDecl) this.subscriptFields.set(node.previousDecl, field.name)
   }
 
+  private indexFunctionBody(body: Ast, localTypes?: Set<string>): void {
+    const pending = [body]
+    while (pending.length) {
+      const statement = pending.pop()!
+      if (localTypes) {
+        if (statement.kind === 'UsingDirectiveDecl') localTypes.add('*')
+        else if (['CXXRecordDecl', 'EnumDecl', 'TypeAliasDecl', 'TypedefDecl', 'UsingDecl', 'NamespaceAliasDecl'].includes(statement.kind || ''))
+          localTypes.add(statement.name?.split('::').at(-1) || '*')
+      }
+      if (statement.kind === 'LabelStmt' && statement.declId) {
+        this.labels.set(statement.declId, statement.name || '_')
+        const offset = this.begins(statement)
+        if (offset !== undefined) this.labelOffsets.set(statement.declId, offset)
+      }
+      if (statement.inner) pending.push(...statement.inner)
+    }
+  }
+
   private function(node: Ast, context: Context): any {
     const children = node.inner || []
-    const methodDeclaration = this.methodDeclarations.get(node.previousDecl)
-    if (node.id && methodDeclaration) this.methodDeclarations.set(node.id, methodDeclaration)
-    const previous = this.parameterDefaults.get(node.previousDecl)
     const parameters = children.filter(child => child.kind === 'ParmVarDecl')
-    const defaults = parameters.map((parameter, index) => {
-      // Compiler-generated copy operations can read an unnamed source parameter.
-      if (this.options.language === 'cpp' && !parameter.name && parameter.id && parameter.isUsed)
-        this.unnamedParameters.set(parameter.id, `<parameter.${index}>`)
-      const value = parameter.inner?.filter(child => !child.kind?.endsWith('Attr')).at(-1)
-      return value ? { node: value, context } : previous?.[index]
-    })
-    if (node.id) this.parameterDefaults.set(node.id, defaults)
-    if (node.kind === 'CXXConstructorDecl') this.parameterDefaults.set(context.scopes.join('::') + '|' + node.type?.qualType, defaults)
+    const cpp = this.options.language === 'cpp'
+    const methodDeclaration = cpp ? this.methodDeclarations.get(node.previousDecl) : undefined
+    if (cpp) {
+      if (node.id && methodDeclaration) this.methodDeclarations.set(node.id, methodDeclaration)
+      const previous = this.parameterDefaults.get(node.previousDecl)
+      const defaults = parameters.map((parameter, index) => {
+        // Compiler-generated copy operations can read an unnamed source parameter.
+        if (!parameter.name && parameter.id && parameter.isUsed)
+          this.unnamedParameters.set(parameter.id, `<parameter.${index}>`)
+        const value = parameter.inner?.filter(child => !child.kind?.endsWith('Attr')).at(-1)
+        return value ? { node: value, context } : previous?.[index]
+      })
+      if (node.id) this.parameterDefaults.set(node.id, defaults)
+      if (node.kind === 'CXXConstructorDecl') this.parameterDefaults.set(context.scopes.join('::') + '|' + node.type?.qualType, defaults)
+    }
     const body = children.find(child => child.kind === 'CompoundStmt' || child.kind === 'CXXTryStmt')
     if (!body) {
       const prototype: any = this.attach(UAST.noop(), node)
@@ -466,26 +514,22 @@ export class ClangUastConverter {
     }
     if (node.kind === 'CXXConstructorDecl' && node.mangledName) this.constructorBodies.add(node.mangledName)
     if (node.name === 'operator[]') this.indexAccessor(node, body)
-    const pending = [body]
-    const localTypes = new Set(context.localTypes)
-    while (pending.length) {
-      const statement = pending.pop()!
-      if (statement.kind === 'UsingDirectiveDecl') localTypes.add('*')
-      else if (['CXXRecordDecl', 'EnumDecl', 'TypeAliasDecl', 'TypedefDecl', 'UsingDecl', 'NamespaceAliasDecl'].includes(statement.kind || ''))
-        localTypes.add(statement.name?.split('::').at(-1) || '*')
-      if (statement.kind === 'LabelStmt' && statement.declId) {
-        this.labels.set(statement.declId, statement.name || '_')
-        const offset = this.begins(statement)
-        if (offset !== undefined) this.labelOffsets.set(statement.declId, offset)
-      }
-      pending.push(...(statement.inner || []))
+    const functionContext: Context = { ...context, inFunction: true }
+    if (cpp) {
+      functionContext.localTypes = new Set(context.localTypes)
+      functionContext.fixedPointers = new Map()
+      this.indexFunctionBody(body, functionContext.localTypes)
+    } else {
+      // Most C functions need no label lookup. Keep the original body for forward
+      // targets and for labels inside expressions the converter later folds.
+      functionContext.cLabels = { unindexedBody: body }
     }
     const functionType = node.type?.qualType || ''
     const trailingReturn = functionType.lastIndexOf(' -> ')
     const returnType = node.kind === 'CXXConstructorDecl' || node.kind === 'CXXDestructorDecl'
       ? 'void' : trailingReturn >= 0 ? functionType.slice(trailingReturn + 4) : functionType.split(' (')[0]
-    let functionBody = this.statement(this.lowerSimpleBackedges(body), { ...context, inFunction: true, localTypes, fixedPointers: new Map() })
-    const initializers = children.filter(child => child.kind === 'CXXCtorInitializer')
+    let functionBody = this.statement(this.lowerSimpleBackedges(body), functionContext)
+    const initializers = cpp ? children.filter(child => child.kind === 'CXXCtorInitializer') : []
     if (initializers.length) {
       const statements = initializers.map(initializer => {
         const input = initializer.inner?.[0]
@@ -621,9 +665,17 @@ export class ClangUastConverter {
     // Anonymous aggregates occupy one slot; unnamed bitfields do not.
     const fields = [...(node.bases || []).map(() => undefined), ...(node.inner || [])
       .filter(child => child.kind === 'FieldDecl' && (child.name || !child.isBitfield)).map(child => child.name)]
-    this.recordFields.set(recordFieldKey([...context.scopes, name].join('::')), fields)
-    this.recordFields.set(recordFieldKey(name), fields)
     const scopes = [...context.scopes, name]
+    const qualifiedName = scopes.join('::')
+    this.recordFields.set(recordFieldKey(qualifiedName), fields)
+    this.recordFields.set(recordFieldKey(name), fields)
+    const result: any = this.attach(UAST.classDefinition(this.identifier(name, node, node.id), [], []), node)
+    result._meta.kind = node.tagUsed || 'class'
+    result._meta.qualifiedName = qualifiedName
+    if (this.options.language === 'c') {
+      result.body.push(...this.declarations(node.inner || [], { ...context, scopes }))
+      return result
+    }
     for (const member of node.inner || []) {
       if (member.kind === 'CXXMethodDecl' && member.id && member.mangledName) {
         // An implicit override need not have a virtual flag or an OverrideAttr in the JSON.
@@ -668,14 +720,11 @@ export class ClangUastConverter {
       const initializer = field.inner?.filter(child => !child.kind?.endsWith('Attr')).at(-1)
       if (field.id && initializer) this.fieldDefaults.set(field.id, { node: initializer, name: field.name, context: { ...context, scopes } })
     }
-    const result: any = this.attach(UAST.classDefinition(this.identifier(name, node, node.id), [], []), node)
     const owner = { ast: result, scopes, inTemplate: context.inTemplate }
     if (rootId) this.records.set(rootId, owner)
     if (node.id) this.records.set(node.id, owner)
     if (node.previousDecl) this.records.set(node.previousDecl, owner)
 
-    result._meta.kind = node.tagUsed || 'class'
-    result._meta.qualifiedName = [...context.scopes, name].join('::')
     const declaredMembers = (node.inner || []).filter(child => !child.isImplicit &&
       ['FieldDecl', 'CXXMethodDecl'].includes(child.kind || '') && child.name)
     if (node.bases?.length) {
@@ -1118,8 +1167,9 @@ export class ClangUastConverter {
   }
 
   private typePredicate(node: Ast): boolean | undefined {
+    if (this.options.language !== 'cpp') return undefined
     const operation = /^(__is_same|__is_same_as|__is_enum)\s*\(/.exec(this.text(node))?.[1]
-    if (!operation || this.options.language !== 'cpp') return undefined
+    if (!operation) return undefined
     const operand = (type: Ast | undefined): { id: string; kind: string; qualifiers: string } | undefined => {
       if (!type) return undefined
       let qualifiers = ''
@@ -1992,6 +2042,10 @@ export class ClangUastConverter {
       }
       case 'LabelStmt': return this.attach(UAST.labeledStatement(this.identifier(node.name || '_', node), this.statement(children[0], context)), node)
       case 'GotoStmt': {
+        if (context.cLabels?.unindexedBody) {
+          this.indexFunctionBody(context.cLabels.unindexedBody)
+          context.cLabels.unindexedBody = undefined
+        }
         const statement: any = this.attach(UAST.noop(), node)
         statement._meta.goto = this.labels.get(node.targetLabelDeclId) || node.targetLabelDeclId
         const target = this.labelOffsets.get(node.targetLabelDeclId)
@@ -2434,10 +2488,37 @@ export class ClangUastConverter {
       this.importedRecords.set([...scopes, target.name].join('::'), target.id)
   }
 
-  add(node: Ast): void {
+  /** Restore duplicate C layouts in declaration order, including nested tags and TU-local enum IDs. */
+  restoreCLayout(node: Ast, scope = ''): void {
+    if (this.options.language === 'c' && node.kind === 'RecordDecl' && Array.isArray(node.cRecordFields) &&
+        node.cRecordFields.every((name: unknown) => typeof name === 'string')) {
+      const name = node.name || 'anonymous_record'
+      const qualified = scope ? scope + '::' + name : name
+      this.recordFields.set(recordFieldKey(qualified), node.cRecordFields)
+      this.recordFields.set(recordFieldKey(name), node.cRecordFields)
+      if (node.cNestedLayouts !== undefined) {
+        if (!Array.isArray(node.cNestedLayouts)) throw new Error('Invalid nested Clang C layouts')
+        for (const child of node.cNestedLayouts) this.restoreCLayout(child, qualified)
+      }
+      return
+    }
+    if (this.options.language === 'c' && node.kind === 'EnumDecl' && Array.isArray(node.cEnumValues)) {
+      for (const item of node.cEnumValues) {
+        if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' ||
+            typeof item[1] !== 'string' || !/^-?\d+$/.test(item[1])) throw new Error('Invalid Clang enum layout')
+        this.enumValues.set(item[0], item[1])
+      }
+      return
+    }
+    throw new Error('Invalid Clang C layout')
+  }
+
+  add(node: Ast): any[] {
     if (node.kind === 'UsingShadowDecl') this.indexImportedRecord(node, [])
-    if (node.isImplicit || !this.includesDeclaration(node)) return
-    this.body.push(...this.flatten([this.visit(node)]))
+    if (node.isImplicit || !this.includesDeclaration(node)) return []
+    const declarations = this.flatten([this.visit(node)])
+    this.body.push(...declarations)
+    return declarations
   }
 
   private templateConstantValue(id: string, initializer: Ast, type: string): number | boolean | undefined {
