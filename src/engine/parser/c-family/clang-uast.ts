@@ -48,6 +48,10 @@ const scalarValueType = (node: Ast) => canonicalType(node).replace(/\bconst\b/g,
 // are assembled from individual TemplateArguments. Preserve quoted tokens.
 const recordFieldKey = (name: string) => /['"]/.test(name) ? name : name.replace(/,\s+/g, ',')
 const ordinaryScalar = (type: string) => !/\bvolatile\b/.test(type) && (isArithmetic(type) || type.endsWith('*') && !type.endsWith('::*'))
+// Some libc++ ASTs retain only the public typedef on the receiver of operator[].
+const standardStringAliases: Readonly<Record<string, string>> = {
+  string: 'char', wstring: 'wchar_t', u8string: 'char8_t', u16string: 'char16_t', u32string: 'char32_t',
+}
 function fixedStdArray(type: string) {
   const match = /^(?:const )?std::(?:__\w+::)?array<([^<>,]+),\s*([1-9]\d*)>$/.exec(type)
   return match && ordinaryScalar(match[1]) ? { element: match[1], length: match[2] } : undefined
@@ -2262,10 +2266,11 @@ export class ClangUastConverter {
           if (fixed && node.valueCategory === 'lvalue' && [fixed.element, 'const ' + fixed.element].includes(canonicalType(node)))
             call._meta.clangContainerCandidate = 'array'
           const container = /^std::(?:__\w+::)?(vector|basic_string)<([^<>,]+)>$/.exec(receiver)
-          const element = container?.[2].trim()
-          if (container && element && element !== 'bool' && node.valueCategory === 'lvalue' &&
+          const alias = !container && /^std::(?:__\w+::)?(string|wstring|u8string|u16string|u32string)$/.exec(receiver)
+          const element = container?.[2].trim() || (alias ? standardStringAliases[alias[1]] : undefined)
+          if (element && element !== 'bool' && node.valueCategory === 'lvalue' &&
               (canonicalType(node) === element || canonicalType(node) === 'const ' + element || canonicalType(node) === element + ' const')) {
-            call._meta.clangContainerCandidate = container[1]
+            call._meta.clangContainerCandidate = container?.[1] || 'basic_string'
           }
         }
         return call

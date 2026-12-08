@@ -133,17 +133,18 @@ function prepareAll(): void {
   console.log(`[mixed-build] all ${GOLD.cases.length} frozen fixtures compiled/linked before first new-mode scan; evidence: ${runRoot}`)
 }
 
-function scan(item: PreparedCase) {
+function scan(item: PreparedCase, extraArgs: string[] = []) {
   assert.ok(!fs.existsSync(item.report), 'Every invocation must use a fresh report directory')
   const argv = ['--import', 'tsx', 'src/main.ts', '--sourcePath', item.source,
     '--language', 'c-cpp', '--compileCommands', item.database,
-    '--buildProfile', item.profile, '--report', item.report,
+    '--buildProfile', item.profile, '--report', item.report, ...extraArgs,
     ...(item.gold.goldName.startsWith('cpp_to_c_') ? ['--dumpAllCG'] : []),
   ]
   const result = spawnSync(process.execPath, argv, {
     cwd: ENGINE, encoding: 'utf8', shell: false, timeout: 120_000, maxBuffer: 32 * 1024 * 1024,
   })
-  fs.writeFileSync(path.join(path.dirname(item.report), 'cli.log'), `${JSON.stringify([process.execPath, ...argv])}\nexit=${result.status}; signal=${result.signal}\n${result.stdout || ''}\n${result.stderr || ''}`)
+  const logFile = extraArgs.length ? item.report + '.log' : path.join(path.dirname(item.report), 'cli.log')
+  fs.writeFileSync(logFile, `${JSON.stringify([process.execPath, ...argv])}\nexit=${result.status}; signal=${result.signal}\n${result.stdout || ''}\n${result.stderr || ''}`)
   assert.ifError(result.error)
   assert.strictEqual(result.signal, null, `CLI terminated by ${result.signal}`)
   return result
@@ -183,6 +184,22 @@ function readResults(item: PreparedCase): any[] {
 describe('mixed C/C++ public CLI acceptance (frozen gold)', function () {
   this.timeout(300_000)
   before(function () { prepareAll() })
+
+  for (const suffix of ['T', 'F']) {
+    it(`resolves the registered variable to its C++ definition in graph-only mode (${suffix})`, () => {
+      const original = prepared.get(`c_registers_cpp_callback_${suffix}`)!
+      const item = { ...original, report: original.report + '-clang-graph' }
+      const child = scan(item, ['--astBackend', 'clang', '--callgraphOnly', '--dumpAllCG'])
+      assert.strictEqual(child.status, 0, child.stderr + child.stdout)
+      const graph = json(path.join(item.report, 'callgraph.json')).domains[0].graph
+      const targets = Object.values<any>(graph.edges)
+        .filter(edge => graph.nodes[edge.sourceNodeId]?.funcDef?.name === 'c_dispatch' &&
+          edge.callSite?.loc?.sourcefile === path.join(item.source, 'main.c') && edge.callSite.loc.start.line === 6)
+        .map(edge => graph.nodes[edge.targetNodeId]?.funcDef)
+        .map(def => [def?.name, def?.loc.sourcefile, def?.loc.start.line])
+      assert.deepStrictEqual(targets, [['cpp_callback', path.join(item.source, 'callback.cpp'), 2]])
+    })
+  }
 
   for (const gold of GOLD.cases.filter(item => item.outcome !== 'failure')) {
     it(`${gold.goldName}: ${gold.outcome}, complete selected-unit coverage`, function () {

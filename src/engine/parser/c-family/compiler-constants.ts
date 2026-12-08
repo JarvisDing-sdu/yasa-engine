@@ -47,6 +47,7 @@ export function compilerConstantResolver(context: BuildContext, directory: strin
       // Bound total output (and therefore readline's largest possible line).
       let bytes = 0
       let streamFailed = false
+      let machOExactNames: Set<string> | undefined
       child.stdout.on('data', (chunk: Buffer) => {
         bytes += chunk.length
         if (bytes > 64 * 1024 * 1024) child.kill('SIGKILL')
@@ -57,16 +58,27 @@ export function compilerConstantResolver(context: BuildContext, directory: strin
         child.kill('SIGKILL')
       })
       lines.on('line', line => {
+        if (line.startsWith('target datalayout = ') && line.includes('-m:o-')) machOExactNames = new Set()
         if (!line.startsWith('@') || line.length > 16384) return
         const separator = line.indexOf(' = ')
         if (separator < 2) return
         const symbol = line.slice(1, separator).replace(/^"([^"\\]+)"$/, '$1')
-        const type = targets.get(symbol)
+        // The IR name omits the Mach-O assembler prefix present in Clang's AST.
+        // Select the ABI from this module, including when cross-compiling.
+        let key = symbol
+        if (machOExactNames && symbol.startsWith('__Z') && targets.has(symbol)) {
+          machOExactNames.add(symbol)
+          values.delete(symbol) // Discard any earlier alias even if this exact value is not representable.
+        } else if (machOExactNames && symbol.startsWith('_Z') && !targets.has(symbol)) {
+          key = '_' + symbol
+          if (machOExactNames.has(key)) return
+        }
+        const type = targets.get(key)
         if (!type) return
         const match = /^(?:[a-zA-Z_][\w.]* )*constant i(\d+) (-?\d+|true|false)(?:,|$)/.exec(line.slice(separator + 3))
         if (!match) return
         const value = integerValue(type, Number(match[1]), match[2])
-        if (value !== undefined) values.set(symbol, value)
+        if (value !== undefined) values.set(key, value)
       })
       child.once('error', () => resolve(new Map()))
       child.once('close', code => resolve(code === 0 && !streamFailed && bytes <= 64 * 1024 * 1024 ? values : new Map()))

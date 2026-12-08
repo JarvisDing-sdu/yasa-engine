@@ -71,6 +71,21 @@ describe('Engine consumption of Clang-produced UAST', function () {
     assert.ok(pairs.has('main->leaf'), JSON.stringify([...pairs]))
   })
 
+  it('keeps file-local callback variables separate and resolves an externally linked slot across files', () => {
+    const { graph } = scan('registered-variables', {
+      'slots.h': 'using Fn = void (*)(); extern Fn shared; void set_left(Fn); void set_right(Fn);',
+      'left.cpp': '#include "slots.h"\nstatic Fn slot; Fn shared; void set_left(Fn fn){slot=fn; shared=fn;} void left(){slot();}',
+      'right.cpp': '#include "slots.h"\nstatic Fn slot; void set_right(Fn fn){slot=fn;} void right(){slot();} void other(){shared();}',
+      'install.cpp': '#include "slots.h"\nstatic void one(){} static void two(){} void install(){set_left(one); set_right(two);}',
+    }, true, true)
+    for (const [caller, target] of [['left', 'one'], ['right', 'two'], ['other', 'one']]) {
+      const targets = Object.values<any>(graph.edges)
+        .filter(edge => graph.nodes[edge.sourceNodeId]?.funcDef?.name === caller)
+        .map(edge => graph.nodes[edge.targetNodeId]?.funcDef)
+      assert.deepStrictEqual(targets.map(def => [def?.name, path.basename(def?.loc.sourcefile || '')]), [[target, 'install.cpp']])
+    }
+  })
+
   it('connects function arguments stored in callback fields across translation units', () => {
     const { graph } = scan('registered-callbacks', {
       'jobs.h': 'struct Job {void (*work)(void); void (*done)(void);}; void bind(struct Job*, void (*)(void), void (*)(void));',

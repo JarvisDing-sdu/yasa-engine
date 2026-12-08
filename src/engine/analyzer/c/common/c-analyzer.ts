@@ -691,6 +691,17 @@ class CAnalyzer extends Analyzer {
     return result
   }
 
+  hasResolvedVariableCallback(callee: any, formal: any): boolean {
+    for (const candidate of this.callbacks.candidatesForFormal(callee, formal)) {
+      if (this.callbackDefinitions(candidate).length) return true
+    }
+    return false
+  }
+
+  private callbackDefinitions({ name, file }: { name: string; file: string }): any[] {
+    return definitionsOf(this.moduleScopes.get(file)?.value?.[name] ?? this.topScope.value[name])
+  }
+
   /**
    * 完整调用图：通过函数指针字段的调用（`x->f(...)`），把汇总中写入该字段的每个函数
    * 报告给调用图 checker。只记录调用边，不执行候选函数，污点分析不受影响。
@@ -700,9 +711,8 @@ class CAnalyzer extends Analyzer {
    */
   private reportCallbackTargets(scope: any, node: any, state: any): void {
     if (!this.checkerManager?.checkAtFunctionCallBefore) return
-    for (const { name, file } of this.callbacks.candidatesFor(node?.callee)) {
-      const value = this.moduleScopes.get(file)?.value?.[name] ?? this.topScope.value[name]
-      for (const fclos of definitionsOf(value)) {
+    for (const candidate of this.callbacks.candidatesFor(node?.callee)) {
+      for (const fclos of this.callbackDefinitions(candidate)) {
         this.checkerManager.checkAtFunctionCallBefore(this, scope, node, state, {
           fclos,
           pcond: state.pcond,

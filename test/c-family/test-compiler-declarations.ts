@@ -45,6 +45,22 @@ describe('streaming compiler declarations', () => {
     return metadata
   }
 
+  it('distinguishes out-of-line template static member patterns from concrete dynamic initializers', async () => {
+    const source = [
+      'struct Startup { Startup(); };',
+      'template<class T> struct Holder { static Startup value; };',
+      'template<class T> Startup Holder<T>::value;',
+      'template<> Startup Holder<int>::value{};',
+    ].join('\n')
+    const child = spawnSync('clang++', ['-std=c++17', '-x', 'c++', '-Xclang', '-ast-dump=json', '-fsyntax-only', '-'],
+      { input: source, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stderr)
+    const metadata = await read(JSON.parse(child.stdout))
+    const constructors = metadata.unsupported.filter(item => item.kind === 'CXXConstructExpr')
+    assert.ok(constructors.some(item => !item.globalInitializer && item.offset === source.indexOf('value;', source.indexOf('Holder<T>::'))))
+    assert.ok(constructors.some(item => item.globalInitializer && item.offset === source.indexOf('value{}')))
+  })
+
   it('replays bounded declaration groups in order with the same metadata as streaming', async () => {
     const file = path.join(directory, 'grouped.json')
     const nodes = Array.from({ length: 12 }, (_, i) => variable('v' + i, i, { note: '中 ",] } \\ {}' }))

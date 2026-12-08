@@ -16,6 +16,11 @@ export interface CallbackCandidate {
   file: string
 }
 
+interface Registration {
+  destinations: Set<string>
+  arguments: Map<string, CallbackCandidate>
+}
+
 const SKIP_KEYS = new Set(['loc', '_meta', 'parent', 'varType', 'returnType', 'as'])
 
 /**
@@ -31,19 +36,33 @@ function unwrap(node: any): any {
   return current
 }
 
-/** 全项目的“struct.字段 → 写入的函数”汇总 */
+// The compiler key includes the link domain and, for internal linkage, the translation unit.
+function variableKey(node: any): string | undefined {
+  const symbol = node?.type === 'Identifier' && node._meta?.cFamilySymbol
+  return symbol?.kind === 'variable' && symbol.global ? 'variable:' + symbol.key : undefined
+}
+
+function callTarget(callee: any): any {
+  let current = unwrap(callee)
+  while (current?.type === 'DereferenceExpression') current = unwrap(current.argument)
+  return current
+}
+
+/** Per-domain callback targets indexed by struct field or compiler-bound storage. */
 export class CCallbackIndex {
   private targets = new Map<string, CallbackCandidate[]>()
 
   // A registration function can store a formal parameter in a field while
   // callers in other translation units supply the concrete function address.
-  private registrations = new Map<string, { fields: Set<string>; arguments: Map<string, CallbackCandidate> }>()
+  private registrations = new Map<string, Registration>()
+  // Clang declaration IDs are local to one compiler invocation.
+  private variableFormals = new Map<string, Registration>()
 
   private registration(symbol: string, index: number) {
     const slot = symbol + ':' + index
     let entry = this.registrations.get(slot)
     if (!entry) {
-      entry = { fields: new Set(), arguments: new Map() }
+      entry = { destinations: new Set(), arguments: new Map() }
       this.registrations.set(slot, entry)
     }
     return entry
@@ -69,10 +88,10 @@ export class CCallbackIndex {
       if (node.type === 'FunctionDefinition') owner = node
       if (node.type === 'CallExpression') this.recordFunctionArguments(node, file)
       if (node.type === 'AssignmentExpression' && node.operator === '=') {
-        const key = this.fieldKey(node.left)
+        const key = this.fieldKey(node.left) || variableKey(node.left)
         const name = this.functionName(node.right)
         if (key && name) this.add(key, name, file)
-        if (key) this.recordParameterStore(key, owner, node.right)
+        if (key) this.recordParameterStore(key, owner, node.right, file)
       } else if (node.type === 'VariableDeclaration' && node.init) {
         this.fromInitializer(this.types.keyInitializer(node.init, node.varType), node.varType, file, 0)
       }
@@ -83,37 +102,44 @@ export class CCallbackIndex {
 
   private recordFunctionArguments(call: any, file: string): void {
     const symbol = call.callee?._meta?.cFamilySymbol
-    if (symbol?.kind !== 'function' || symbol.languageLinkage !== 'C') return
+    if (symbol?.kind !== 'function') return
     for (const [index, argument] of call.arguments.entries()) {
-      const value = argument?.type === 'ReferenceExpression' ? argument.argument : argument
+      const value = unwrap(argument)
       const target = value?.type === 'Identifier' && value._meta?.cFamilySymbol
       if (target?.kind !== 'function') continue
       const slot = this.registration(symbol.key, index)
       slot.arguments.set(target.key, { name: target.key, file })
-      for (const field of slot.fields) this.add(field, target.key, file)
+      for (const destination of slot.destinations) this.add(destination, target.key, file)
     }
   }
 
-  private recordParameterStore(field: string, owner: any, rhs: any): void {
+  private recordParameterStore(destination: string, owner: any, rhs: any, file: string): void {
     const symbol = owner?.id?._meta?.cFamilySymbol
     const id = rhs?._meta?.clangDeclarationId
-    if (rhs?.type !== 'Identifier' || !id || symbol?.kind !== 'function' || symbol.languageLinkage !== 'C') return
+    if (rhs?.type !== 'Identifier' || !id || symbol?.kind !== 'function') return
+    // Keep the existing C field heuristic. Plain storage has a compiler identity in either language.
+    if (symbol.languageLinkage !== 'C' && !destination.startsWith('variable:')) return
     const index = owner.parameters.findIndex((p: any) => p.id?._meta?.clangDeclarationId === id)
     if (index < 0) return
     const slot = this.registration(symbol.key, index)
-    slot.fields.add(field)
-    for (const candidate of slot.arguments.values()) this.add(field, candidate.name, candidate.file)
+    slot.destinations.add(destination)
+    if (destination.startsWith('variable:')) this.variableFormals.set(file + ':' + id, slot)
+    for (const candidate of slot.arguments.values()) this.add(destination, candidate.name, candidate.file)
   }
 
-  /**
-   * @param callee - 调用表达式的 callee（`x->f`、`(*x->f)`）
-   * @returns 写入该字段的函数；接收者类型未知时为空
-   */
+  /** Only replace a placeholder for this slot's actual registered parameter. */
+  candidatesForFormal(callee: any, formal: any): Iterable<CallbackCandidate> {
+    const key = variableKey(callTarget(callee))
+    const id = formal?._meta?.clangDeclarationId
+    if (!key || !id) return []
+    const slot = this.variableFormals.get(formal.loc?.sourcefile + ':' + id)
+    return slot?.destinations.has(key) ? slot.arguments.values() : []
+  }
+
   candidatesFor(callee: any): CallbackCandidate[] {
-    let current = unwrap(callee)
-    while (current?.type === 'DereferenceExpression') current = unwrap(current.argument)
-    const key = this.fieldKey(current)
-    return (key && this.targets.get(key)) || []
+    const target = callTarget(callee)
+    const key = this.fieldKey(target) || variableKey(target)
+    return key ? this.targets.get(key) || [] : []
   }
 
   /**
