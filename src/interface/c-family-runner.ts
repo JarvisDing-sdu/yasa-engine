@@ -9,6 +9,7 @@ import { readCompilationDatabase } from '../engine/parser/c-family/compilation-d
 import { selectBuildContexts } from '../engine/parser/c-family/build-selection'
 import type { CompilerPreparedUnit } from '../engine/parser/c-family/compiler-preprocess'
 import type { CompileEntry } from '../engine/parser/c-family/build-context'
+import { CompilerVersionCache } from '../engine/parser/c-family/compiler-version'
 import { DependencyDigestCache, preprocessUnit } from '../engine/parser/c-family/compiler-preprocess'
 import type { FamilyParsedUnit } from '../engine/parser/c-family/c-family-ast-builder'
 import { parsePreparedUnit, prepareGraphUast } from '../engine/parser/c-family/c-family-ast-builder'
@@ -256,7 +257,7 @@ async function executeDomainWorker(
     )
   )
   const javascriptWorker = path.join(__dirname, 'c-family-analysis-worker.js')
-  const worker = fs.existsSync(javascriptWorker)
+  const worker = __filename.endsWith('.js') || fs.existsSync(javascriptWorker)
     ? javascriptWorker
     : path.join(__dirname, 'c-family-analysis-worker.ts')
   const args = worker.endsWith('.ts') ? ['--import', 'tsx', worker, job] : [worker, job]
@@ -538,10 +539,11 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     fs.mkdirSync(products)
     const preprocessStarted = Date.now()
     const dependencyCache = new DependencyDigestCache()
+    const versions = new CompilerVersionCache()
     const graphModels = request.callgraphOnly && (request.astBackend ?? 'clang') === 'clang' ? modeledAPIs(originalRules) : undefined
     const prepared = await parallelMap(contexts, request.workers, async (context) => {
       const unit = await preprocessUnit(context, products, undefined, dependencyCache,
-        graphModels ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, graphModels) : undefined)
+        graphModels ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, graphModels) : undefined, versions)
       const row = manifest.units.find((r: any) => r.unitId === context.unitId)
       row.status = unit.status === 'prepared' ? 'prepared' : 'preprocess_failed'
       row.diagnostics = unit.diagnostics

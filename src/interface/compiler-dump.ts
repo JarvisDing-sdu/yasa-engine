@@ -8,6 +8,7 @@ import { Command } from 'commander'
 import { readCompilationDatabase, resolveLanguage } from '../engine/parser/c-family/compilation-database'
 import { selectBuildContexts } from '../engine/parser/c-family/build-selection'
 import type { CompileEntry } from '../engine/parser/c-family/build-context'
+import { CompilerVersionCache } from '../engine/parser/c-family/compiler-version'
 import { compilerArguments, DependencyDigestCache } from '../engine/parser/c-family/compiler-preprocess'
 import { decodeLineMarkers, mapOrigin, projectText } from '../engine/parser/c-family/source-map'
 import { safeArguments } from '../engine/parser/c-family/compiler-export-options'
@@ -15,7 +16,7 @@ import { compilerConstantResolver } from '../engine/parser/c-family/compiler-con
 
 const execute = promisify(execFile)
 
-async function dumpEntry(entry: CompileEntry, database: string, backend: string, dependencyCache: DependencyDigestCache, report?: string) {
+async function dumpEntry(entry: CompileEntry, database: string, backend: string, dependencyCache: DependencyDigestCache, versions: CompilerVersionCache, report?: string) {
   const source = fs.realpathSync(entry.sourceFile)
   const [context] = selectBuildContexts([entry], { version: 1, profileId: 'single-ast-export', units: [{ entryId: entry.entryId, domainId: 'single-ast-export' }] })
   const flags = safeArguments(compilerArguments(context))
@@ -46,7 +47,7 @@ async function dumpEntry(entry: CompileEntry, database: string, backend: string,
           observeConstantMethod: (owner: any, method: any, body: any) => converter.observeConstantMethod(owner, method, body),
           observeConstantInitializer: (declaration: any, initializer: any) => converter.observeConstantInitializer(declaration, initializer),
           shouldRetain: (node: any) => converter.includesDeclaration(node), consume: (node: any) => converter.add(node) }
-      }, dependencyCache)
+      }, dependencyCache, undefined, versions)
       if (prepared.status !== 'prepared') {
         const messages = prepared.diagnostics.map((diagnostic: any) => diagnostic.message)
         for (const file of ['preprocess.stderr', 'declarations.stderr']) {
@@ -124,6 +125,7 @@ export async function runCompilerDumpCLI(args: string[]): Promise<void> {
     const database = fs.realpathSync(path.resolve(opts.cCompileCommands))
     const entries = await readCompilationDatabase(database)
     const dependencyCache = new DependencyDigestCache()
+    const versions = new CompilerVersionCache()
     if (opts.dumpAllAST) {
       if (!opts.report) throw new Error('--dumpAllAST requires --report <new-directory>')
       if (opts.cCompileEntry) throw new Error('--cCompileEntry is only available with --dumpAST')
@@ -153,7 +155,7 @@ export async function runCompilerDumpCLI(args: string[]): Promise<void> {
         const started = Date.now()
         let result
         try {
-          const summary = await dumpEntry(entry, database, opts.cAstBackend, dependencyCache, path.join(output, filename))
+          const summary = await dumpEntry(entry, database, opts.cAstBackend, dependencyCache, versions, path.join(output, filename))
           result = { output: filename, exitCode: 0, ...summary }
         } catch (error: any) {
           console.error(`Compiler AST export failed: ${error.message}`)
@@ -171,7 +173,7 @@ export async function runCompilerDumpCLI(args: string[]): Promise<void> {
     if (chosen.length !== 1) throw new Error(`Expected exactly one matching compile command; found ${chosen.length}. Use --cCompileEntry with an entry ID. Available IDs: ${distinct.map((e) => e.entryId).join(', ') || '(none)'}`)
     const entry = chosen[0]
     if (resolveLanguage(entry) !== opts.language) throw new Error(`Compile command language does not match --language ${opts.language}`)
-    await dumpEntry(entry, database, opts.cAstBackend, dependencyCache, opts.report && path.resolve(opts.report))
+    await dumpEntry(entry, database, opts.cAstBackend, dependencyCache, versions, opts.report && path.resolve(opts.report))
     process.exitCode = 0
   } catch (error: any) {
     if (error.code === 'commander.helpDisplayed') { process.exitCode = 0; return }

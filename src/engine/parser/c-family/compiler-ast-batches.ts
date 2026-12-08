@@ -14,8 +14,105 @@ export function preservesNativeIntegers(text: string): boolean {
   return true
 }
 
+type ByteRange = [number, number]
+
+/** Greedily split only at complete top-level declarations. */
+class RangePlan {
+  readonly ranges: ByteRange[] = []
+  valid = true
+  start = 0
+  private previousComma = -1
+
+  constructor(private firstBudget: number, private restBudget: number) {}
+
+  boundary(end: number, closing: boolean): void {
+    if (!this.valid) return
+    const budget = this.ranges.length ? this.restBudget : this.firstBudget
+    if (end - this.start > budget) {
+      if (this.previousComma < this.start || end - this.previousComma - 1 > this.restBudget) {
+        this.valid = false
+        return
+      }
+      this.ranges.push([this.start, this.previousComma])
+      this.start = this.previousComma + 1
+    }
+    if (closing) this.ranges.push([this.start, end])
+    else this.previousComma = end
+  }
+}
+
+/** Offsets refer to compacted bytes, never UTF-16 indices or the pretty input. */
+export class CompilerAstPlan {
+  private readonly ordinary: RangePlan
+  private readonly replay: RangePlan
+  private readonly prefix: Buffer[] = []
+  private prefixSize = 0
+  private fileState?: fs.BigIntStats
+  private digitsTail = ''
+  mayHaveWideInteger = false
+  bytes = 0
+  innerStart = -1
+  ended = false
+  closed = false
+  invalid = false
+
+  constructor(readonly budget = nativeCompilerAstBudget) {
+    const retained = Math.floor(budget / 4)
+    this.ordinary = new RangePlan(budget, budget)
+    // Retaining the first decoded group does not increase the byte budget for
+    // simultaneously live groups. An oversized declaration uses the ordinary plan.
+    this.replay = new RangePlan(retained, budget - retained)
+  }
+
+  beginInner(offset: number): void {
+    this.innerStart = this.ordinary.start = this.replay.start = offset
+  }
+
+  boundary(offset: number, closing: boolean): void {
+    this.ordinary.boundary(offset, closing)
+    this.replay.boundary(offset, closing)
+    this.ended = closing
+  }
+
+  chunk(bytes: Buffer): void {
+    if (this.prefixSize < 4096 && bytes.length) {
+      const head = Buffer.from(bytes.subarray(0, 4096 - this.prefixSize))
+      this.prefix.push(head)
+      this.prefixSize += head.length
+    }
+    if (!this.mayHaveWideInteger) {
+      const window = this.digitsTail + bytes.toString('latin1')
+      this.mayHaveWideInteger = /[0-9]{16}/.test(window)
+      this.digitsTail = window.slice(-15)
+    }
+    this.bytes += bytes.length
+  }
+
+  seal(file: string): void {
+    this.fileState = fs.statSync(file, { bigint: true })
+  }
+
+  matches(stat: fs.BigIntStats): boolean {
+    const original = this.fileState
+    return !!original && BigInt(this.bytes) === stat.size && original.dev === stat.dev &&
+      original.ino === stat.ino && original.ctimeNs === stat.ctimeNs && original.size === stat.size
+  }
+
+  groups(): { ranges: ByteRange[]; retainFirst: boolean } | undefined {
+    const header = rootHeader.exec(Buffer.concat(this.prefix).toString('latin1'))
+    if (this.invalid || !this.closed || !header || header[0].length !== this.innerStart ||
+        /[^\x09\x0a\x0d\x20-\x7e]/.test(header[0]) || !this.ordinary.valid) return undefined
+    const retainFirst = this.replay.valid && this.replay.ranges.length > 1
+    return { ranges: retainFirst ? this.replay.ranges : this.ordinary.ranges, retainFirst }
+  }
+}
+
 /** Plan bounded reads at commas between complete top-level declarations. */
-export function compilerAstBatches(file: string, maxBytes = nativeCompilerAstBudget): Iterable<AstNode[]> | undefined {
+export function compilerAstBatches(file: string, maxBytes = nativeCompilerAstBudget, plan?: CompilerAstPlan): Iterable<AstNode[]> | undefined {
+  if (plan && plan.budget === maxBytes && plan.matches(fs.statSync(file, { bigint: true }))) {
+    const groups = plan.groups()
+    return groups && readGroups(file, groups.ranges, groups.retainFirst, plan.mayHaveWideInteger)
+  }
   const fd = fs.openSync(file, 'r')
   const ranges: Array<[number, number]> = []
   const chunk = Buffer.allocUnsafe(256 * 1024)
@@ -63,12 +160,28 @@ export function compilerAstBatches(file: string, maxBytes = nativeCompilerAstBud
     }
     if (!rootClosed) return undefined
   } finally { fs.closeSync(fd) }
+  return readGroups(file, ranges, false, true)
+}
+
+function readGroups(file: string, ranges: ByteRange[], retainFirst: boolean, checkIntegers: boolean): Iterable<AstNode[]> {
+  const initial = fs.statSync(file, { bigint: true })
+  const safeRanges = new Set<number>()
+  let first: AstNode[] | undefined
   return {
     *[Symbol.iterator]() {
       const input = fs.openSync(file, 'r')
       try {
+        const stat = fs.fstatSync(input, { bigint: true })
+        if (stat.ino !== initial.ino || stat.dev !== initial.dev || stat.size !== initial.size || stat.ctimeNs !== initial.ctimeNs)
+          throw new RangeError('Compiler AST changed before batch replay')
         const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
         for (const [begin, end] of ranges) {
+          if (first && begin === ranges[0][0]) {
+            const cached = first
+            first = undefined
+            yield cached
+            continue
+          }
           const bytes = Buffer.allocUnsafe(end - begin)
           let offset = 0
           while (offset < bytes.length) {
@@ -77,9 +190,13 @@ export function compilerAstBatches(file: string, maxBytes = nativeCompilerAstBud
             offset += n
           }
           const text = '[' + decoder.decode(bytes) + ']'
-          if (!preservesNativeIntegers(text)) throw new RangeError('Compiler integer needs streaming decoding')
+          if (checkIntegers && !safeRanges.has(begin)) {
+            if (!preservesNativeIntegers(text)) throw new RangeError('Compiler integer needs streaming decoding')
+            safeRanges.add(begin)
+          }
           const nodes = JSON.parse(text)
           if (!nodes.length && ranges.length !== 1) throw new SyntaxError('Empty compiler AST batch')
+          if (retainFirst && begin === ranges[0][0]) first = nodes
           yield nodes
         }
       } finally { fs.closeSync(input) }
