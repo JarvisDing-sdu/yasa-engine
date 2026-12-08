@@ -8,7 +8,7 @@ const path = require('path')
 const AstUtil = require('../../util/ast-util')
 const SourceLine = require('../analyzer/common/source-line')
 const { Errors } = require('../../util/error-code')
-const { addNodeHash } = require('../../util/ast-util')
+const { addNodeHash, isPlainSourceLocation } = AstUtil
 const { getGlobalASTManager } = require('../../util/global-registry')
 const { md5 } = require('../../util/hash-util')
 const { handleException } = require('../analyzer/common/exception-handler')
@@ -146,14 +146,6 @@ function hasValidNodeHash(ast: any, expectedSourcefile: string): boolean {
   return actualSourcefile === expectedSourcefile
 }
 
-function isLineColumn(position: any): boolean {
-  return typeof position?.line === 'number' && typeof position.column === 'number' && Object.keys(position).length === 2
-}
-
-function isPlainSourceLocation(loc: any): boolean {
-  return typeof loc.sourcefile === 'string' && Object.keys(loc).length === 3 && isLineColumn(loc.start) && isLineColumn(loc.end)
-}
-
 type WorkerAstMode = 'serialize' | 'restore'
 
 /**
@@ -192,6 +184,85 @@ function registerExistingHashes(obj: any, astManager: any, visited: Set<any> | n
     if (!visited && key === 'loc' && isPlainSourceLocation(subObj)) continue
     registerExistingHashes(subObj, astManager, visited)
   }
+}
+
+function jsonNumber(value: number): number | null {
+  return Number.isFinite(value) ? value || 0 : null
+}
+
+function copyPosition(pos: any): any {
+  return { ...pos, line: jsonNumber(pos.line), column: jsonNumber(pos.column) }
+}
+
+/**
+ * Give each JSON occurrence its own object, including positions shared across
+ * macro expansions. Optional fields and special numbers follow worker IPC.
+ */
+function expandClangWorkerAliases(root: any): boolean {
+  const seen = new WeakSet<object>([root])
+  const pending = [root]
+  let repeatedNode = false
+  function enqueue(value: any): any {
+    if (typeof value === 'number') return jsonNumber(value)
+    if (value === null || typeof value !== 'object') return value
+    if (seen.has(value)) {
+      value = Array.isArray(value) ? value.slice() : { ...value }
+      if (value.type) {
+        repeatedNode = true
+        delete value.parent
+      }
+    }
+    seen.add(value)
+    pending.push(value)
+    return value
+  }
+  while (pending.length) {
+    const value = pending.pop()
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        const child = value[i]
+        const expanded = child === undefined ? null : enqueue(child)
+        if (!Object.is(child, expanded)) value[i] = expanded
+      }
+    } else {
+      for (const key in value) {
+        if (key === 'parent' || !Object.prototype.hasOwnProperty.call(value, key)) continue
+        const child = value[key]
+        // Fresh copies give each occurrence its own positions without tracking their scalar fields.
+        if (key === 'loc' && child && isPlainSourceLocation(child)) {
+          value[key] = { ...child, start: copyPosition(child.start), end: copyPosition(child.end) }
+          continue
+        }
+        if (key === 'originalLocation' && child && typeof child.sourcefile === 'string' &&
+            typeof child.physicalFile === 'string' && typeof child.start?.line === 'number' &&
+            Object.keys(child).length === 3 && Object.keys(child.start).length === 1) {
+          value[key] = { ...child, start: { line: jsonNumber(child.start.line) } }
+          continue
+        }
+        if (child === undefined) delete value[key]
+        else {
+          const expanded = enqueue(child)
+          if (!Object.is(child, expanded)) value[key] = expanded
+        }
+      }
+    }
+  }
+  return repeatedNode
+}
+
+/** Hash the original aliases as a worker would, then register the expanded occurrences in file order. */
+function processLocalClangWorkerAst(ast: any, file: string): any {
+  const annotated = AstUtil.annotateAST(ast, { sourcefile: file })
+  if (!ast.loc) ast.loc = {}
+  ast.loc.sourcefile = file
+  addNodeHash(ast, undefined, null, { skipPlainSourceLocations: true })
+  if (expandClangWorkerAliases(ast)) {
+    for (const node of annotated) delete node.parent
+    AstUtil.annotateAST(ast, { sourcefile: file })
+  }
+  const manager = getGlobalASTManager()
+  if (manager) registerExistingHashes(ast, manager, null)
+  return ast
 }
 
 /**
@@ -635,6 +706,7 @@ module.exports = {
   parseFileRaw,
   getParser,
   processParsedAst,
+  processLocalClangWorkerAst,
   processProjectAst,
   loadAstFromCache,
   saveAstToCache,

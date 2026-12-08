@@ -90,6 +90,7 @@ export class RawCoordinates {
   private readonly starts = [0]
   private readonly utf16Starts = [0]
   private readonly nonAsciiLines = new Set<number>()
+  private previousLine = 0
 
   constructor(raw: string | Buffer) {
     this.bytes = typeof raw === 'string' ? Buffer.from(raw) : raw
@@ -108,6 +109,13 @@ export class RawCoordinates {
   }
 
   lineAt(offset: number): number {
+    // AST visitors usually request multiple token positions on consecutive lines.
+    const current = this.previousLine
+    if (offset >= this.starts[current] && (current + 1 === this.starts.length || offset < this.starts[current + 1])) return current + 1
+    if (offset >= this.starts[current + 1] && (current + 2 === this.starts.length || offset < this.starts[current + 2])) {
+      this.previousLine++
+      return this.previousLine + 1
+    }
     let lo = 0
     let hi = this.starts.length - 1
     while (lo <= hi) {
@@ -115,6 +123,7 @@ export class RawCoordinates {
       if (this.starts[mid] <= offset) lo = mid + 1
       else hi = mid - 1
     }
+    this.previousLine = Math.max(hi, 0)
     return hi + 1
   }
 

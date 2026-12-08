@@ -63,3 +63,4 @@ test/php/report
 deps
 node_modules
 native/better-sqlite3/*.tar.gz
+/build/clang-project-ast/
