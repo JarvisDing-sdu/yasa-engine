@@ -10,6 +10,7 @@ import { decodeLineMarkers } from './source-map'
 import type { AstNode, CompilerMetadata, CompilerAstConsumer } from './compiler-declarations'
 import { declarationsFromTree, declarationsFromRoots, readCompilerDeclarations } from './compiler-declarations'
 import { CompilerAstPlan, compilerAstBatches, nativeCompilerAstBudget, preservesNativeIntegers } from './compiler-ast-batches'
+import { NativeExtractorSession, type FrontendRoute } from './native-extractor'
 import { CompilerVersionCache } from './compiler-version'
 import { compactCompilerJson } from './compiler-json'
 
@@ -56,6 +57,9 @@ export interface CompilerPreprocessTimings {
   batchedUnits?: number
   fusedUnits?: number
   fusedConversionMs?: number
+  nativeExtractMs?: number
+  nativeAttemptMs?: number
+  fallbackMs?: number
   declarationReadMs: number
   totalMs: number
 }
@@ -74,6 +78,9 @@ export interface CompilerPreparedUnit {
   libraryBodies?: { begin: number; end: number }[]
   timings?: CompilerPreprocessTimings
   unboundUastFile?: string
+  nativeConstants?: Record<string, string | boolean>
+  nativeUnsupportedConstants?: Record<string, string>
+  frontend?: FrontendRoute
 }
 
 /**
@@ -230,19 +237,27 @@ function decodeGraphAst(file: string, plan?: CompilerAstPlan): { metadata: Compi
   return { metadata: declarationsFromRoots(roots(batches)), inner: declarations(batches), batched: true }
 }
 
+class NativeFrontendError extends Error {}
+
+/** Only failures inside the optional producer/adapter are eligible for a fresh CLI retry. */
+async function nativeStep<T>(work: () => T | Promise<T>): Promise<T> {
+  try { return await work() } catch (error: any) { throw new NativeFrontendError(String(error.message || error)) }
+}
+
 /**
  * Preserve original compiler products even if a later stage fails.
  * @param context Original compiler invocation and build identity.
  * @param outDir Parent directory for compiler products.
  * @returns {Promise<CompilerPreparedUnit>} Prepared unit or diagnostics from a failed compiler stage.
  */
-export async function preprocessUnit(
+async function prepareOnce(
   context: BuildContext,
   outDir: string,
   astConsumer?: (raw: string, sourceMap: SourceSegment[]) => CompilerAstConsumer,
   dependencyCache = new DependencyDigestCache(),
   prepareUast?: (unit: CompilerPreparedUnit, raw: string, root: { inner?: Iterable<AstNode> }) => Promise<void>,
-  versions?: CompilerVersionCache
+  versions?: CompilerVersionCache,
+  native?: NativeExtractorSession
 ): Promise<CompilerPreparedUnit> {
   const directory = path.join(outDir, context.unitId)
   fs.mkdirSync(directory, { recursive: true })
@@ -284,6 +299,7 @@ export async function preprocessUnit(
     result.compilerId = await run(['--version'], 'compiler-version')
     if (!/clang version|Apple clang/i.test(result.compilerId))
       throw new Error('Clang is required for authoritative declaration metadata')
+    const nativeJob = native && await nativeStep(() => native.preflight(context, result.compilerId, compilerArguments(context, true), env))
     const rawFile = path.join(directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i')
     const depFile = path.join(directory, 'dependencies.d')
     const beforeFile = path.join(directory, 'dependencies-before.d')
@@ -328,7 +344,8 @@ export async function preprocessUnit(
       'preprocess'
     )
     if (result.timings) result.timings.clangPreprocessMs = Date.now() - preprocessStarted
-    const raw = fs.readFileSync(rawFile, 'utf8')
+    const nativeInput = nativeJob ? fs.readFileSync(rawFile) : undefined
+    const raw = nativeInput ? await nativeStep(() => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(nativeInput)) : fs.readFileSync(rawFile, 'utf8')
     const decoded = decodeLineMarkers(raw, context.directory)
     result.text = decoded.text
     result.sourceMap = decoded.sourceMap
@@ -344,40 +361,54 @@ export async function preprocessUnit(
     ) {
       throw new Error('Input dependencies changed during compiler preprocessing')
     }
-    // Small expanded inputs usually fit the native JSON fast path. Avoid paying
-    // for speculative batch planning on them. A larger-than-expected dump still
-    // gets the ordinary file-based planner, with the same 96 MiB read limit.
-    const plan = prepareUast && !astConsumer && raw.length >= 512 * 1024 ? new CompilerAstPlan() : undefined
-    const astFile = await dumpCompilerAst(context, directory, env, timeout, result.timings, plan)
-    const declarationStarted = Date.now()
-    if (prepareUast && !astConsumer) {
-      let decoded
-      try {
-        decoded = decodeGraphAst(astFile, plan)
-      } catch (error) {
-        if (!(error instanceof RangeError)) throw error
-      }
-      if (decoded) {
-        result.metadata = decoded.metadata
-        if (result.timings) result.timings.declarationReadMs = Date.now() - declarationStarted
-        const conversionStarted = Date.now()
+    if (native && nativeJob && nativeInput) {
+      if (!prepareUast || astConsumer) throw new Error('Native mode requires the mixed Clang consumer')
+      fs.writeFileSync(path.join(directory, 'source-map.json'), JSON.stringify(result.sourceMap))
+      const extractStarted = Date.now()
+      const contract = await nativeStep(() => native.extract(context, nativeJob, env, directory, rawFile, nativeInput.length, sha(nativeInput)))
+      if (result.timings) result.timings.nativeExtractMs = Date.now() - extractStarted
+      result.metadata = contract.metadata
+      result.nativeConstants = contract.constants
+      result.nativeUnsupportedConstants = contract.unsupportedConstants
+      const conversionStarted = Date.now()
+      await nativeStep(() => prepareUast(result, raw, contract.tree))
+      if (result.timings) result.timings.fusedConversionMs = Date.now() - conversionStarted
+    } else {
+      // Small expanded inputs usually fit the native JSON fast path. Avoid paying
+      // for speculative batch planning on them. A larger-than-expected dump still
+      // gets the ordinary file-based planner, with the same 96 MiB read limit.
+      const plan = prepareUast && !astConsumer && raw.length >= 512 * 1024 ? new CompilerAstPlan() : undefined
+      const astFile = await dumpCompilerAst(context, directory, env, timeout, result.timings, plan)
+      const declarationStarted = Date.now()
+      if (prepareUast && !astConsumer) {
+        let decoded
         try {
-          await prepareUast(result, raw, { inner: decoded.inner })
-          if (result.timings) {
-            if (decoded.batched) result.timings.batchedUnits = 1
-            else result.timings.fusedUnits = 1
-          }
-        } catch {
-          // The optional handoff may fail (e.g. a deep tree or an unwritable
-          // temporary file). Retry conversion in its original domain/parse stage.
-          fs.rmSync(path.join(directory, 'unbound-uast.v8'), { force: true })
+          decoded = decodeGraphAst(astFile, plan)
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error
         }
-        if (result.timings) result.timings.fusedConversionMs = Date.now() - conversionStarted
+        if (decoded) {
+          result.metadata = decoded.metadata
+          if (result.timings) result.timings.declarationReadMs = Date.now() - declarationStarted
+          const conversionStarted = Date.now()
+          try {
+            await prepareUast(result, raw, { inner: decoded.inner })
+            if (result.timings) {
+              if (decoded.batched) result.timings.batchedUnits = 1
+              else result.timings.fusedUnits = 1
+            }
+          } catch {
+            // The optional handoff may fail (e.g. a deep tree or an unwritable
+            // temporary file). Retry conversion in its original domain/parse stage.
+            fs.rmSync(path.join(directory, 'unbound-uast.v8'), { force: true })
+          }
+          if (result.timings) result.timings.fusedConversionMs = Date.now() - conversionStarted
+        }
       }
-    }
-    if (!result.metadata) {
-      result.metadata = await readCompilerDeclarations(astFile, astConsumer?.(raw, decoded.sourceMap))
-      if (result.timings) result.timings.declarationReadMs = Date.now() - declarationStarted
+      if (!result.metadata) {
+        result.metadata = await readCompilerDeclarations(astFile, astConsumer?.(raw, decoded.sourceMap))
+        if (result.timings) result.timings.declarationReadMs = Date.now() - declarationStarted
+      }
     }
     if (result.dependencies.some((d) => dependencyCache.digest(d.file) !== d.sha256))
       throw new Error('Input dependencies changed during declaration analysis')
@@ -399,16 +430,63 @@ export async function preprocessUnit(
     fs.writeFileSync(path.join(directory, 'declarations.json'), JSON.stringify(result.metadata))
   } catch (error: any) {
     result.diagnostics.push({
-      code: error.killed ? 'timed_out' : 'preprocess_failed',
+      code: error instanceof NativeFrontendError ? 'native_extraction_failed' : error.killed ? 'timed_out' : 'preprocess_failed',
       stage: 'compiler',
       message: String(error.message),
       unitId: context.unitId,
     })
   }
   if (result.timings) result.timings.totalMs = Date.now() - startedAt
-  fs.writeFileSync(
-    path.join(directory, 'prepared.json'),
-    JSON.stringify({ ...result, text: undefined, metadata: undefined, unboundUastFile: undefined }, null, 2)
-  )
+
+  return result
+}
+
+type PrepareUast = (unit: CompilerPreparedUnit, raw: string, root: { inner?: Iterable<AstNode> }) => Promise<void>
+
+/** Retry the original CLI from its source and clean unit directory; failed products cannot enter symbol binding. */
+export async function preprocessUnit(
+  context: BuildContext, outDir: string,
+  astConsumer?: (raw: string, sourceMap: SourceSegment[]) => CompilerAstConsumer,
+  dependencyCache = new DependencyDigestCache(), prepareUast?: PrepareUast, versions?: CompilerVersionCache,
+  native?: NativeExtractorSession, nativePrepareUast: PrepareUast | undefined = prepareUast
+): Promise<CompilerPreparedUnit> {
+  const started = Date.now()
+  let result = await prepareOnce(context, outDir, astConsumer, dependencyCache, native ? nativePrepareUast : prepareUast, versions, native)
+  let actual: FrontendRoute['actual'] = native ? 'native' : 'cli'
+  let reason: string | undefined
+  const nativeAttemptMs = native ? Date.now() - started : 0
+  let fallbackMs = 0
+  if (native && result.status !== 'prepared') {
+    reason = result.diagnostics.map(d => d.message).join('; ')
+    actual = 'failed'
+    if (native.mode === 'auto' && result.diagnostics.some(d => d.code === 'native_extraction_failed')) {
+      const frozen = result.dependencies
+      const failureDir = path.join(path.dirname(outDir), 'native-failures')
+      fs.mkdirSync(failureDir, { recursive: true })
+      fs.renameSync(result.directory, path.join(failureDir, context.unitId))
+      const fallbackStarted = Date.now()
+      result = await prepareOnce(context, outDir, astConsumer, dependencyCache, prepareUast, versions)
+      if (result.status === 'prepared' && frozen.length) {
+        const expected = new Map(frozen.map(dep => [dep.file, dep.sha256]))
+        if (result.dependencies.length !== expected.size || result.dependencies.some(dep => expected.get(dep.file) !== dep.sha256)) {
+          result.status = 'failed'
+          result.diagnostics.push({ code: 'input_changed', stage: 'compiler', message: 'Input dependencies changed between native attempt and CLI retry' })
+        }
+      }
+      fallbackMs = Date.now() - fallbackStarted
+      actual = 'cli-fallback'
+    }
+  }
+  const totalMs = Date.now() - started
+  result.frontend = { requested: native?.mode ?? 'off', actual, reason, nativeAttemptMs, fallbackMs, totalMs,
+    ...(actual === 'native' ? {constantProducer: 'clang-ast-apvalue' as const} : {}) }
+  if (result.timings) {
+    result.timings.totalMs = totalMs
+    if (native) Object.assign(result.timings, { nativeAttemptMs, fallbackMs })
+  }
+  fs.writeFileSync(path.join(result.directory, 'prepared.json'), JSON.stringify({
+    ...result, text: undefined, metadata: undefined, unboundUastFile: undefined, nativeConstants: undefined,
+    nativeUnsupportedConstants: undefined,
+  }, null, 2))
   return result
 }

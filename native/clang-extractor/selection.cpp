@@ -1,0 +1,269 @@
+#include "selection.h"
+#include "clang/AST/ASTContext.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
+#include "clang/AST/JSONNodeDumper.h"
+#include "clang/Basic/SourceManager.h"
+#include <algorithm>
+#include <limits>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <vector>
+
+namespace yasa {
+using namespace clang;
+namespace {
+struct Segment {
+  int64_t first, last;
+  bool project, reference;
+};
+
+class Selection {
+  SourceManager &sm;
+  std::vector<Segment> segments;
+  std::vector<std::pair<unsigned, unsigned>> wrappers;
+
+  const Segment *origin(unsigned offset) const {
+    unsigned line = sm.getLineNumber(sm.getMainFileID(), offset);
+    auto it = std::upper_bound(
+        segments.begin(), segments.end(), line,
+        [](unsigned l, const Segment &s) { return l < s.first; });
+    if (it == segments.begin())
+      return nullptr;
+    --it;
+    return line <= it->last ? &*it : nullptr;
+  }
+  static unsigned integer(const llvm::json::Object &o, llvm::StringRef key) {
+    auto n = o.getInteger(key);
+    if (!n || *n < 0 || *n > std::numeric_limits<unsigned>::max())
+      throw std::runtime_error("invalid offset: " + key.str());
+    return static_cast<unsigned>(*n);
+  }
+  static std::string text(const llvm::json::Object &o, llvm::StringRef key) {
+    if (auto v = o.getString(key))
+      return v->str();
+    throw std::runtime_error("missing string: " + key.str());
+  }
+  // Same closure as library-bodies.ts: a project reference may require an
+  // unmodeled system wrapper, whose own calls can require more wrappers.
+  void selectWrappers(const llvm::json::Object &meta,
+                      const std::set<std::string> &models) {
+    auto *decls = meta.getArray("declarations"),
+         *refs = meta.getArray("references");
+    if (!decls || !refs)
+      throw std::runtime_error("missing compiler metadata");
+    using Obj = llvm::json::Object;
+    std::map<std::string, const Obj *> byId, byLink;
+    auto link = [&](const Obj &d) {
+      return d.getString("mangledName")
+          .value_or(d.getString("name").value())
+          .str();
+    };
+    for (auto &v : *decls) {
+      const auto &d = *v.getAsObject();
+      if (text(d, "kind") != "FunctionDecl")
+        continue;
+      byId[text(d, "id")] = &d;
+      if (d.getBoolean("hasBody").value_or(false))
+        byLink[link(d)] = &d;
+    }
+    std::vector<const Obj *> pending;
+    std::set<const Obj *> seen;
+    auto add = [&](const Obj &r) {
+      auto d = byId.find(text(r, "declarationId"));
+      if (d == byId.end())
+        return;
+      auto b = byLink.find(link(*d->second));
+      if (b == byLink.end())
+        return;
+      auto &body = *b->second;
+      auto *where = origin(integer(body, "offset"));
+      if ((where && where->reference) || !seen.insert(&body).second)
+        return;
+      std::string name = text(body, "name"), qualified;
+      if (auto *scopes = body.getArray("scopeNames"))
+        for (auto &s : *scopes)
+          if (auto part = s.getAsString(); part && !part->empty())
+            qualified += part->str() + "::";
+      if (models.count(qualified + name) ||
+          (body.getString("languageLinkage") == "C" && models.count(name)) ||
+          body.getBoolean("template").value_or(false))
+        return;
+      pending.push_back(&body);
+    };
+    std::vector<std::pair<unsigned, const Obj *>> sorted;
+    for (auto &v : *refs) {
+      auto &r = *v.getAsObject();
+      unsigned off = integer(r, "offset");
+      sorted.emplace_back(off, &r);
+      if (auto *s = origin(off); s && s->reference)
+        add(r);
+    }
+    std::sort(sorted.begin(), sorted.end(),
+              [](auto &a, auto &b) { return a.first < b.first; });
+    for (size_t i = 0; i < pending.size(); ++i) {
+      auto &range = *pending[i]->getObject("range");
+      unsigned begin = integer(range, "begin"), end = integer(range, "end");
+      wrappers.emplace_back(begin, end);
+      auto it = std::lower_bound(
+          sorted.begin(), sorted.end(), begin,
+          [](const auto &a, unsigned val) { return a.first < val; });
+      for (; it != sorted.end() && it->first < end; ++it)
+        add(*it->second);
+    }
+    std::sort(wrappers.begin(), wrappers.end());
+    size_t count = 0;
+    for (auto range : wrappers) {
+      if (count && range.first <= wrappers[count - 1].second)
+        wrappers[count - 1].second =
+            std::max(wrappers[count - 1].second, range.second);
+      else
+        wrappers[count++] = range;
+    }
+    wrappers.resize(count);
+  }
+
+public:
+  Selection(ASTContext &c, const llvm::json::Array &map,
+            const std::string &source, const llvm::json::Object &meta,
+            const std::set<std::string> &models)
+      : sm(c.getSourceManager()) {
+    for (auto &v : map) {
+      if (!v.getAsObject())
+        throw std::runtime_error("invalid source map segment");
+      const auto &segment = *v.getAsObject();
+      auto *o = segment.getObject("origin");
+      if (!o)
+        throw std::runtime_error("missing source map origin");
+      auto first = integer(segment, "generatedStartLine"),
+           last = integer(segment, "generatedEndLine");
+      if (last < first)
+        continue;
+      bool system = o->getBoolean("system").value_or(false),
+           main = o->getString("physicalFile") == source;
+      auto file = text(*o, "file");
+      if (!segments.empty() && segments.back().last >= first)
+        throw std::runtime_error("overlapping source map");
+      segments.push_back(
+          {first, last,
+           main || (!system && !file.empty() && file.front() != '<'),
+           main || !system});
+    }
+    selectWrappers(meta, models);
+  }
+  bool owned(const Decl *d) const {
+    auto l = d->getBeginLoc().isValid() ? d->getBeginLoc() : d->getLocation();
+    if (l.isInvalid())
+      return false;
+    auto decomp = sm.getDecomposedExpansionLoc(l);
+    if (decomp.first != sm.getMainFileID())
+      return false;
+    if (auto *s = origin(decomp.second); s && s->project)
+      return true;
+    auto it =
+        std::upper_bound(wrappers.begin(), wrappers.end(), decomp.second,
+                         [](unsigned v, const auto &r) { return v < r.first; });
+    return it != wrappers.begin() && decomp.second < std::prev(it)->second;
+  }
+};
+
+enum class Mode { full, shell, filter };
+struct Node {
+  const Decl *decl;
+  Mode mode;
+  std::vector<Node> inner;
+};
+
+// Reproduce JSONDumper's template specialization traversal. Noncanonical
+// references and explicit specializations are bare references; they are not
+// declarations with locations that the converter could select.
+template <class T>
+void appendSpecializations(const T *templ, std::vector<const Decl *> &children,
+                           bool explicitInstances) {
+  children.push_back(templ->getTemplatedDecl());
+  if (!templ->isCanonicalDecl())
+    return;
+  for (const auto *spec : templ->specializations())
+    for (const auto *redeclaration : spec->redecls()) {
+      const auto *d =
+          llvm::dyn_cast<std::remove_pointer_t<decltype(spec)>>(redeclaration);
+      if (!d)
+        continue;
+      const auto k = d->getTemplateSpecializationKind();
+      if (k == TSK_ExplicitSpecialization ||
+          (!explicitInstances && (k == TSK_ExplicitInstantiationDeclaration ||
+                                  k == TSK_ExplicitInstantiationDefinition)))
+        continue;
+      children.push_back(d);
+    }
+}
+
+std::optional<Node> select(const Decl *d, const Selection &s) {
+  if (s.owned(d) || llvm::isa<UsingShadowDecl>(d))
+    return Node{d, Mode::full, {}};
+  if (auto *m = llvm::dyn_cast<CXXMethodDecl>(d)) {
+    if (m->isConstexpr())
+      return Node{d, Mode::full, {}};
+    if (m->getOverloadedOperator() == OO_Subscript)
+      return Node{d, Mode::shell, {}};
+  }
+  if (auto *v = llvm::dyn_cast<VarDecl>(d);
+      v && v->isConstexpr() && v->hasInit())
+    return Node{d, Mode::full, {}};
+  std::vector<const Decl *> children;
+  if (auto *t = llvm::dyn_cast<ClassTemplateDecl>(d))
+    appendSpecializations(t, children, false);
+  else if (auto *t = llvm::dyn_cast<VarTemplateDecl>(d))
+    appendSpecializations(t, children, true);
+  else if (llvm::isa<NamespaceDecl, LinkageSpecDecl, CXXRecordDecl>(d)) {
+    for (const auto *c : llvm::cast<DeclContext>(d)->decls())
+      children.push_back(c);
+  } else
+    return std::nullopt;
+  Node n{d, Mode::filter, {}};
+  for (const auto *c : children)
+    if (auto k = select(c, s))
+      n.inner.push_back(std::move(*k));
+  if (n.inner.empty() && !llvm::isa<ClassTemplateSpecializationDecl>(d))
+    return std::nullopt;
+  return n;
+}
+
+void emit(JSONDumper &dumper, const Node &n) {
+  if (n.mode == Mode::full) {
+    dumper.Visit(n.decl);
+    return;
+  }
+  dumper.doGetNodeDelegate().AddChild([&dumper, &n] {
+    dumper.doGetNodeDelegate().Visit(n.decl);
+    if (n.mode == Mode::filter) {
+      if (auto *spec = llvm::dyn_cast<ClassTemplateSpecializationDecl>(n.decl))
+        for (auto &arg : spec->getTemplateArgs().asArray())
+          dumper.Visit(arg);
+      for (auto &child : n.inner)
+        emit(dumper, child);
+    }
+  });
+}
+} // namespace
+
+void writeSelectedTree(ASTContext &ctx, const llvm::json::Array &map,
+                       const std::string &src, const llvm::json::Object &meta,
+                       const std::set<std::string> &models,
+                       llvm::raw_ostream &out) {
+  Selection s(ctx, map, src, meta, models);
+  std::vector<Node> roots;
+  auto *tu = ctx.getTranslationUnitDecl();
+  for (const auto *d : tu->decls())
+    if (auto n = select(d, s))
+      roots.push_back(std::move(*n));
+  JSONDumper dumper(out, ctx.getSourceManager(), ctx, ctx.getPrintingPolicy(),
+                    &ctx.getCommentCommandTraits());
+  dumper.doGetNodeDelegate().AddChild([&] {
+    dumper.doGetNodeDelegate().Visit(tu);
+    for (auto &r : roots)
+      emit(dumper, r);
+  });
+}
+} // namespace yasa

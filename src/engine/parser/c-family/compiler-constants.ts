@@ -21,6 +21,37 @@ function integerValue(type: string, width: number, token: string): Value | undef
   return Number.isSafeInteger(value) ? value : undefined
 }
 
+/** Consume compiler-evaluated values from the same TU as the slim tree. Only a
+ * requested specialization can invalidate this TU. The manifest records the
+ * native producer; the converter keeps its existing compiler-value schema. */
+export function nativeConstantResolver(context: BuildContext, constants: Readonly<Record<string, string | boolean>>,
+  unsupported: Readonly<Record<string, string>>): ConstantResolver {
+  return async targets => {
+    const values = new Map<string, Value>()
+    if (!targets.size) return values
+    const flags = safeArguments(compilerArguments(context, true).filter(arg => !/^-Werror(?:=.*)?$/.test(arg)))
+    if (flags.includes('-coverage')) throw new Error('Native constant lookup requires fallback with coverage')
+    for (const [symbol, type] of targets) {
+      if (Object.prototype.hasOwnProperty.call(unsupported, symbol)) throw new Error(`Unsupported native constant ${symbol}: ${unsupported[symbol]}`)
+      if (!Object.prototype.hasOwnProperty.call(constants, symbol)) throw new Error(`Missing native constant ${symbol}`)
+      const token = constants[symbol]
+      if (type === 'bool' && typeof token === 'boolean') {
+        values.set(symbol, token)
+        continue
+      }
+      if (type === 'bool' || typeof token !== 'string' || !/^-?(?:0|[1-9]\d*)$/.test(token) ||
+          token.length > 40 || (token.startsWith('-') && (type.startsWith('unsigned') || type === 'char'))) {
+        throw new Error(`Invalid native constant ${symbol} for ${type}`)
+      }
+      const exact = BigInt(token)
+      const value = Number(exact)
+      if (!Number.isSafeInteger(value) || BigInt(value) !== exact) throw new Error(`Inexact native constant ${symbol}`)
+      values.set(symbol, value)
+    }
+    return values
+  }
+}
+
 // The compiler's AST JSON can contain the initializer expression but omit
 // its evaluated value. Request storage for unused constants in one IR stream
 // per affected unit. Never link, run the program or retain the module.
