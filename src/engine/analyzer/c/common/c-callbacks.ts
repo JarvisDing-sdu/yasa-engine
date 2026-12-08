@@ -35,6 +35,20 @@ function unwrap(node: any): any {
 export class CCallbackIndex {
   private targets = new Map<string, CallbackCandidate[]>()
 
+  // A registration function can store a formal parameter in a field while
+  // callers in other translation units supply the concrete function address.
+  private registrations = new Map<string, { fields: Set<string>; arguments: Map<string, CallbackCandidate> }>()
+
+  private registration(symbol: string, index: number) {
+    const slot = symbol + ':' + index
+    let entry = this.registrations.get(slot)
+    if (!entry) {
+      entry = { fields: new Set(), arguments: new Map() }
+      this.registrations.set(slot, entry)
+    }
+    return entry
+  }
+
   /**
    * @param types - 已标注各编译单元的类型索引
    */
@@ -46,22 +60,49 @@ export class CCallbackIndex {
    * @param file - 文件名
    */
   collect(unit: any, file: string): void {
-    const walk = (node: any): void => {
+    const walk = (node: any, owner?: any): void => {
       if (!node || typeof node !== 'object') return
       if (Array.isArray(node)) {
-        node.forEach(walk)
+        for (const item of node) walk(item, owner)
         return
       }
+      if (node.type === 'FunctionDefinition') owner = node
+      if (node.type === 'CallExpression') this.recordFunctionArguments(node, file)
       if (node.type === 'AssignmentExpression' && node.operator === '=') {
         const key = this.fieldKey(node.left)
         const name = this.functionName(node.right)
         if (key && name) this.add(key, name, file)
+        if (key) this.recordParameterStore(key, owner, node.right)
       } else if (node.type === 'VariableDeclaration' && node.init) {
         this.fromInitializer(this.types.keyInitializer(node.init, node.varType), node.varType, file, 0)
       }
-      for (const [key, child] of Object.entries(node)) if (!SKIP_KEYS.has(key)) walk(child)
+      for (const [key, child] of Object.entries(node)) if (!SKIP_KEYS.has(key)) walk(child, owner)
     }
     walk(unit?.body)
+  }
+
+  private recordFunctionArguments(call: any, file: string): void {
+    const symbol = call.callee?._meta?.cFamilySymbol
+    if (symbol?.kind !== 'function' || symbol.languageLinkage !== 'C') return
+    for (const [index, argument] of call.arguments.entries()) {
+      const value = argument?.type === 'ReferenceExpression' ? argument.argument : argument
+      const target = value?.type === 'Identifier' && value._meta?.cFamilySymbol
+      if (target?.kind !== 'function') continue
+      const slot = this.registration(symbol.key, index)
+      slot.arguments.set(target.key, { name: target.key, file })
+      for (const field of slot.fields) this.add(field, target.key, file)
+    }
+  }
+
+  private recordParameterStore(field: string, owner: any, rhs: any): void {
+    const symbol = owner?.id?._meta?.cFamilySymbol
+    const id = rhs?._meta?.clangDeclarationId
+    if (rhs?.type !== 'Identifier' || !id || symbol?.kind !== 'function' || symbol.languageLinkage !== 'C') return
+    const index = owner.parameters.findIndex((p: any) => p.id?._meta?.clangDeclarationId === id)
+    if (index < 0) return
+    const slot = this.registration(symbol.key, index)
+    slot.fields.add(field)
+    for (const candidate of slot.arguments.values()) this.add(field, candidate.name, candidate.file)
   }
 
   /**

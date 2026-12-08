@@ -9,8 +9,11 @@ import { RawCoordinates, mapOrigin } from './source-map'
  * @param unit
  * @param modeledNames
  */
-export default function retainLibraryBodies(unit: CompilerPreparedUnit, modeledNames: Set<string>): void {
-  const raw = fs.readFileSync(path.join(unit.directory, unit.context.language === 'cpp' ? 'unit.ii' : 'unit.i'), 'utf8')
+export default function retainLibraryBodies(
+  unit: CompilerPreparedUnit,
+  modeledNames: Set<string>,
+  raw = fs.readFileSync(path.join(unit.directory, unit.context.language === 'cpp' ? 'unit.ii' : 'unit.i'), 'utf8')
+): void {
   const coordinates = new RawCoordinates(raw)
   const metadata = unit.metadata!
   const byId = new Map(metadata.declarations.map((d) => [d.id, d]))
@@ -20,7 +23,7 @@ export default function retainLibraryBodies(unit: CompilerPreparedUnit, modeledN
   const queue: CompilerDeclaration[] = []
   const selected = new Set<string>()
   const projectReference = (offset: number) => {
-    const origin = mapOrigin(unit.sourceMap, coordinates.location(offset).line)
+    const origin = mapOrigin(unit.sourceMap, coordinates.lineAt(offset))
     return !!origin && (!origin.system || origin.physicalFile === unit.context.sourceFile)
   }
   const add = (id: string) => {

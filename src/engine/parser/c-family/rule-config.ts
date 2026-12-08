@@ -1,19 +1,46 @@
 import * as path from 'path'
 import type { FamilySymbol } from './symbol-index'
-import type { FamilyParsedUnit } from './c-family-ast-builder'
+export interface RuleEntrypoint {
+  key: string
+  display: string
+  original?: string
+  generated: string
+}
+
+export function hasConfiguredEntrypoint(value: any): boolean {
+  if (!value || typeof value !== 'object') return false
+  return !!(value.functionName && value.filePath) || Object.values(value).some(hasConfiguredEntrypoint)
+}
+
+export function collectRuleEntrypoints(node: any, entrypoints: RuleEntrypoint[]): void {
+  if (!node || typeof node !== 'object') return
+  if (Array.isArray(node)) {
+    for (const item of node) collectRuleEntrypoints(item, entrypoints)
+    return
+  }
+  if (node.type === 'FunctionDefinition' && node._meta?.cFamilySymbol) {
+    entrypoints.push({
+      key: node.id.name,
+      display: node._meta.cFamilySymbol.displayName,
+      original: node._meta.originalLocation?.sourcefile,
+      generated: node.loc.sourcefile,
+    })
+  }
+  for (const [key, value] of Object.entries(node)) if (!['parent', '_meta', 'loc'].includes(key)) collectRuleEntrypoints(value, entrypoints)
+}
 
 /**
  * Rule authors name APIs; the interpreter uses their compiler-resolved bindings.
  * @param config
  * @param index
- * @param units
+ * @param entrypoints
  * @param sourcePath
  * @returns {any} Rules with compiler-bound function and entrypoint identities.
  */
 export function resolveRuleConfig(
   config: any,
   index: Map<string, Map<string, FamilySymbol>>,
-  units: FamilyParsedUnit[],
+  entrypoints: RuleEntrypoint[],
   sourcePath: string
 ): any {
   const names = new Map<string, Set<string>>()
@@ -24,24 +51,6 @@ export function resolveRuleConfig(
       keys.add(symbol.key)
       names.set(symbol.displayName, keys)
     }
-  const entrypoints: { key: string; display: string; original: string; generated: string }[] = []
-  const walk = (node: any): void => {
-    if (!node || typeof node !== 'object') return
-    if (Array.isArray(node)) {
-      node.forEach(walk)
-      return
-    }
-    if (node.type === 'FunctionDefinition' && node._meta?.cFamilySymbol) {
-      entrypoints.push({
-        key: node.id.name,
-        display: node._meta.cFamilySymbol.displayName,
-        original: node._meta.originalLocation?.sourcefile,
-        generated: node.loc.sourcefile,
-      })
-    }
-    for (const [key, value] of Object.entries(node)) if (!['parent', '_meta', 'loc'].includes(key)) walk(value)
-  }
-  units.forEach((unit) => walk(unit.ast))
   const FileUtil = require('../../../util/file-util')
   const rewrite = (value: any): any => {
     if (!value || typeof value !== 'object') return value

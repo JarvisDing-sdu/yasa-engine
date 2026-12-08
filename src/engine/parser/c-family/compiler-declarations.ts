@@ -35,6 +35,9 @@ export interface CompilerMetadata {
 }
 
 export interface CompilerAstConsumer {
+  observeSubscript?(node: AstNode): void
+  observeConstantMethod?(owner: AstNode, method: AstNode, body: AstNode): void
+  observeConstantInitializer?(declaration: AstNode, initializer: AstNode): void
   shouldRetain(node: AstNode): boolean
   consume(node: AstNode): void
 }
@@ -43,7 +46,8 @@ interface Location {
   offset?: number
   tokLen?: number
 }
-interface AstNode {
+export interface AstNode {
+  castKind?: string
   id?: string
   kind?: string
   name?: string
@@ -77,6 +81,43 @@ interface JsonParser {
 const JsonParse = createRequire(__filename)('jsonparse') as {
   new (): JsonParser
   C: Record<string, number>
+}
+
+export const typePredicateWrappers = new Set(['SubstTemplateTypeParmType', 'ElaboratedType', 'TypedefType', 'QualType'])
+
+// jsonparse stores one frame for the AST node and one for its inner array.
+// Keep only the type operand and its alias/qualification chain until the
+// predicate completes. Bodies and unrelated children can still be released.
+function insideTypePredicate(stack: JsonParser['stack']): boolean {
+  for (let index = stack.length - 1; index >= 0; index -= 2) {
+    const frame = stack[index]
+    if (frame.key !== 'inner') return false
+    const kind = frame.value?.kind
+    if (kind === 'TypeTraitExpr') return true
+    if (!typePredicateWrappers.has(kind || '')) return false
+  }
+  return false
+}
+
+// Keep the path from a literal, substituted literal, or declaration read to a
+// return statement directly inside a constexpr method body. Other body
+// entries can be released: a sparse array still records the statement count.
+function insideConstantMethodReturn(kind: string | undefined, stack: JsonParser['stack']): boolean {
+  let index = stack.length - 1
+  if (kind === 'IntegerLiteral' || kind === 'CXXBoolLiteralExpr') {
+    if (stack[index]?.value?.kind === 'SubstNonTypeTemplateParmExpr') index -= 2
+  } else if (kind === 'DeclRefExpr') {
+    const cast = stack[index]?.value
+    if (cast?.kind !== 'ImplicitCastExpr' || cast.castKind !== 'LValueToRValue') return false
+    index -= 2
+  } else if (kind !== 'SubstNonTypeTemplateParmExpr' && kind !== 'ImplicitCastExpr' && kind !== 'ReturnStmt') return false
+  if (kind !== 'ReturnStmt') {
+    if (stack[index]?.value?.kind !== 'ReturnStmt') return false
+    index -= 2
+  }
+  const method = stack[index - 2]?.value
+  return stack[index]?.value?.kind === 'CompoundStmt' && !!method?.constexpr &&
+    (method.kind === 'CXXMethodDecl' || method.kind === 'CXXConversionDecl')
 }
 
 const unsupportedKinds = new Set([
@@ -269,16 +310,24 @@ function collectTrivialType(node: AstNode, stack: JsonParser['stack'], trivialTy
 function isGlobalInitializer(node: AstNode, stack: JsonParser['stack']): boolean {
   if (!node.kind?.endsWith('Expr')) return false
   let initializer = false
+  let templateParent = false
   for (const frame of stack) {
     if (frame.key !== 'inner' || !frame.value) continue
     const ancestor = frame.value
+    // Only a concrete specialization can run its static initialization.
+    if (templateParent && !['ClassTemplateSpecializationDecl', 'VarTemplateSpecializationDecl'].includes(ancestor.kind || '')) return false
+    templateParent = ancestor.kind === 'ClassTemplateDecl' || ancestor.kind === 'VarTemplateDecl'
+    if (['ConstantExpr', 'ClassTemplatePartialSpecializationDecl', 'VarTemplatePartialSpecializationDecl'].includes(ancestor.kind || '')) return false
     if (
       ['FunctionDecl', 'CXXMethodDecl', 'CXXConstructorDecl', 'CXXDestructorDecl', 'CXXConversionDecl'].includes(
         ancestor.kind || ''
       )
     )
       return false
-    if (ancestor.kind === 'VarDecl' && ancestor.init) initializer = true
+    if (['VarDecl', 'VarTemplateSpecializationDecl'].includes(ancestor.kind || '') && ancestor.init) {
+      if (ancestor.constexpr) return false
+      initializer = true
+    }
   }
   return initializer
 }
@@ -462,6 +511,25 @@ function createAstParser(state: AstReaderState): JsonParser {
     if (typeof this.key !== 'number' || parent.key !== 'inner') return
     if (isAstNode(value)) collectNode(value, parent.value, this.stack, state)
     if (state.consumer && isAstNode(value)) {
+      if (state.consumer.observeConstantMethod) {
+        if (insideConstantMethodReturn(value.kind, this.stack)) return
+        if (value.kind === 'CompoundStmt' && parent.value?.constexpr &&
+            (parent.value.kind === 'CXXMethodDecl' || parent.value.kind === 'CXXConversionDecl')) {
+          const owner = this.stack.at(-3)?.value
+          if (owner) state.consumer.observeConstantMethod(owner, parent.value, value)
+        }
+      }
+      if (value.kind === 'CXXMethodDecl' && value.name === 'operator[]') state.consumer.observeSubscript?.(value)
+      // Header subtrees are released incrementally. A type predicate needs just
+      // its operands and their substitution/qualification wrappers, not a header AST.
+      if (value.kind?.endsWith('Type') && insideTypePredicate(this.stack)) return
+      if (['CXXBoolLiteralExpr', 'IntegerLiteral', 'TypeTraitExpr', 'DeclRefExpr'].includes(value.kind || '')) {
+        const wrapper = parent.value
+        const wrapped = wrapper?.kind === 'SubstNonTypeTemplateParmExpr' ||
+          value.kind === 'DeclRefExpr' && wrapper?.kind === 'ImplicitCastExpr' && wrapper.castKind === 'LValueToRValue'
+        const declaration = wrapped ? this.stack.at(-3)?.value : wrapper
+        if (declaration?.constexpr && declaration.init) state.consumer.observeConstantInitializer?.(declaration, value)
+      }
       const ancestor = this.stack.find(frame => frame.key === 'inner' && frame.value?.kind && frame.value.kind !== 'TranslationUnitDecl')?.value
       const top = ancestor || value
       // JSON member order is unrestricted. Defer filtering until the active
@@ -482,6 +550,57 @@ function createAstParser(state: AstReaderState): JsonParser {
   return parser
 }
 
+function readerState(consumer?: CompilerAstConsumer): AstReaderState {
+  return {
+    metadata: { declarations: [], references: [], unsupported: [] },
+    bodies: new WeakMap(),
+    trivialTypes: new Set(),
+    rootComplete: false,
+    consumer,
+    retained: new WeakMap(),
+  }
+}
+
+function finishMetadata(state: AstReaderState): CompilerMetadata {
+  state.metadata.unsupported = state.metadata.unsupported.filter(
+    (item) => item.kind !== 'CXXConstructExpr' || !state.trivialTypes.has(item.type || '')
+  )
+  return state.metadata
+}
+
+/** Match the streaming reader's postorder and lexical ancestry on a decoded AST. */
+export function declarationsFromTree(root: AstNode & { inner?: AstNode[] }): CompilerMetadata {
+  return declarationsFromRoots([root])
+}
+
+export function declarationsFromRoots(roots: Iterable<AstNode & { inner?: AstNode[] }>): CompilerMetadata {
+  const state = readerState()
+  const ancestry: JsonParser['stack'] = []
+  function visit(value: object): void {
+    for (const key of Object.keys(value)) {
+      const child = (value as Record<string, unknown>)[key]
+      if (!child || typeof child !== 'object') continue
+      if (key === 'inner' && Array.isArray(child)) {
+        ancestry.push({ key, value: value as AstNode })
+        for (const item of child) {
+          if (!item || typeof item !== 'object') continue
+          visit(item)
+          if (isAstNode(item)) collectNode(item, value as AstNode, ancestry, state)
+        }
+        ancestry.pop()
+      } else {
+        // A secondary subtree (for example array_filler) can itself contain inner arrays.
+        visit(child)
+      }
+    }
+  }
+  for (const root of roots) {
+    validateRoot(root)
+    visit(root)
+  }
+  return finishMetadata(state)
+}
+
 /**
  * Read a Clang JSON AST, retaining metadata and the active ancestry only.
  * Offsets refer to the preprocessed input; origin and redeclaration resolution
@@ -490,14 +609,7 @@ function createAstParser(state: AstReaderState): JsonParser {
  * @returns {Promise<CompilerMetadata>} Declarations, references, and unsupported explicit syntax.
  */
 export async function readCompilerDeclarations(file: string, consumer?: CompilerAstConsumer): Promise<CompilerMetadata> {
-  const state: AstReaderState = {
-    metadata: { declarations: [], references: [], unsupported: [] },
-    bodies: new WeakMap(),
-    trivialTypes: new Set(),
-    rootComplete: false,
-    consumer,
-    retained: new WeakMap(),
-  }
+  const state = readerState(consumer)
   const parser = createAstParser(state)
   const utf8 = new TextDecoder('utf-8', { fatal: true })
   const lexemes: JsonLexemes = { quoted: false, escaped: false, unicodeDigits: 0, number: '' }
@@ -516,8 +628,5 @@ export async function readCompilerDeclarations(file: string, consumer?: Compiler
   } finally {
     stream.destroy()
   }
-  state.metadata.unsupported = state.metadata.unsupported.filter(
-    (item) => item.kind !== 'CXXConstructExpr' || !state.trivialTypes.has(item.type || '')
-  )
-  return state.metadata
+  return finishMetadata(state)
 }

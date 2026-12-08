@@ -228,6 +228,7 @@ export class BVTValue extends DataValue {
 
   override getMisc(key: string): any[] {
     const values = this.getRawValue()
-    return values.map((val: any) => val.getMisc(key))
+    // A branch can hold a literal or an unresolved symbol-table reference.
+    return values.map((val: any) => typeof val?.getMisc === 'function' ? val.getMisc(key) : val?.misc_?.[key])
   }
 }

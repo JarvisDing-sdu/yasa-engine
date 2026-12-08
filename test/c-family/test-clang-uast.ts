@@ -44,6 +44,518 @@ describe('experimental Clang AST to UAST', function () {
   })
   after(() => fs.rmSync(directory, { recursive: true, force: true }))
 
+  function dumpCpp(name: string, code: string, standard = 'c++17', extraFlags: string[] = []) {
+    const source = path.join(directory, name + '.cpp')
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(source, code)
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=' + standard, ...extraFlags, '-c', source] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
+      '--language', 'cpp', '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr)
+    return JSON.parse(fs.readFileSync(report, 'utf8'))
+  }
+
+  it('only marks concrete, nonvirtual member calls for cross-unit binding', () => {
+    const ast = dumpCpp('direct-member-targets', `
+      struct Base { virtual int f(); int g(); };
+      struct Derived : Base { int f(); };
+      namespace { struct Private { int h(); }; }
+      int base(Base* b) { return b->f(); }
+      int inherited(Derived* d) { return d->f(); }
+      int fixed(Base* b) { return b->g(); }
+      int privateObject(Private* p) { return p->h(); }`)
+    const functions = walk(ast, 'FunctionDefinition')
+    const target = (name: string) => {
+      const definition = functions.find(fn => fn.id.name === name)
+      const [call] = walk(definition.body, 'CallExpression')
+      return call.callee._meta.clangDirectMethod
+    }
+    assert.ok(target('fixed'))
+    for (const name of ['base', 'inherited', 'privateObject']) assert.strictEqual(target(name), undefined, name)
+  })
+
+  it('copies fixed scalar array members element by element from the bound constructor argument', () => {
+    const ast = dumpCpp('defaulted-array-copy', `struct Packet {
+      unsigned long words[2]; Packet()=default; Packet(const Packet&)=default;
+    }; Packet duplicate(const Packet& src){return src;}
+    struct Element { Element(const Element&); }; struct Objects {
+      Element data[2]; Objects(const Objects&)=default;
+    }; Objects duplicate(const Objects& src){return src;}
+    struct Large { int data[4097]; Large(const Large&)=default; };
+    Large duplicate(const Large& src){return src;}`)
+    const ctor = walk(ast, 'FunctionDefinition').find(fn => fn.id?.name === 'Packet' && walk(fn, 'AssignmentExpression').length)
+    const [assignment] = walk(ctor,'AssignmentExpression')
+    assert.strictEqual(assignment.left.property.name, 'words')
+    const copy = assignment.right
+    assert.deepStrictEqual(copy._meta.clangArrayCopy, { length: 2, elementType: 'unsigned long' })
+    const [saved, array] = copy.expressions
+    assert.strictEqual(saved.init.property.name, 'words')
+    const [parameter] = ctor.parameters
+    assert.notStrictEqual(parameter.id.name, '_')
+    assert.strictEqual(saved.init.object.name, parameter.id.name)
+    assert.strictEqual(saved.init.object._meta.clangDeclarationId, parameter.id._meta.clangDeclarationId)
+    assert.ok(array._meta.isArray)
+    assert.deepStrictEqual(array.properties.map((p: any) => [p.key.value, p.value.object.name, p.value.property.value]),
+      [[0, saved.id.name, 0], [1, saved.id.name, 1]])
+    const Analyzer = require('../../src/engine/analyzer/c-family/c-family-analyzer')
+    const { ObjectValue, PrimitiveValue, Scoped } = require('../../src/engine/util/value-util').ValueUtil
+    const analyzer = new Analyzer({ checkerIds: ['callgraph'] })
+    const scope = new Scoped('', { sid: 'copy', qid: 'copy' })
+    const source = new ObjectValue('copy', { sid: 'source' })
+    const words = new ObjectValue('copy.source', { sid: 'words' })
+    words.value[0] = new PrimitiveValue('copy', 'zero', 17)
+    words.value[1] = new PrimitiveValue('copy', 'one', 29)
+    source.value.words = words
+    scope.value[parameter.id.name] = source
+    const process = analyzer.processInstruction.bind(analyzer)
+    let sourceReads = 0
+    analyzer.processInstruction = (s: any, n: any, state: any) => {
+      if (n === saved.init) sourceReads++
+      return process(s, n, state)
+    }
+    const result = analyzer.processSequence(scope, copy, analyzer.initState(scope))
+    assert.strictEqual(sourceReads, 1)
+    assert.deepStrictEqual([result.value[0].value, result.value[1].value], [17, 29])
+    result.value[0] = new PrimitiveValue('copy', 'changed', 41)
+    assert.strictEqual(words.value[0].value, 17)
+    assert.strictEqual(scope.value[saved.id.name], undefined)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.ArrayInitLoopExpr, 2)
+  })
+
+  it('fills omitted aggregate fields from the compiler-selected initializer', () => {
+    const ast = dumpCpp('aggregate-defaults', `int read_value();
+      struct A {int first=read_value(); unsigned char byte=257u; int dependent=first;};
+      A make(){return A{};} A override_first(){return A{9};}
+      struct Base {int first=5;}; struct Derived:Base {int last=7;};
+      Derived derived(){return Derived{};}
+      union U {double other; int selected=11;}; U selected(){return U{};}
+      namespace api { inline namespace v1 {
+        struct Outer { Outer(): nested{} {} struct Nested { char tag=1; }; Nested nested; };
+      }}`)
+    const props = (name: string) => {
+      const fn = walk(ast, 'FunctionDefinition').find(n => n.id?.name === name)
+      return walk(walk(fn, 'ReturnStatement')[0], 'ObjectExpression')[0].properties
+    }
+    const [first, byte, dependent] = props('make')
+    assert.strictEqual(first.key.name, 'first')
+    assert.strictEqual(first.value.callee.name, 'read_value')
+    assert.strictEqual(byte.value.type, 'CastExpression')
+    assert.strictEqual(byte.value.as._meta.clangType, 'unsigned char')
+    assert.strictEqual(byte.value.expression.value, 257)
+    assert.strictEqual(dependent.value.type, 'Noop')
+    assert.strictEqual(props('override_first')[0].value.value, 9)
+    assert.strictEqual(walk(props('override_first'), 'CallExpression').length, 0)
+    const [base, last] = props('derived')
+    assert.strictEqual(base.key.value, 0)
+    assert.strictEqual(base.value.properties[0].value.value, 5)
+    assert.strictEqual(last.key.name, 'last')
+    assert.strictEqual(last.value.value, 7)
+    const [selected] = props('selected')
+    assert.strictEqual(selected.key.name, 'selected')
+    assert.strictEqual(selected.value.value, 11)
+    const outer = walk(ast, 'FunctionDefinition').find(n => n.id?.name === 'Outer')
+    assert.strictEqual(walk(outer, 'ObjectProperty')[0].key.name, 'tag')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.CXXDefaultInitExpr, 2)
+  })
+
+  it('keeps nested object defaults, constructor operands and factory calls at the initialization site', () => {
+    const ast = dumpCpp('object-defaults', `int read_value();
+      struct Point { int x=read_value(); int y; };
+      struct Built { int value; Built(int v):value(v){} };
+      struct Lifetime { Lifetime(); ~Lifetime(); }; Lifetime factory();
+      struct Zero { int number; bool flag; void* pointer; Zero()=default; };
+      struct Row { Point point{}; Built built{read_value()}; Lifetime token=factory(); Zero zero{}; };
+      void run(){ Row row{}; }
+      struct Sibling { int x=4; Built built{x}; };
+      struct Nested { Sibling child{}; }; void unknown(){Nested n{};}`, 'c++20')
+    const init = walk(ast, 'FunctionDefinition').find(n => n.id?.name === 'run')
+    const [point, built, token, zero] = walk(init, 'ObjectExpression')[0].properties
+    assert.strictEqual(point.key.name, 'point')
+    assert.deepStrictEqual(point.value.properties.map((p: any) => [p.key.name, p.value.callee?.name ?? p.value.value]),
+      [['x', 'read_value'], ['y', 0]])
+    assert.strictEqual(built.value.type, 'NewExpression')
+    assert.strictEqual(built.value.arguments[0].callee.name, 'read_value')
+    assert.ok(built.value._meta.clangConstructorSymbol)
+    assert.strictEqual(built.value._meta.clangObjectFieldDefault.signature, 'void (int)')
+    assert.strictEqual(token.value.callee.name, 'factory')
+    assert.ok(token.value._meta.clangObjectFieldDefault.cleanup)
+    assert.strictEqual(zero.value._meta.clangObjectFieldDefault.zeroBeforeConstructor, true)
+    assert.deepStrictEqual(zero.value.properties.map((p: any) => [p.key.name, p.value.value]),
+      [['number', 0], ['flag', false], ['pointer', null]])
+    assert.deepStrictEqual(walk(init, 'CallExpression').map(n => n.callee.name), ['read_value', 'read_value', 'factory'])
+    const nested = walk(ast, 'FunctionDefinition').find(n => n.id?.name === 'unknown')
+    const [child] = walk(nested, 'ObjectExpression')[0].properties
+    assert.deepStrictEqual(child.value.properties.map((p: any) => [p.key.name, p.value.type]), [['x', 'Literal'], ['built', 'Noop']])
+    assert.strictEqual(child.value.properties[0].value.value, 4)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.aggregate_default_lifetime, 1)
+    // The dependent receiver occurs in Nested::child's declaration and in its use in unknown().
+    assert.strictEqual(ast._meta.clangBackend.unsupported.CXXDefaultInitExpr, 2)
+  })
+
+  it('keeps a missing aggregate default visible when Clang supplies no initialization expression', () => {
+    const converter = new ClangUastConverter({ sourcefile: 'aggregate.cpp', language: 'cpp', raw: '', sourceMap: [] })
+    const result = converter.visit({kind: 'InitListExpr', type: {qualType: 'A'}, inner: [
+      {kind: 'CXXDefaultInitExpr', valueCategory: 'prvalue', type: {qualType: 'int'}},
+    ]})
+    assert.strictEqual(result.properties[0].value.type, 'Noop')
+    assert.strictEqual(converter.finish()._meta.clangBackend.unsupported.CXXDefaultInitExpr, 1)
+  })
+
+  it('retains nested template signatures without evaluating defaults or constraints', () => {
+    const ast = dumpCpp('template-signatures', `
+      template<class A> struct Box {};
+      template<template<class> class C = Box, int N = 3> struct Example {};
+      template<template<template<class...> class, int> class... Cs> using Alias = int;
+      template<class T> concept Small = sizeof(T) < 8;
+      template<template<Small> class C> int constrained(){return 1;}
+      template<class T> struct X;
+      template<template<class> class C> struct X<C<int>> {};`, 'c++20')
+    const owner = walk(ast, 'ClassDefinition').find(n => n._meta.clangTemplate?.name === 'Example')
+    const [c, count] = owner._meta.clangTemplate.parameters
+    assert.strictEqual(c.defaultArgument.spelling, 'Box')
+    assert.strictEqual(c.parameters[0].depth, 1)
+    assert.strictEqual(count.type, 'int')
+    assert.strictEqual(count.defaultArgument.spelling, '3')
+    const alias = walk(ast, 'Noop').find(n => n._meta.typedef?.name === 'Alias')
+    const [pack] = alias._meta.clangTemplate.parameters
+    assert.ok(pack.pack && pack.parameters[0].parameters[0].pack)
+    assert.deepStrictEqual(pack.parameters.map((p: any) => p.index), [0, 1])
+    const fn = walk(ast, 'FunctionDefinition').find(n => n.id?.name === 'constrained')
+    assert.strictEqual(fn._meta.clangTemplate.parameters[0].parameters[0].requirements[0].kind, 'ConceptSpecializationExpr')
+    const formal = walk(ast, 'Noop').find(n => n._meta.clangTemplateParameter?.name === 'C')
+    assert.strictEqual(formal._meta.clangTemplateParameter.parameters[0].kind, 'TemplateTypeParmDecl')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.TemplateTemplateParmDecl, undefined)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.template_parameter_constraint, 1)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.template_default_binding, 1)
+    assert.strictEqual(walk(ast, 'CallExpression').length, 0)
+  })
+
+  it('preserves pseudo-destructor receivers and keeps concrete class destructor calls separate', () => {
+    const ast = dumpCpp('explicit-destruction', `using I = int; I* acquire();
+      void run(){acquire()->~I();} void direct(I& value){value.~I();}
+      struct S { ~S(); }; void real(S* ptr){ptr->~S();}
+      template<class T> void dependent(T* p){p->~T();}`)
+    const sites = walk(ast, 'UnaryExpression').filter(n => n._meta.clangPseudoDestructor)
+    assert.deepStrictEqual(sites.map(n => n._meta.clangPseudoDestructor.spelling),
+      ['acquire()->~I', 'value.~I', 'p->~T'])
+    assert.deepStrictEqual(sites.map(n => n.argument.callee?.name ?? n.argument.name), ['acquire', 'value', 'p'])
+    assert.deepStrictEqual(walk(ast, 'CallExpression').map(n => n.callee.name ?? n.callee.property?.name),
+      ['acquire', '~S'])
+    const Analyzer = require('../../src/engine/analyzer/c/common/c-analyzer')
+    const evaluated: any[] = []
+    for (const site of sites) {
+      const result = Analyzer.prototype.processUnaryExpression.call({
+        processInstruction(_scope: any, arg: any) { evaluated.push(arg) },
+      }, {}, site, {})
+      assert.strictEqual(result.vtype, 'void')
+    }
+    assert.deepStrictEqual(evaluated, sites.map(n => n.argument))
+    assert.strictEqual(ast._meta.clangBackend.unsupported.pseudo_destructor_lifetime, 3)
+  })
+
+  it('keeps noexcept operands unevaluated and only folds proven exception specifications', () => {
+    const ast = dumpCpp('exception-test', `int safe() noexcept; int maybe();
+      struct Token { ~Token() noexcept(false); }; Token temporary() noexcept;
+      bool a(){return noexcept(safe());} bool b(){return noexcept(throw 1);}
+      bool c(){return noexcept(maybe());} bool d(){return noexcept(temporary());}
+      template<class T> bool e(T f){return noexcept(f());}`)
+    assert.deepStrictEqual(walk(ast,'Literal').filter(n => n._meta.clangNoexcept).map(n => n.value), [true, false])
+    const unresolved = walk(ast,'CallExpression')
+    assert.deepStrictEqual(unresolved.map(n => n.callee.name), ['noexcept','noexcept','noexcept'])
+    assert.ok(unresolved.every(n => !n.arguments.length))
+    assert.strictEqual(ast._meta.clangBackend.unsupported.noexcept_value_unresolved, 3)
+  })
+
+  it('distinguishes static, dynamic and dependent typeid operands', () => {
+    const ast = dumpCpp('rtti', `#include <typeinfo>
+      struct Poly{virtual ~Poly();}; struct Plain{}; Plain& plain(); Poly& poly(); Poly make(); Poly* ptr(); int number();
+      void check(){(void)typeid(Poly);(void)typeid(number());(void)typeid(plain());
+        (void)typeid(poly());(void)typeid(*ptr());(void)typeid(make());}
+      template<class Poly> void generic(Poly& p){(void)typeid(p);}
+      template<class Poly> struct Wrapped { void run(Poly& p); };
+      template<class Poly> void Wrapped<Poly>::run(Poly& p){(void)typeid(p);}
+      void inside_lambda(){auto fn=[]<class Poly>(Poly& p){(void)typeid(p);};}`, 'c++20')
+    const calls=walk(ast,'CallExpression').filter(n=>n._meta.clangTypeid)
+    assert.deepStrictEqual(calls.map(n=>n._meta.clangTypeid.evaluation),
+      ['unevaluated','unevaluated','unevaluated','evaluated','evaluated','unevaluated','deferred','deferred','deferred'])
+    assert.strictEqual(calls[0]._meta.clangTypeid.form, 'type')
+    assert.strictEqual(calls[6]._meta.clangTypeid.operand.name, 'p')
+    const Analyzer = require('../../src/engine/analyzer/c/common/c-analyzer')
+    const evaluated: any[] = []
+    for (const call of calls) Analyzer.prototype.processCallExpression.call({
+      processInstruction(_scope: any, expr: any) { evaluated.push(expr) },
+    }, {}, call, {})
+    assert.deepStrictEqual(evaluated.map(n=>walk(n,'CallExpression')[0].callee.name), ['poly','ptr'])
+    assert.strictEqual(ast._meta.clangBackend.unsupported.typeid_rtti_semantics, 9)
+  })
+
+  it('uses the substituted value or object reference in an instantiated function body', () => {
+    const ast = dumpCpp('substituted-arguments', `int object; int read();
+      template<int N> int get(){return N;}
+      template<int &R> int& ref(){return R;}
+      int check(){return get<-7>()+get<0>()+ref<object>();}`)
+    const funcs = walk(ast, 'FunctionDefinition').filter(n => n._meta.clang.mangledName)
+    const args = (name: string) => funcs.filter(n => n.id.name === name).map(n => walk(n, 'ReturnStatement')[0].argument)
+    assert.deepStrictEqual(args('get').map(n => [n.type,n.value]).sort((a,b) => a[1]-b[1]), [['Literal',-7],['Literal',0]])
+    assert.deepStrictEqual(args('ref').map(n => [n.type,n.name]), [['Identifier','object']])
+  })
+
+  it('keeps the compiler-selected constexpr condition, the initializer, and ordinary runtime conditions', () => {
+    const ast = dumpCpp('constexpr-if', `int side(); bool runtime();
+      constexpr bool choose(int n){return n>1;}
+      template<int N> int select(){ if constexpr(int x=side(); choose(N)) return x; else return -1; }
+      int a(){return select<1>();} int b(){return select<3>();}
+      int c(){if(runtime()) return 1; return 0;}`)
+    const funcs = walk(ast,'FunctionDefinition').filter(n => n.id.name === 'select')
+    const tests = funcs.map(fn => walk(fn,'IfStatement')[0].test)
+    assert.ok(tests.some(n => n.type === 'CallExpression' && n.callee.name === 'choose'))
+    assert.deepStrictEqual(tests.filter(n => n.type === 'Literal').map(n => n.value).sort(), [false,true])
+    assert.ok(funcs.every(fn => walk(fn,'CallExpression').filter(n => n.callee.name === 'side').length === 1))
+    assert.ok(walk(ast,'IfStatement').some(n => n.test.callee?.name === 'runtime'))
+  })
+
+  it('preserves bit reinterpretation and evaluates its operand exactly once', () => {
+    const ast = dumpCpp('bit-conversion', `float read_float();
+      unsigned bits(){return __builtin_bit_cast(unsigned, read_float());}
+      unsigned numeric(){return static_cast<unsigned>(read_float());}`)
+    const [call] = walk(ast, 'CallExpression').filter(n => n._meta.clangBitCast)
+    assert.deepStrictEqual(call._meta.clangBitCast, {from:'float', to:'unsigned int'})
+    assert.strictEqual(call.arguments[0].callee.name, 'read_float')
+    const Analyzer = require('../../src/engine/analyzer/c/common/c-analyzer')
+    const evaluated: string[] = []
+    const symbolic = Analyzer.prototype.processCallExpression.call({
+      processInstruction(_scope: any, expr: any) { evaluated.push(expr.callee.name); return null },
+    }, {qid:'scope'}, call, {})
+    assert.strictEqual(symbolic.operator, '__builtin_bit_cast')
+    assert.deepStrictEqual(evaluated, ['read_float'])
+    assert.strictEqual(ast._meta.clangBackend.unsupported.bit_cast_representation, 1)
+    assert.strictEqual(walk(ast,'CastExpression').length, 1)
+  })
+
+  it('preserves the selected calls, argument binding and negation in rewritten comparisons', () => {
+    const ast = dumpCpp('rewritten', `struct A {}; struct B {}; A left(); B right();
+      bool operator==(A,B); int operator<=>(A,B);
+      bool neq(){return left()!=right();}
+      bool reverse(){return right()==left();}
+      bool less(){return left()<right();}
+      bool reversedOrder(){return right()>left();}
+      struct C {}; bool operator!=(C,C); bool explicitOp(C c){return c!=c;}`, 'c++20')
+    const value = (name: string) => {
+      const fn = walk(ast, 'FunctionDefinition').find(n => n.id?.name === name)
+      return walk(fn, 'ReturnStatement')[0].argument
+    }
+    const neq = value('neq'), reverse = value('reverse'), less = value('less'), order = value('reversedOrder')
+    assert.strictEqual(neq.operator, '!')
+    assert.strictEqual(neq.argument.callee.name, 'operator==')
+    assert.strictEqual(reverse.callee.name, 'operator==')
+    assert.strictEqual(less.left.callee.name, 'operator<=>')
+    assert.strictEqual(less.right.value, 0)
+    assert.strictEqual(less.operator, '<')
+    assert.strictEqual(order.left.value, 0)
+    assert.strictEqual(order.right.callee.name, 'operator<=>')
+    assert.strictEqual(order.operator, '>')
+    for (const call of [neq.argument, reverse, less.left, order.right]) {
+      assert.deepStrictEqual(call.arguments.map((n: any) => n.callee.name), ['left', 'right'])
+      assert.ok(call.loc.start.column <= call.loc.end.column)
+    }
+    for (const expr of [neq, reverse, less, order]) {
+      assert.ok(expr._meta.clangRewrittenComparison)
+      assert.strictEqual(walk(expr, 'CallExpression').length, 3)
+    }
+    assert.strictEqual(value('explicitOp').callee.name, 'operator!=')
+    assert.strictEqual(value('explicitOp')._meta.clangRewrittenComparison, undefined)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.CXXRewrittenBinaryOperator, undefined)
+  })
+
+  it('retains both sides of assignment to a dependent temporary and binds the instantiated operator', () => {
+    const ast = dumpCpp('proxy-write', `int target(); bool source();
+      template<class T> struct Slot { T key; void operator=(bool value) {} };
+      template<class T> void set(){ Slot<T>{target()} = source(); }
+      void instantiate(){set<int>();}`)
+    const deferred = walk(ast, 'TupleExpression').filter(n => n._meta?.clangDeferredAssignment?.operator === '=')
+    assert.strictEqual(deferred.length, 1)
+    assert.strictEqual(deferred[0].elements[0].type, 'NewExpression')
+    assert.deepStrictEqual(walk(deferred[0].elements[0], 'CallExpression').map(n => n.callee.name), ['target'])
+    assert.strictEqual(deferred[0].elements[1].callee.name, 'source')
+    const calls = walk(ast, 'CallExpression').filter(n => (n.callee.property || n.callee).name === 'operator=')
+    assert.strictEqual(calls.length, 1)
+    const declaration = walk(ast, 'FunctionDefinition').find(n => n._meta.clang.id === (calls[0].callee.property || calls[0].callee)._meta.clangDeclarationId)
+    assert.strictEqual(declaration.id.name, 'operator=')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.dependent_assignment_target, 1)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.BinaryOperator, undefined)
+  })
+
+  it('preserves both operands of dependent compound writes until Clang selects an overload', () => {
+    const ast = dumpCpp('dependent-compound-write', `int amount(); int index();
+      template<class T> struct Box { T n; explicit Box(T x):n(x) {}
+        Box& operator+=(int x){ n+=x; return *this; } };
+      template<class T> auto combine(T v){return Box<T>(v) += amount();}
+      template<class T> auto update(T& v){return v.slot(index()) -= amount();}
+      int instantiate(){return combine(3).n;} int ordinary(int a){return a *= amount();}`)
+    const deferred = walk(ast, 'TupleExpression').filter(n => n._meta.clangDeferredAssignment)
+    assert.deepStrictEqual(deferred.map(n => n._meta.clangDeferredAssignment.operator), ['+=', '-='])
+    const [temporary, call] = deferred.map(n => n.elements[0])
+    assert.strictEqual(temporary.type, 'NewExpression')
+    assert.strictEqual(temporary.arguments[0].name, 'v')
+    assert.strictEqual(call.callee.property.name, 'slot')
+    assert.strictEqual(call.arguments[0].callee.name, 'index')
+    assert.ok(deferred.every(n => n.elements[1].callee.name === 'amount'))
+    const Analyzer = require('../../src/engine/analyzer/c/common/c-analyzer')
+    const { PrimitiveValue } = require('../../src/engine/util/value-util').ValueUtil
+    const order: string[] = []
+    const analyzer = { processInstruction(_scope: any, expr: any) {
+      if (expr.vtype) return expr
+      order.push(expr === call ? 'target' : expr.callee.name)
+      return new PrimitiveValue('scope', 'operand', expr === call ? 2 : 3)
+    } }
+    const value = Analyzer.prototype.processTupleExpression.call(analyzer, { qid: 'scope' }, deferred[1], {})
+    assert.deepStrictEqual(order, ['amount', 'target'])
+    assert.deepStrictEqual([value.operator, value.left.value, value.right.value], ['-=', 2, 3])
+    const selected = walk(ast, 'CallExpression').filter(n => n.callee.name === 'operator+=')
+    assert.strictEqual(selected.length, 1)
+    const method = walk(ast, 'FunctionDefinition').find(n => n.id?.name === 'operator+=' && n._meta.clang.mangledName)
+    assert.ok(method)
+    assert.strictEqual(selected[0].callee._meta.clangDeclarationId, method._meta.clang.id)
+    assert.ok(walk(ast, 'AssignmentExpression').some(n => n.operator === '*=' && n.left.name === 'a'))
+    assert.strictEqual(ast._meta.clangBackend.unsupported.dependent_assignment_target, 2)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.CompoundAssignOperator, undefined)
+  })
+
+  it('exports C++20 three-way comparisons with both operands and the concrete result category', () => {
+    const ast = dumpCpp('comparisons', `#include <compare>
+      int left(); int right(); double floating();
+      auto strong(){return left() <=> right();} auto partial(){return floating() <=> 1.0;}
+      struct X {}; std::strong_ordering operator<=>(X,X);
+      auto user(X a,X b){return a <=> b;}`, 'c++20')
+    const comparisons = walk(ast, 'TupleExpression').filter(n => n._meta.clangThreeWayComparison)
+    assert.deepStrictEqual(comparisons.map(n => n._meta.clangThreeWayComparison.resultType), ['std::strong_ordering','std::partial_ordering'])
+    assert.deepStrictEqual(comparisons[0].elements.map((e:any) => e.callee.name), ['left','right'])
+    const Analyzer = require('../../src/engine/analyzer/c/common/c-analyzer')
+    const evaluated: string[] = []
+    const analyzer = { processInstruction(_scope: any, expr: any) { evaluated.push(expr.callee.name); return null } }
+    const symbolic = Analyzer.prototype.processTupleExpression.call(analyzer, { qid: 'scope' }, comparisons[0], {})
+    assert.strictEqual(symbolic.operator, '<=>')
+    assert.deepStrictEqual(evaluated, ['left','right'])
+    assert.strictEqual(walk(comparisons[1], 'CallExpression').length, 1)
+    assert.ok(walk(ast, 'CallExpression').some(n => n.callee.name === 'operator<=>'))
+    assert.strictEqual(ast._meta.clangBackend.unsupported.three_way_comparison_category, 2)
+  })
+
+  it('maps user-defined literals to the selected overload and Clang-provided operands', () => {
+    const ast = dumpCpp('literal-operators', `int operator""_unit(unsigned long long);
+      int operator""_unit(long double);
+      int operator""_raw(const char*);
+      int operator""_str(const char*,decltype(sizeof(0)));
+      template<char... C> int operator""_digits() {return sizeof...(C);}
+      void run(){3_unit; 2.5_unit; 10_raw; "a\\0b"_str; 123_digits;}`)
+    const calls = walk(ast, 'CallExpression').filter(n => n._meta.clang?.kind === 'UserDefinedLiteral')
+    assert.deepStrictEqual(calls.map(n => n.callee.name), ['operator""_unit','operator""_unit','operator""_raw','operator""_str','operator""_digits'])
+    assert.ok(calls.every(n => n.callee._meta.clangDeclarationId))
+    assert.notStrictEqual(calls[0].callee._meta.clangDeclarationId, calls[1].callee._meta.clangDeclarationId)
+    assert.deepStrictEqual(calls.map(n => n.arguments.map((v: any) => v.value)), [[3],[2.5],['10'],['a\x00b',3],[]])
+    assert.strictEqual(ast._meta.clangBackend.unsupported.UserDefinedLiteral, undefined)
+  })
+
+  it('retains dependent using declarations and targets of each instantiated overload set', () => {
+    const ast = dumpCpp('using-overloads', `struct Base {int read(int); int read(double); using Number=int;};
+      template<class Parent> struct Child:Parent {using Parent::read; using typename Parent::Number;};
+      template struct Child<Base>;`)
+    const declarations = walk(ast, 'Noop').map(n => n._meta.clangUsing).filter(Boolean)
+    const patterns = declarations.filter(d => d.dependent)
+    assert.deepStrictEqual(patterns.map(d => d.spelling), ['using Parent::read', 'using typename Parent::Number'])
+    assert.ok(patterns.every(d => d.targets.length === 0))
+    const methods = declarations.find(d => d.name === 'Base::read').targets
+    assert.deepStrictEqual(methods.map((m: any) => m.type.qualType).sort(), ['int (double)', 'int (int)'])
+    assert.strictEqual(new Set(methods.map((m: any) => m.id)).size, 2)
+    assert.strictEqual(declarations.find(d => d.name === 'Base::Number').targets[0].kind, 'TypeAliasDecl')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.dependent_using_resolution, 2)
+  })
+
+  it('maps proven scalar direct initialization and retains class construction and reference binding gaps', () => {
+    const ast = dumpCpp('direct-init', `template<class T> struct Bag {
+      enum Tag { first=5 }; T* ptr; T* empty; T* nullp; T value; T& ref; Tag tag;
+      Bag(T* input, T& x):ptr(input),empty(),nullp(nullptr),value(x),ref(x),tag(first){}
+    }; template<class T> void local(T* input){ T* p(input); T* q(0); T unknown(*input); }`)
+    const assignments = walk(ast, 'AssignmentExpression')
+    const right = (name: string) => assignments.find(n => n.left.property?.name === name).right
+    assert.strictEqual(right('ptr').name, 'input')
+    for (const name of ['empty','nullp']) {
+      assert.strictEqual(right(name).type, 'Literal')
+      assert.strictEqual(right(name).value, null)
+    }
+    assert.strictEqual(right('tag').value, 5)
+    for (const name of ['value','ref']) assert.strictEqual(right(name).type, 'TupleExpression')
+    const vars = walk(ast, 'VariableDeclaration')
+    assert.strictEqual(vars.find(n => n.id.name === 'p').init.name, 'input')
+    assert.strictEqual(vars.find(n => n.id.name === 'q').init.value, null)
+    assert.strictEqual(vars.find(n => n.id.name === 'unknown').init.type, 'TupleExpression')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.dependent_parenthesized_initialization, 3)
+  })
+
+  it('preserves symbolic pack sizes and reads exact zero and nonzero sizes from Clang specializations', () => {
+    const ast = dumpCpp('pack-sizes', `template<class... T> unsigned count(T... values) {
+      return sizeof...(T) + sizeof...(values);
+    }
+    template unsigned count<>();
+    template unsigned count<char,long>(char,long);
+    template<class... T> int match(unsigned long n){switch(n){case sizeof...(T):return 1;}return 0;}
+    template int match<int>(unsigned long);
+    template<class... Outer> int nested(Outer... args){return [](auto... args){return sizeof...(args);}(42);}
+    template int nested<char,long>(char,long);`)
+    const functions = walk(ast, 'FunctionDefinition')
+    const counts = functions.filter(n => n.id?.name === 'count')
+    assert.strictEqual(counts.length, 3)
+    const sum = walk(counts[0], 'BinaryExpression')[0]
+    assert.deepStrictEqual([sum.left, sum.right].map(n => [n.callee.name, n.arguments[0].name]), [['sizeof...','T'], ['sizeof...','values']])
+    for (const [i, expected] of [[1,0], [2,2]]) {
+      const addition = walk(counts[i], 'BinaryExpression')[0]
+      const sizes = [addition.left, addition.right]
+      assert.deepStrictEqual(sizes.map(n => [n._meta.clangSizeOfPack, n.value]), [['T',expected], ['values',expected]])
+    }
+    assert.ok(walk(ast, 'Literal').some(n => n._meta.clang?.kind === 'ConstantExpr' && n._meta.clangSizeOfPack === 'T' && n.value === 1))
+    const lambdas = functions.filter(n => n._meta.cppLambda)
+    assert.ok(lambdas.length && lambdas.every(fn => walk(fn, 'CallExpression').some(call =>
+      call.callee.name === 'sizeof...' && call.arguments[0].name === 'args')))
+    assert.strictEqual(ast._meta.clangBackend.unsupported.SizeOfPackExpr, undefined)
+  })
+
+  it('emits the allocator for no-argument C++11 construction and preserves uncertain argument ordering', () => {
+    const ast = dumpCpp('old-new', `int arg();
+      struct A { A() noexcept {} }; struct B { B(int x=arg()); };
+      A* simple(){return new A;} B* defaults(){return new B;} B* effect(){return new B(arg());}`, 'c++11')
+    const funcs = walk(ast, 'FunctionDefinition')
+    const fn = (name: string) => funcs.find(n => n.id?.name === name)
+    const allocation = walk(fn('simple'), 'Sequence').find(n => n._meta.clangAllocation)
+    assert.strictEqual(allocation._meta.clangAllocation.lowering, 'resolved_constructor')
+    assert.deepStrictEqual(walk(allocation, 'CallExpression').map(n => n.callee.name), ['operator new', 'sizeof'])
+    assert.ok(walk(allocation, 'NewExpression')[0]._meta.clangConstructorSymbol)
+    for (const name of ['defaults','effect']) {
+      assert.strictEqual(walk(fn(name), 'Sequence').filter(n => n._meta.clangAllocation).length, 0)
+      assert.strictEqual(walk(fn(name), 'CallExpression').filter(n => n.callee.name === 'arg').length, 1)
+    }
+    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_allocation_semantics, 2)
+  })
+
+  it('models allocation and scalar field writes when a constructor body proves cleanup is unreachable', () => {
+    const ast = dumpCpp('scalar-ctor', `int read();
+      struct Pair { int n; int* p; Pair(int v, int* q):n(v),p(q){} };
+      struct Calls { int n; Calls():n(read()){} };
+      struct Base { Base(); }; struct Derived:Base { Derived(){} };
+      struct Member { Member(); }; struct HasMember { Member m; HasMember(){} };
+      Pair* ok(int v,int* p){return new Pair(v,p);}
+      Pair* argument(int* p){return new Pair(read(),p);}
+      Calls* calls(){return new Calls;} Derived* base(){return new Derived;} HasMember* member(){return new HasMember;}`)
+    const functions = walk(ast, 'FunctionDefinition')
+    const allocation = (name: string) => walk(functions.find(n => n.id?.name === name), 'Sequence').find(n => n._meta.clangAllocation)
+    assert.strictEqual(allocation('ok')._meta.clangAllocation.lowering, 'resolved_constructor')
+    const init = walk(allocation('ok'), 'NewExpression')[0]
+    const ctor = functions.find(n => n._meta.clang?.mangledName === init._meta.clangConstructorSymbol)
+    assert.deepStrictEqual(walk(ctor, 'AssignmentExpression').map(n => [n.left.property.name,n.right.name]), [['n','v'], ['p','q']])
+    for (const name of ['argument','calls','base','member']) assert.strictEqual(allocation(name)._meta.clangAllocation.lowering, 'normal_path')
+    assert.strictEqual(walk(allocation('argument'), 'CallExpression').filter(n => n.callee.name === 'read').length, 1)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_allocation_semantics, 4)
+  })
+
   it('retains dependent operator assignment operands and their side effects', () => {
     const source = path.join(directory, 'dependent-assignment.cpp')
     fs.writeFileSync(source, `struct Number {}; Number operator*(Number, Number); int input();
@@ -65,6 +577,31 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(ast._meta.clangBackend.unsupported.dependent_assignment_target, 1)
     assert.ok(!ast._meta.clangBackend.unsupported.BinaryOperator)
     assert.strictEqual(ast._meta.clangBackend.status, 'partial')
+  })
+
+  it('keeps dependent template arguments separate from the member and namespace being looked up', () => {
+    const source = path.join(directory, 'dependent-names.cpp')
+    fs.writeFileSync(source, `namespace detail {struct Arg{};}
+      template<class A,class T> void visit(T); template<class T> int f(T* obj) {
+        visit<detail::Arg>(*obj); obj->template row<detail::Arg>(1); return T::template count<detail::Arg>;
+      }`)
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=c++17', '-c', source] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
+      '--language', 'cpp', '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    const ids = walk(ast, 'Identifier').filter(n => n._meta.clangLookup)
+    const count = ids.find(n => n.name === 'count'), visit = ids.find(n => n.name === 'visit')
+    assert.strictEqual(count._meta.qualifier, 'T')
+    assert.strictEqual(visit._meta.qualifier, undefined)
+    assert.strictEqual(visit._meta.clangLookup.usesADL, true)
+    assert.strictEqual(count._meta.clangLookup.argumentsText, '<detail::Arg>')
+    const member = walk(ast, 'MemberAccess').find(n => n.property.name === 'row')
+    assert.strictEqual(member._meta.pointer, true)
+    assert.strictEqual(member._meta.clangLookup.argumentsText, '<detail::Arg>')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.dependent_name_resolution, 2)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.dependent_member_resolution, 1)
   })
 
   it('preserves calls inside dependent pack expansion patterns without claiming complete semantics', () => {
@@ -138,6 +675,173 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(walk(ast, 'SwitchStatement')[0].cases.length, 3)
   })
 
+  it('binds constexpr variable template reads to the selected specialization without changing addresses', () => {
+    const ast = dumpCpp('variable-templates', `#include <type_traits>
+      template<class T> inline constexpr bool enabled=std::is_integral<T>::value;
+      template<> inline constexpr bool enabled<float> = true;
+      template<class T> inline constexpr bool enabled<T*> = false;
+      template<class T> inline constexpr unsigned code=3;
+      template<class T> inline constexpr unsigned width=sizeof(T);
+      int read(){return enabled<int>+enabled<double>+enabled<float>+enabled<int*>+code<int>;}
+      const bool *address(){return &enabled<int>;} unsigned width_three(){return width<char[3]>;}`)
+    const fn = (name: string) => walk(ast,'FunctionDefinition').find(n => n.id?.name === name)
+    const reads = walk(fn('read'),'Literal').filter(n => n._meta?.clangVariableTemplateRead)
+      .sort((a,b) => a.loc.start.column - b.loc.start.column)
+    assert.deepStrictEqual(reads.map(n => n.value), [true,false,true,false,3])
+    const declarations = walk(ast,'VariableDeclaration').filter(n => n._meta?.clangVariableTemplate)
+    const names = declarations.map(n => n.id.name)
+    assert.strictEqual(new Set(names).size,6)
+    assert.strictEqual(names.length,6)
+    for (const r of reads) assert.ok(declarations.some(d => d.id.name === r._meta.clangVariableTemplateRead && d.init.value === r.value))
+    assert.strictEqual(walk(fn('address'),'ReferenceExpression')[0].argument.name,reads[0]._meta.clangVariableTemplateRead)
+    assert.strictEqual(walk(fn('width_three'),'Literal')[0].value,3)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.variable_template_constant_value,undefined)
+  })
+
+  it('recovers concrete type predicates behind standard variable templates', () => {
+    fs.writeFileSync(path.join(directory, 'deep-alias.h'), `#pragma GCC system_header
+      namespace types { using A=int; using B=A; using C=B; using D=C; using E=D;
+        inline constexpr bool match=__is_same(E,int); }`)
+    const ast = dumpCpp('constant-traits', `#include <type_traits>
+      #include "deep-alias.h"
+      using Word = unsigned;
+      struct Tag {}; enum class Flag { Set };
+      template<class T> constexpr bool accepts = std::is_same_v<T, Word> || std::is_enum_v<T>;
+      template<class T> constexpr bool numeric = std::is_arithmetic_v<T>;
+      template<class T> constexpr bool from_alias = types::match;
+      template<class T> constexpr bool large = sizeof(T) > 1;
+      int check(){return accepts<unsigned>+accepts<const unsigned>+accepts<Tag>+accepts<Flag>+numeric<int>+numeric<Tag>+from_alias<void>;}
+      bool sized(){return large<char[2]>;}
+      bool direct(){return __is_same(const Word, unsigned);}
+      template<class T> bool later(){return __is_enum(T);}`)
+    const fn = (name: string) => walk(ast, 'FunctionDefinition').find(n => n.id?.name === name)
+    const values = walk(fn('check'), 'Literal').filter(n => n._meta?.clangVariableTemplateRead)
+      .sort((a, b) => a.loc.start.column - b.loc.start.column)
+    assert.deepStrictEqual(values.map(n => n.value), [true, false, false, true, true, false, true])
+    assert.strictEqual(walk(fn('direct'), 'Literal')[0]?.value, false)
+    assert.strictEqual(walk(fn('sized'), 'Literal')[0].value, true)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.variable_template_constant_value, undefined)
+    assert.ok(ast._meta.clangBackend.unsupported.TypeTraitExpr > 0)
+  })
+
+  it('reads compiler-instantiated constant method returns without guessing from a method name', () => {
+    const ast = dumpCpp('constant-methods', `#include <array>
+      template<class T> constexpr std::array<int, sizeof(T)> items{};
+      template<class T> constexpr auto length = items<T>.size();
+      struct Other { constexpr unsigned size() const { return 71u; } };
+      struct Field { unsigned n; constexpr unsigned size() const { return n; } };
+      struct Steps { constexpr unsigned size() const { unsigned x=3; return 71u; } };
+      struct Base { virtual constexpr unsigned size() const { return 71u; } };
+      struct Derived: Base { constexpr unsigned size() const override { return 88u; } };
+      constexpr Derived derived{}; constexpr const Base& base=derived;
+      template<class T> constexpr auto other = Other{}.size();
+      template<class T> constexpr auto field = Field{5}.size();
+      template<class T> constexpr auto steps = Steps{}.size();
+      template<class T> constexpr auto dynamic = base.size();
+      unsigned read(){return length<char> + length<char[4]> + other<int>;}
+      unsigned resolved(){return field<int> + steps<int> + dynamic<int>;}`, 'c++20')
+    const fn = (name: string) => walk(ast, 'FunctionDefinition').find(n => n.id?.name === name)
+    const values = walk(fn('read'), 'Literal').filter(n => n._meta?.clangVariableTemplateRead)
+      .sort((a, b) => a.loc.start.column - b.loc.start.column)
+    assert.deepStrictEqual(values.map(n => n.value), [1, 4, 71])
+    assert.deepStrictEqual(walk(fn('resolved'), 'Literal').sort((a,b) => a.loc.start.column-b.loc.start.column).map(n => n.value), [5, 71, 88])
+    assert.strictEqual(ast._meta.clangBackend.unsupported.variable_template_constant_value, undefined)
+  })
+
+  it('reads the scalar returned by the exact constexpr conversion operator', () => {
+    const ast = dumpCpp('constant-conversions', `#include <type_traits>
+      template<class T> struct Flag: std::is_integral<T> {};
+      struct Custom {
+        static constexpr int token=17;
+        constexpr operator int() const {return token;}
+        constexpr operator bool() const {return false;}
+      };
+      struct Field { bool value; constexpr operator bool() const { return value; } };
+      template<class T> constexpr bool accepted=Flag<T>{};
+      template<class T> constexpr int number=Custom{};
+      template<class T> constexpr bool choice=Custom{};
+      template<class T> constexpr bool dependent=Field{true};
+      int read(){return accepted<int> + accepted<float> + number<int> + choice<int>;}
+      bool from_field(){return dependent<int>;}`)
+    const fn = (name: string) => walk(ast, 'FunctionDefinition').find(n => n.id?.name === name)
+    const values = walk(fn('read'), 'Literal').filter(n => n._meta?.clangVariableTemplateRead)
+      .sort((a, b) => a.loc.start.column - b.loc.start.column)
+    assert.deepStrictEqual(values.map(n => n.value), [true, false, 17, false])
+    assert.strictEqual(walk(fn('from_field'), 'Literal')[0].value, true)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.variable_template_constant_value, undefined)
+  })
+
+  it('retains unresolved reads when auxiliary code generation would write a coverage file', () => {
+    const ast = dumpCpp('coverage-constant', `template<class T> constexpr bool enabled=sizeof(T)>1;
+      bool check(){return enabled<char[2]>;}`, 'c++17', ['-coverage'])
+    const check = walk(ast, 'FunctionDefinition').find(n => n.id?.name === 'check')
+    assert.strictEqual(walk(check, 'ReturnStatement')[0].argument.type, 'Identifier')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.variable_template_constant_value, 1)
+    assert.ok(!fs.readdirSync(directory).some(file => file.endsWith('.gcno')))
+  })
+
+  it('keeps exact integral values, per-specialization identity, and unresolved wide values', () => {
+    const ast = dumpCpp('evaluated-constants', `template<class T> constexpr int offset(){
+        int x=sizeof(T); for(int i=0;i<2;++i) x+=i; return -x;
+      }
+      template<class T> constexpr int key=offset<T>();
+      template<class T> constexpr unsigned char high=static_cast<unsigned char>(offset<T>());
+      template<class T> constexpr unsigned long long wide=~0ULL - sizeof(T);
+      template<class T> constexpr bool selected=offset<T>() < -2;
+      int first(){struct Local{char a;}; return key<Local>;}
+      int second(){struct Local{char a[3];}; return key<Local>;}
+      int run(){if(selected<char[3]>) return high<char>; return 0;}
+      auto address(){return &key<char>;}
+      auto unrepresentable(){return wide<char>;}`)
+    const fn = (name: string) => walk(ast, 'FunctionDefinition').find(n => n.id?.name === name)
+    const reads = (name: string) => walk(fn(name), 'Literal').filter(n => n._meta?.clangVariableTemplateRead)
+    assert.deepStrictEqual(reads('first').map(n => n.value), [-2])
+    assert.deepStrictEqual(reads('second').map(n => n.value), [-4])
+    assert.notStrictEqual(reads('first')[0]._meta.clangVariableTemplateRead, reads('second')[0]._meta.clangVariableTemplateRead)
+    assert.strictEqual(walk(fn('run'), 'IfStatement')[0].test.value, true)
+    assert.strictEqual(reads('run').find(n => n.value === 254)?.value, 254)
+    assert.ok(walk(fn('address'), 'ReferenceExpression')[0].argument.name.includes('variable.template'))
+    assert.deepStrictEqual(reads('unrepresentable'), [])
+    assert.strictEqual(ast._meta.clangBackend.unsupported.variable_template_constant_value, 1)
+  })
+
+  it('retains structured binding producers, selected getters and the body of a dependent range', () => {
+    const ast = dumpCpp('structured-bindings', `#include <utility>
+      struct Entry {long a,b;}; long source(); long consume(long);
+      std::pair<long,long> make_pair();
+      long local(){const auto [left,right]=Entry{source(),4}; return consume(right);}
+      long tuple(){const auto [x,y]=make_pair(); return consume(x+y);}
+      template<class R> void each(R& r){for (const auto& [key,value]:r) consume(value);}
+      void concrete(Entry (&rows)[2]){ for (const auto& [key,value]: rows) consume(value); }
+      struct It {Entry& operator*(); It& operator++(); bool operator!=(const It&) const;};
+      struct Range {It begin(); It end();};
+      void iter(Range& r){for (auto init=source(); const auto& [a,b]:r) consume(b);}`, 'c++20')
+    const fn = (name: string) => walk(ast,'FunctionDefinition').find(n => n.id?.name === name)
+    const decls = (name: string) => walk(fn(name),'VariableDeclaration')
+    const local = decls('local'), owner = local.find(n => n._meta.clangStructuredBinding)
+    assert.ok(owner)
+    assert.deepStrictEqual(['left','right'].map(name => {
+      const projection = local.find(n => n.id.name === name).init
+      assert.strictEqual(projection.object.name, owner.id.name)
+      return projection.property.name
+    }), ['a','b'])
+    assert.strictEqual(walk(fn('local'),'CallExpression').filter(n => n.callee.name === 'source').length,1)
+    const tuple = decls('tuple'), pair = tuple.find(n => n._meta.clangStructuredBinding)
+    assert.strictEqual(walk(fn('tuple'),'CallExpression').filter(n => n.callee.name === 'make_pair').length,1)
+    const getters = ['x','y'].map(name => tuple.find(n => n.id.name === name).init)
+    assert.ok(getters.every(n => n.callee.name === 'get' && n.arguments[0].name === pair.id.name))
+    assert.notStrictEqual(getters[0].callee._meta.clangDeclarationId,getters[1].callee._meta.clangDeclarationId)
+    for (const name of ['each','concrete']) {
+      assert.ok(decls(name).some(n => n.id.name === 'value'))
+      assert.strictEqual(walk(fn(name),'CallExpression').filter(n => n.callee.name === 'consume').length,1)
+    }
+    const protocol = walk(fn('iter'),'CallExpression').map(n => n.callee.name || n.callee.property?.name)
+    for (const name of ['source','begin','end','operator!=','operator++','operator*','consume'])
+      assert.strictEqual(protocol.filter(x => x === name).length, 1, name)
+    assert.ok(ast._meta.clangBackend.unsupported.structured_binding_reference_semantics)
+    assert.ok(ast._meta.clangBackend.unsupported.structured_binding_pattern)
+  })
+
   it('retains C++ range and exception control flow', () => {
     const ast = asts.get('cpp')
     const [loop] = walk(ast, 'RangeStatement')
@@ -207,11 +911,228 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(child.status, 0, child.stdout + child.stderr)
     const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
     assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_allocation_semantics, 1)
-    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_delete_semantics, 1)
-    assert.deepStrictEqual(walk(ast, 'CallExpression').map(call => call.callee.name), ['target', 'release', 'target'])
-    assert.strictEqual(walk(ast, 'NewExpression')[0].callee.name, 'Owner')
+    assert.ok(!ast._meta.clangBackend.unsupported.cpp_delete_semantics)
+    const calls = walk(ast, 'CallExpression').map(call => call.callee.name)
+    assert.deepStrictEqual(calls.filter(name => name !== 'sizeof'), ['operator new', 'target', 'release', 'operator delete', 'target'])
+    const allocation = walk(ast, 'NewExpression')[0]
+    assert.strictEqual(allocation.callee.name, 'Owner')
+    const prototype = walk(ast, 'Noop').find(n => n._meta?.prototype === 'Owner' && n._meta.clang.type === 'void (int)')
+    assert.ok(prototype?._meta.clang.mangledName)
+    assert.strictEqual(allocation._meta.clangConstructorSymbol, prototype._meta.clang.mangledName)
     assert.strictEqual(walk(ast, 'ThrowStatement').length, 1)
     assert.strictEqual(walk(walk(ast, 'ThrowStatement')[0], 'CallExpression')[0].callee.name, 'target')
+  })
+
+  it('retains guarded and opaque deletes and distinguishes allocation operands', () => {
+    const source = path.join(directory, 'delete-and-placement.cpp')
+    fs.writeFileSync(source, `
+      void *operator new(decltype(sizeof(0)), void*) noexcept;
+      int n(); void *address(); struct Leaf { int field; ~Leaf() noexcept {} };
+      struct Sealed final {virtual ~Sealed() noexcept {}}; struct Virtual { virtual ~Virtual(); }; struct Custom { static void operator delete(void*); };
+      Leaf *next(); void drops(Virtual *v, Custom *c, Leaf *a, int *i, Sealed *sealed) {
+        delete next(); delete v; delete c; delete[] a; delete[] i; delete (Leaf*)nullptr; delete sealed;
+      }
+      void allocate(){new(address()) int(n()); new int[n()]{n()}; new(address()) int; new int;}
+    `)
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=c++17', '-c', source] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
+      '--language', 'cpp', '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    const guarded = walk(ast, 'Sequence').filter(n => n._meta.clangDelete)
+    const opaque = walk(ast, 'UnaryExpression').filter(n => n._meta.clangDelete)
+    assert.strictEqual(guarded.length, 4)
+    assert.strictEqual(opaque.length, 3)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_delete_semantics, 3)
+    assert.ok(opaque.every(n => n.argument && n._meta.clangDelete.lowering === 'opaque'))
+    for (const deletion of guarded) {
+      const [saved, guard] = deletion.expressions
+      assert.strictEqual(saved.type, 'VariableDeclaration')
+      assert.strictEqual(guard.test.name, saved.id.name)
+      assert.strictEqual(walk(guard.consequent, 'CallExpression').filter(call => call._meta.clangDeallocation).length, 1)
+    }
+    const destructor = walk(ast, 'FunctionDefinition').find(n => n.id.name === '~Leaf')
+    const members = walk(ast, 'MemberAccess').filter(n => n._meta.clangDestructorSymbol)
+    assert.strictEqual(members.length, 3)
+    assert.strictEqual(members.filter(n => n._meta.clangDestructorSymbol === destructor._meta.clang.mangledName).length, 2)
+    const sealed = walk(ast, 'FunctionDefinition').find(n => n.id.name === '~Sealed')
+    assert.strictEqual(sealed._meta.clangVirtual.dispatch, 'final')
+    assert.ok(members.some(n => n._meta.clangDestructorSymbol === sealed._meta.clang.mangledName))
+    assert.strictEqual(walk(ast, 'CallExpression').filter(call => call.callee.name === 'next').length, 1)
+    const allocations = walk(ast, 'NewExpression').filter(n => n._meta.clangAllocation)
+    assert.deepStrictEqual(allocations.map(n => n._meta.clangAllocation.operandRoles),
+      [['placement', 'initializer'], ['bound', 'initializer']])
+    assert.deepStrictEqual(allocations[0].arguments.map((arg: any) => arg.callee.name), ['address', 'n'])
+    assert.strictEqual(walk(allocations[1], 'CallExpression').filter(call => call.callee.name === 'n').length, 2)
+    const lowered = walk(ast, 'CastExpression').filter(n => n._meta.clangAllocation)
+    assert.deepStrictEqual(lowered.map(n => n._meta.clangAllocation.lowering), ['placement_address', 'allocator_call'])
+    assert.deepStrictEqual(walk(lowered[0], 'CallExpression').map(n => n.callee.name), ['address'])
+    assert.deepStrictEqual(walk(lowered[1], 'CallExpression').map(n => n.callee.name), ['operator new', 'sizeof'])
+    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_allocation_semantics, 2)
+  })
+
+  it('lowers ordinary scalar array allocations with safe byte counts', () => {
+    const source = path.join(directory, 'array-allocation.cpp')
+    fs.writeFileSync(source, `
+      #include <new>
+      std::size_t bytes();
+      int signedCount();
+      unsigned char *raw() { return new unsigned char[bytes()]; }
+      int *fixed() { return new int[3]; }
+      unsigned char *signedBound() { return new unsigned char[signedCount()]; }
+      int *overflowPossible() { return new int[bytes()]; }
+      char *initialized() { return new char[3]{}; }
+      int *throwingInitializer() { return new int[signedCount()]{signedCount()}; }
+    `)
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=c++17', '-c', source] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
+      '--language', 'cpp', '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    const lowered = walk(ast, 'CastExpression').filter(n => n._meta.clangAllocation?.array)
+    assert.strictEqual(lowered.length, 2)
+    assert.ok(lowered.every(n => n._meta.clangAllocation.lowering === 'allocator_call'))
+    assert.deepStrictEqual(walk(lowered[0], 'CallExpression').map(n => n.callee.name), ['operator new[]', 'bytes'])
+    assert.deepStrictEqual(walk(lowered[1], 'CallExpression').map(n => n.callee.name), ['operator new[]', 'sizeof'])
+    assert.strictEqual(walk(lowered[1], 'BinaryExpression')[0].operator, '*')
+    const initialized = walk(ast, 'Sequence').find(n => n._meta.clangAllocation?.lowering === 'initialized_storage')
+    assert.ok(initialized)
+    assert.strictEqual(walk(initialized, 'ObjectExpression')[0].properties.length, 3)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_allocation_semantics, 3)
+  })
+
+  it('keeps the allocation call before the result of elided construction', () => {
+    const source = path.join(directory, 'elided-allocation.cpp')
+    fs.writeFileSync(source, `struct Box { ~Box(); }; Box make(int); int input();
+      Box *f() { return new Box(make(input())); }`)
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=c++17', '-c', source] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
+      '--language', 'cpp', '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    const [sequence] = walk(ast, 'Sequence').filter(n => n._meta.clangAllocation?.elidedConstruction)
+    assert.ok(sequence)
+    assert.deepStrictEqual(walk(sequence, 'CallExpression').map(n => n.callee.name), ['operator new', 'sizeof', 'make', 'input'])
+    assert.strictEqual(walk(sequence, 'NewExpression').length, 0)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_allocation_semantics, 1)
+  })
+
+  it('recognizes empty implicit interface constructors without dropping real initialization', () => {
+    const source = path.join(directory, 'empty-implicit-base.cpp')
+    fs.writeFileSync(source, `
+      struct WithMember;
+      int init(WithMember*) noexcept;
+      struct Interface { virtual ~Interface(); virtual void use() = 0; };
+      struct Derived : Interface { Derived() : Interface() {} void use() override {} };
+      struct WithMember { int value = init(this); virtual ~WithMember(); };
+      struct KeepsInit : WithMember { KeepsInit() : WithMember() {} };
+    `)
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=c++17', '-c', source] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
+      '--language', 'cpp', '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    assert.deepStrictEqual(walk(ast, 'Noop').filter(n => n._meta.clangEmptyImplicitBaseConstructor)
+      .map(n => n._meta.clangEmptyImplicitBaseConstructor), ['Interface'])
+    assert.strictEqual(ast._meta.clangBackend.unsupported.base_or_delegating_constructor, 1)
+  })
+
+  it('resolves exact virtual destructor chains and keeps an unknown dynamic type open', () => {
+    const source = path.join(directory, 'virtual-delete.cpp')
+    fs.writeFileSync(source, `#include <new>
+      namespace sample {
+      struct First; struct First;
+      struct Base {virtual ~Base() noexcept;};
+      struct First final:Base {~First() noexcept;};
+      struct Second final:Base {~Second() noexcept;};
+      struct LocalDelete final:Base {static void operator delete(void*);};
+      First* acquire(); void exact(){delete static_cast<Base*>(acquire());}
+      void other(Second* p){delete p;}
+      void fixed(){Base* const p=acquire(); delete p;}
+      void changed(Base* external){Base* p=acquire(); p=external; delete p;}
+      void nullable(){delete static_cast<First*>(nullptr);}
+      void unknown(Base* p){delete p;} void knownNull(){delete static_cast<Base*>(nullptr);}
+      void unsafe(LocalDelete* p){delete static_cast<Base*>(p);}
+      struct Holder {void drop(Base* p){delete p;}}; }
+      using sample::First; void imported(First* p){delete p;}
+      namespace other {struct First {virtual ~First();}; void shadow(First* p){delete p;}}`)
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=c++17', '-c', source] }]))
+    const run = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source, '--language', 'cpp',
+      '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], {cwd: engine, encoding:'utf8'})
+    assert.strictEqual(run.status, 0, run.stdout + run.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    const funcs = walk(ast, 'FunctionDefinition')
+    const fn = (name: string) => funcs.find(f => f.id?.name === name)
+    for (const [name, leaf] of [['exact', 'First'], ['other', 'Second'], ['nullable', 'First'], ['fixed', 'First'], ['imported', 'First']]) {
+      const del = walk(fn(name), 'Sequence').find(n => n._meta.clangDelete)
+      assert.strictEqual(del._meta.clangDelete.completeObject, 'sample::' + leaf)
+      const guard = del.expressions[1]
+      assert.strictEqual(guard.type, 'IfStatement')
+      const effects = guard.consequent.body.map((s: any) => s.expression)
+      assert.deepStrictEqual(effects.map((c: any) => c.callee.property?.name || c.callee.name), ['~'+leaf,'~Base','operator delete'])
+      if (del._meta.clangDelete.signature.includes(',')) assert.strictEqual(effects[2].arguments[1]._meta.typeArguments[0]._meta.clangType.split('::').at(-1), leaf)
+    }
+    assert.strictEqual(walk(fn('exact'), 'CallExpression').filter(c => c.callee.name === 'acquire').length, 1)
+    assert.strictEqual(walk(fn('fixed'), 'CallExpression').filter(c => c.callee.name === 'acquire').length, 1)
+    for (const name of ['unknown','unsafe','drop','changed','shadow']) {
+      const del = walk(fn(name), 'UnaryExpression').find(n => n._meta.clangDelete)
+      assert.strictEqual(del._meta.clangDelete.target, 'dynamic_type_required')
+      assert.strictEqual(walk(fn(name), 'MemberAccess').filter(n => n._meta.clangDestructorSymbol).length, 0)
+    }
+    assert.strictEqual(walk(fn('knownNull'), 'UnaryExpression')[0]._meta.clangDelete.lowering, 'null_operand')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_delete_semantics, 5)
+  })
+
+  it('binds a scalar std::array and a forwarding subscript to the same initialized elements', () => {
+    const ast = dumpCpp('fixed-array-subscript', `#include <array>
+      template<class T,unsigned N> struct Box {std::array<T,N> data; T& operator[](int i){return data[i];}};
+      struct Shifted {std::array<long,2> data; long& operator[](int i){return data[i+1];}};
+      long use(Shifted& shifted){ Box<long,2> b{{4,8}}; b[1]+=3; shifted[0]=4; return b.data[1]; }
+      std::array<long,2> zeroed(){return {};} std::array<long,2> partlyFilled(){return {5};}
+      std::array<char,4> fromLiteral(){return {"abc"};}`)
+    const box = walk(ast, 'VariableDeclaration').find(n => n.id.name === 'b')
+    assert.strictEqual(box.init.properties[0].key.name, 'data')
+    const [init,zeroed,partlyFilled] = walk(ast, 'ObjectExpression').filter(n => n._meta.clangStdArray)
+    assert.deepStrictEqual(init.properties.map((p: any) => [p.key.value,p.value.value]), [[0,4],[1,8]])
+    assert.deepStrictEqual(zeroed.properties.map((p: any) => p.value.value), [0,0])
+    assert.deepStrictEqual(partlyFilled.properties.map((p: any) => p.value.value), [5,0])
+    const writes = walk(ast, 'AssignmentExpression')
+    assert.strictEqual(writes.find(n => n.operator === '+=').left._meta.clangIndexedReference, 'data')
+    assert.strictEqual(writes.find(n => n.operator === '=').left._meta.clangIndexedReference, undefined)
+    assert.ok(walk(ast, 'CallExpression').some(n => n._meta.clangStdSubscript === 'array'))
+    assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 1)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.std_array_initializer_layout, 1)
+  })
+
+  it('models real standard vector references while preserving proxy and custom subscript calls', () => {
+    const source = path.join(directory, 'vector-references.cpp')
+    fs.writeFileSync(source, `#include <vector>
+      #include <string>
+      int index(); int input();
+      struct Custom { int &operator[](int i); };
+      void f(std::vector<int>& values, const std::vector<int>& view, std::vector<bool>& flags, Custom& other, std::string& text) {
+        values[index()] += input(); (void)view[0]; flags[0]=true; other[0]=2; text[1]='x'; (void)text[1];
+      }`)
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=c++17', '-c', source] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
+      '--language', 'cpp', '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    const calls = walk(ast, 'CallExpression')
+    const standard = calls.filter(n => n._meta.clangStdSubscript === 'vector')
+    assert.deepStrictEqual(standard.map(n => n.callee.object.name), ['values', 'view'])
+    const characters = calls.filter(n => n._meta.clangStdSubscript === 'basic_string')
+    assert.deepStrictEqual(characters.map(n => n.callee.object.name), ['text', 'text'])
+    assert.ok(standard.every(n => n.callee.property.name === 'operator[]' && n.callee.property._meta.clangDeclarationId))
+    assert.strictEqual(calls.filter(n => n.callee.name === 'index').length, 1)
+    assert.strictEqual(calls.filter(n => n.callee.name === 'input').length, 1)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 1)
   })
 
   it('preserves compound literals, variadic operand types and offsetof spelling', () => {
@@ -324,7 +1245,13 @@ describe('experimental Clang AST to UAST', function () {
       int run(){int value=9; return ({int value=input(); value+=({int value=input();value;}); value;})+value;}
       void no_result(){({consume(input()); int local=1;});}
       struct Guard {Guard(); ~Guard(); int value;};
-      int cleanup(){return ({Guard guard; guard.value;});}`)
+      int cleanup(){return ({Guard guard; guard.value;});}
+      void remember(int&); void clean(int*);
+      int by_reference(){return ({int local=0; remember(local); local;});}
+      int temporary(){return ({Guard(); 1;});}
+      int with_attribute(){return ({int local __attribute__((cleanup(clean)))=1; local;});}
+      int *leaked; int external; int outer_address(){return ({int n=1; leaked=&external; n;});}
+      int escape(){return ({int local=0; leaked=&local; 1;});}`)
     const database = source + '.compile.json', report = source + '.json'
     fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=gnu++17', '-c', source] }]))
     const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
@@ -345,7 +1272,16 @@ describe('experimental Clang AST to UAST', function () {
     const cleanup = walk(ast, 'FunctionDefinition').find(fn => fn.id.name === 'cleanup')
     assert.ok(walk(cleanup, 'Sequence').some(node => node._meta.gnuStatementExpression))
     assert.ok(walk(cleanup, 'NewExpression').length > 0)
-    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_statement_expression_lifetime, 4)
+    assert.ok(scopes.every(node => node._meta.clangStatementExpression.lifetime === 'trivial'))
+    assert.strictEqual(block._meta.clangStatementExpression.yieldsValue, false)
+    assert.strictEqual(block._meta.clangStatementExpression.lifetime, 'trivial')
+    const outer = walk(ast, 'FunctionDefinition').find(fn => fn.id.name === 'outer_address')
+    assert.strictEqual(walk(outer, 'Sequence').find(node => node._meta.gnuStatementExpression)._meta.clangStatementExpression.lifetime, 'trivial')
+    for (const name of ['cleanup', 'by_reference', 'temporary', 'with_attribute', 'escape']) {
+      const fn = walk(ast, 'FunctionDefinition').find(fn => fn.id.name === name)
+      assert.strictEqual(walk(fn, 'Sequence').find(node => node._meta.gnuStatementExpression)._meta.clangStatementExpression.lifetime, 'unmodeled', name)
+    }
+    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_statement_expression_lifetime, 5)
     assert.ok(!ast._meta.clangBackend.unsupported.StmtExpr)
   })
 
@@ -527,6 +1463,46 @@ describe('experimental Clang AST to UAST', function () {
     assert.ok(!ast._meta.clangBackend.unsupported.lambda_capture_semantics)
   })
 
+  it('distinguishes virtual overrides from name hiding and preserves unresolved constructor diagnostics', () => {
+    const source = path.join(directory, 'override-and-construct.cpp')
+    fs.writeFileSync(source, `struct Base {virtual int f(int) const=0;};
+      struct Good:Base {int f(int) const override{return 1;}};
+      struct Hidden:Base {int f(double) const{return 2;}};
+      struct Plain {int x; bool b; int *p;}; struct Zero:Plain {Zero():Plain(){}};
+      struct Defaulted {int x; Defaulted()=default;}; struct ZeroDefaulted:Defaulted {ZeroDefaulted():Defaulted(){}};
+      struct Multi {Multi();Multi(int);}; struct Child:Multi {Child():Multi(1){}};
+      struct Generic {template<class T> Generic(T){} }; struct ViaTemplate:Generic {ViaTemplate():Generic(1){}};
+      struct Deleg {Deleg():Deleg(0){} Deleg(int){} };`)
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=c++17', '-c', source] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
+      '--language', 'cpp', '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    const classes = walk(ast, 'ClassDefinition')
+    assert.strictEqual(classes.find(n => n.id.name === 'Good').supers[0].name, 'Base')
+    assert.deepStrictEqual(classes.find(n => n.id.name === 'Hidden').supers, [])
+    assert.strictEqual(classes.find(n => n.id.name === 'Hidden')._meta.clangInheritanceGap, 'hidden_member')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_baseclass_semantics, 1)
+    const childClass = classes.find(n => n.id.name === 'Child')
+    const call = walk(childClass, 'CallExpression').find(n => n.callee._meta?.clangBaseConstructor === 'Multi')
+    const prototype = walk(classes.find(n => n.id.name === 'Multi'), 'Noop')
+      .find(n => n._meta?.clang?.type === 'void (int)')
+    assert.ok(prototype?._meta.clang.mangledName)
+    assert.strictEqual(call.callee._meta.clangConstructorSymbol, prototype._meta.clang.mangledName)
+    assert.strictEqual(call.callee.object.type, 'SuperExpression')
+    assert.strictEqual(call.arguments[0].value, 1)
+    assert.strictEqual(walk(childClass, 'NewExpression').length, 0)
+    assert.ok(walk(classes.find(n => n.id.name === 'ViaTemplate'), 'NewExpression').length)
+    const zeroed = walk(classes.find(n => n.id.name === 'Zero'), 'AssignmentExpression')
+    assert.deepStrictEqual(zeroed.map(n => [n.left.property.name, n.right.value]), [['x', 0], ['b', false], ['p', null]])
+    assert.strictEqual(walk(classes.find(n => n.id.name === 'ZeroDefaulted'), 'AssignmentExpression')[0].right.value, 0)
+    const delegated = walk(classes.find(n => n.id.name === 'Deleg'), 'CallExpression')[0]
+    assert.strictEqual(delegated.callee.object.type, 'ThisExpression')
+    assert.ok(delegated.callee._meta.clangConstructorSymbol)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.base_or_delegating_constructor, 1)
+  })
+
   it('exports member-pointer operands and records unresolved member-pointer semantics', () => {
     const source = path.join(directory, 'member-pointers.cpp')
     fs.writeFileSync(source, 'struct S { int value; int method(){return value;} }; int read(S *p, int S::*data, int(S::*method)()){return p->*data+(p->*method)();} int object(S s,int S::*data){return s.*data;}')
@@ -582,12 +1558,37 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(child.status, 0, child.stdout + child.stderr)
     const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
     const run = walk(ast, 'FunctionDefinition').find(fn => fn.id?.name === 'run')
-    const names = walk(run, 'CallExpression').map(call => call.callee.name)
+    const names = walk(run, 'CallExpression').map(call => call.callee.property?.name || call.callee.name)
     assert.strictEqual(names.filter(name => name === 'input').length, 2)
     for (const name of ['index', 'ref', 'operator[]']) assert.ok(names.includes(name), name)
     assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 2)
     assert.deepStrictEqual(walk(run, 'AssignmentExpression').map(node => node.operator), ['=', '+='])
     assert.ok(walk(run, 'AssignmentExpression').every(node => node.left.type === 'CallExpression'))
+  })
+
+  it('binds only proven indexed storage to the selected overload, including a later definition', () => {
+    const source = path.join(directory, 'indexed-accessor.cpp')
+    fs.writeFileSync(source, `struct Box {void *data; int &operator[](int); int &operator[](long);};
+      struct Base {int entries[2]; virtual int &operator[](int i){return entries[i];}};
+      struct Static {static int entries[2]; int &operator[](int i){return this->entries[i];}};
+      int index(); int input();
+      void run(Box &b, Base &v, Static &s){b[index()]=input(); b[0L]=1; v[0]=2; s[0]=3; b[0]+=4; b[0]|=4;}
+      int &Box::operator[](int i){return ((int*)data)[i];}
+      int &Box::operator[](long i){return ((int*)data)[i+1];}`)
+    const database = source + '.compile.json', report = source + '.json'
+    fs.writeFileSync(database, JSON.stringify([{ directory, file: source, arguments: ['clang++', '-std=c++17', '-c', source] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', source,
+      '--language', 'cpp', '--dumpAST', '--cCompileCommands', database, '--cAstBackend', 'clang', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(child.status, 0, child.stdout + child.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8')), run = walk(ast, 'FunctionDefinition').find(fn => fn.id.name === 'run')
+    const assignments = walk(run, 'AssignmentExpression')
+    assert.deepStrictEqual(assignments.map(a => a.left._meta.clangIndexedReference), ['data', undefined, undefined, undefined, 'data', 'data'])
+    assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 3)
+    const call = assignments[0].left
+    assert.strictEqual(call.callee.object.name, 'b')
+    assert.strictEqual(call.callee.property.name, 'operator[]')
+    assert.strictEqual(call.arguments[0].callee.name, 'index')
+    assert.strictEqual(walk(run, 'CallExpression').filter(node => node.callee.name === 'input').length, 1)
   })
 
   it('keeps offsetof index evaluation visibly partial', () => {

@@ -3,7 +3,9 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import { spawnSync } from 'child_process'
-import { readCompilerDeclarations } from '../../src/engine/parser/c-family/compiler-declarations'
+import { declarationsFromTree, declarationsFromRoots, readCompilerDeclarations } from '../../src/engine/parser/c-family/compiler-declarations'
+
+import { compilerAstBatches } from '../../src/engine/parser/c-family/compiler-ast-batches'
 
 const range = (begin: number, end: number, tokLen = 1) => ({
   begin: { offset: begin, tokLen: 1 },
@@ -38,8 +40,37 @@ describe('streaming compiler declarations', () => {
   const read = async (ast: unknown) => {
     const file = path.join(directory, `${serial++}.json`)
     fs.writeFileSync(file, JSON.stringify(ast))
-    return readCompilerDeclarations(file)
+    const metadata = await readCompilerDeclarations(file)
+    assert.deepStrictEqual(declarationsFromTree(JSON.parse(fs.readFileSync(file, 'utf8'))), metadata)
+    return metadata
   }
+
+  it('replays bounded declaration groups in order with the same metadata as streaming', async () => {
+    const file = path.join(directory, 'grouped.json')
+    const nodes = Array.from({ length: 12 }, (_, i) => variable('v' + i, i, { note: '中 ",] } \\ {}' }))
+    fs.writeFileSync(file, JSON.stringify({ ...translationUnit(nodes), id: '0x123' }))
+    const batches = compilerAstBatches(file, 900)!
+    const groups = [...batches]
+    assert.ok(groups.length > 1)
+    assert.deepStrictEqual(groups.flat(), nodes)
+    assert.deepStrictEqual([...batches], groups)
+    const roots = groups.map(inner => ({ kind: 'TranslationUnitDecl', inner }))
+    assert.deepStrictEqual(declarationsFromRoots(roots), await readCompilerDeclarations(file))
+    assert.strictEqual(compilerAstBatches(file, 10), undefined)
+  })
+
+  it('rejects malformed batches and leaves wide integers and unfamiliar root layouts to streaming', () => {
+    const file = path.join(directory, 'group-errors.json')
+    const write = (inner: string) => fs.writeFileSync(file, JSON.stringify({ ...translationUnit([]), id: '0x1' }).replace('"inner":[]', '"inner":' + inner))
+    write('[{"kind":"VarDecl","n":9007199254740993}]')
+    assert.throws(() => [...compilerAstBatches(file)!], RangeError)
+    write('[{},]')
+    assert.throws(() => [...compilerAstBatches(file)!], SyntaxError)
+    write('[]')
+    assert.deepStrictEqual([...compilerAstBatches(file)!], [[]])
+    fs.appendFileSync(file, '{}')
+    assert.strictEqual(compilerAstBatches(file), undefined)
+  })
 
   it('records the implicit inline linkage of constexpr and consteval functions', async () => {
     const functions = [true, false].map((immediate, index) => ({
@@ -410,6 +441,22 @@ describe('streaming compiler declarations', () => {
       { kind: 'CXXMethodDecl', offset: 40 },
       { kind: 'CXXConstructExpr', offset: 60, type: 'NeedsRuntimeConstruction' },
     ])
+  })
+
+  it('distinguishes dynamic specialization initialization from constants and uninstantiated patterns', async () => {
+    const initialized = (offset: number, flags = {}) => variable('v' + offset, offset, {
+      ...flags, init: 'call', inner: [{ kind: 'CXXConstructExpr', loc: { offset } }],
+    })
+    const metadata = await read(translationUnit([
+      initialized(10, { constexpr: true }),
+      { kind: 'ClassTemplateDecl', inner: [
+        { kind: 'CXXRecordDecl', inner: [initialized(20)] },
+        { kind: 'ClassTemplateSpecializationDecl', inner: [initialized(30)] },
+      ] },
+      { kind: 'VarTemplateDecl', inner: [initialized(40), initialized(50, { kind: 'VarTemplateSpecializationDecl' })] },
+      { kind: 'ClassTemplatePartialSpecializationDecl', inner: [initialized(60)] },
+    ]))
+    assert.deepStrictEqual(metadata.unsupported.filter(item => item.globalInitializer).map(item => item.offset), [30, 50])
   })
 
   it('rejects malformed, truncated, multiple-root and unexpected-root JSON', async () => {

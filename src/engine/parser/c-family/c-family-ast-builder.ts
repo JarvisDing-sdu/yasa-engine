@@ -1,5 +1,9 @@
+import { serialize, deserialize } from 'v8'
+import retainLibraryBodies from './library-bodies'
+import { ClangUastConverter } from './clang-uast'
 import * as fs from 'fs'
 import * as path from 'path'
+import { compilerConstantResolver } from './compiler-constants'
 import type { CompilerPreparedUnit } from './compiler-preprocess'
 import type { FamilySymbol } from './symbol-index'
 import { projectText, mapOrigin, RawCoordinates } from './source-map'
@@ -23,6 +27,29 @@ export interface FamilyParsedUnit {
   timings?: UastConversionTimings
 }
 
+function modulePath(unit: CompilerPreparedUnit): string {
+  return path.join(unit.directory, unit.context.unitId + (unit.context.language === 'cpp' ? '.cpp' : '.c'))
+}
+
+/** Select wrappers with complete TU metadata, leaving cross-unit binding to the domain index. */
+export async function prepareGraphUast(unit: CompilerPreparedUnit, raw: string,
+  root: { inner?: Iterable<Parameters<ClangUastConverter['add']>[0]> }, modeledNames: Set<string>): Promise<void> {
+  retainLibraryBodies(unit, modeledNames, raw)
+  const context = unit.context
+  const converter = new ClangUastConverter({ raw, sourceMap: unit.sourceMap, sourcefile: modulePath(unit),
+    originalSourcefile: context.sourceFile, language: context.language, languageVersion: context.standard || undefined,
+    retainedRanges: unit.libraryBodies })
+  for (const node of root.inner || []) {
+    converter.indexLibraryDeclarations(node)
+    converter.add(node)
+  }
+  const ast = await converter.finishWithCompilerValues(compilerConstantResolver(context, unit.directory))
+  // Preserve shared node identities while waiting for the other units' declarations.
+  const file = path.join(unit.directory, 'unbound-uast.v8')
+  fs.writeFileSync(file, serialize(ast))
+  unit.unboundUastFile = file
+}
+
 const position = (loc: { line: number; column: number }) => `${loc.line}:${loc.column}`
 
 /**
@@ -33,7 +60,7 @@ const position = (loc: { line: number; column: number }) => `${loc.line}:${loc.c
  * @returns {boolean} Whether the offset participates in symbolic interpretation.
  */
 function isAnalyzedOffset(prepared: CompilerPreparedUnit, coordinates: RawCoordinates, offset: number): boolean {
-  const location = mapOrigin(prepared.sourceMap, coordinates.location(offset).line)
+  const location = mapOrigin(prepared.sourceMap, coordinates.lineAt(offset))
   if (!location) return false
   if (!location.system || location.physicalFile === prepared.context.sourceFile) return true
   return !!prepared.libraryBodies?.some((range) => offset >= range.begin && offset < range.end)
@@ -154,7 +181,7 @@ export async function parsePreparedUnit(
   backend: 'tree-sitter' | 'clang' = 'tree-sitter'
 ): Promise<FamilyParsedUnit> {
   const { context } = prepared
-  const moduleFile = path.join(prepared.directory, context.unitId + (context.language === 'cpp' ? '.cpp' : '.c'))
+  const moduleFile = modulePath(prepared)
   const result: FamilyParsedUnit = { prepared, ast: null, status: 'failed', diagnostics: [], moduleFile }
   const startedAt = Date.now()
   const timings: UastConversionTimings = {
@@ -176,20 +203,32 @@ export async function parsePreparedUnit(
     )
     const coordinates = new RawCoordinates(raw)
     let text = projectText(prepared.text, prepared.sourceMap, context.sourceFile)
-    for (const range of prepared.libraryBodies || []) {
-      const begin = Buffer.from(raw).subarray(0, range.begin).toString().length
-      const end = Buffer.from(raw).subarray(0, range.end).toString().length
-      text = text.slice(0, begin) + raw.slice(begin, end) + text.slice(end)
+    if (prepared.libraryBodies?.length) {
+      const parts: string[] = []
+      let cursor = 0
+      for (const range of [...prepared.libraryBodies].sort((a, b) => a.begin - b.begin)) {
+        const end = coordinates.stringOffset(range.end)
+        if (end <= cursor) continue
+        const begin = Math.max(cursor, coordinates.stringOffset(range.begin))
+        parts.push(text.slice(cursor, begin), raw.slice(begin, end))
+        cursor = end
+      }
+      parts.push(text.slice(cursor))
+      text = parts.join('')
     }
     timings.inputPreparationMs = Date.now() - inputStarted
     result.diagnostics.push(...prepared.diagnostics)
     let ast: any
     if (backend === 'clang') {
       const conversionStarted = Date.now()
-      ast = await require('./clang-uast').convertClangAstFile(path.join(prepared.directory, 'compiler-ast.json'), {
+      if (prepared.unboundUastFile) {
+        ast = deserialize(fs.readFileSync(prepared.unboundUastFile))
+        fs.unlinkSync(prepared.unboundUastFile)
+        delete prepared.unboundUastFile
+      } else ast = await require('./clang-uast').convertClangAstFile(path.join(prepared.directory, 'compiler-ast.json'), {
         raw, sourceMap: prepared.sourceMap, sourcefile: moduleFile, originalSourcefile: context.sourceFile,
         language: context.language, languageVersion: context.standard || undefined, retainedRanges: prepared.libraryBodies,
-        validated: true,
+        validated: true, resolveConstants: compilerConstantResolver(context, prepared.directory),
       })
       timings.clangUastMs = Date.now() - conversionStarted
     } else {
@@ -225,7 +264,7 @@ export async function parsePreparedUnit(
         const end = mapOrigin(prepared.sourceMap, loc.end?.line ?? loc.start.line)
         node._meta = {
           ...node._meta,
-          generatedRange: JSON.parse(JSON.stringify(loc)),
+          generatedRange: { ...loc, start: { ...loc.start }, ...(loc.end && { end: { ...loc.end } }) },
           originalColumnKnown: false,
           cFamily: {
             unitId: context.unitId,
@@ -250,6 +289,13 @@ export async function parsePreparedUnit(
     if (backend === 'clang') {
       for (const [kind, count] of Object.entries(ast._meta.clangBackend.unsupported))
         result.diagnostics.push({ code: 'clang_conversion_partial', message: `${kind}: ${count}` })
+      // Filtered system declarations produce no converter diagnostics. A dynamic
+      // initializer there can still execute before the project's entry point.
+      for (const item of prepared.metadata!.unsupported) {
+        if (item.globalInitializer && !isAnalyzedOffset(prepared, coordinates, item.offset)) {
+          result.diagnostics.push({ code: 'unsupported_cpp_semantics', message: item.kind })
+        }
+      }
     } else result.diagnostics.push(...collectDiagnostics(prepared, coordinates, ast))
     result.status = result.diagnostics.length ? 'partial' : 'parsed'
     const writeStarted = Date.now()

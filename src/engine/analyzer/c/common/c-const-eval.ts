@@ -19,8 +19,10 @@ export function foldConstant(node: any): number | undefined {
       if (typeof value === 'string' && node.literalType === 'string') return 1
       return undefined
     }
-    case 'CastExpression':
-      return foldConstant(node.expression)
+    case 'CastExpression': {
+      const value = foldConstant(node.expression)
+      return node._meta?.clangIntegralToBoolean && value !== undefined ? Number(value !== 0) : value
+    }
     case 'Sequence': {
       const exprs = node.expressions || []
       return exprs.length ? foldConstant(exprs[exprs.length - 1]) : undefined

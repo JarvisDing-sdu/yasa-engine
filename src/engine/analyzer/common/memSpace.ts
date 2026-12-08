@@ -20,6 +20,7 @@ function isDataflowInstrumentationEnabled(): boolean {
 }
 
 import type UnitType from './value/unit'
+import { isUnknownNumericIndex } from './value/primitive'
 type FilterFn = ((scope: UnitType) => boolean) | null
 
 // ***
@@ -520,6 +521,21 @@ class MemSpace extends Scope {
       }
       case 'Literal': {
         if (scope.type === 'Literal') return
+        if (isUnknownNumericIndex(node)) {
+          // Symbolic writes must not alias a concrete property such as "null".
+          const updates = (scope.updates ??= new Map())
+          if (state?.brs?.length) {
+            // The write may not execute. Retain both the previous and assigned values.
+            const previous = this.getMemberValue(scope, node, state)
+            const alternatives = new UnionValue(undefined, undefined, `${scope.qid}[${node.qid}]`, node.ast?.node)
+            alternatives.appendValue(previous)
+            alternatives.appendValue(value)
+            updates.set(node, alternatives)
+          } else {
+            updates.set(node, value)
+          }
+          return
+        }
         saveVarInScopeDirect(scope, node.value, value, state)
         return
       }
@@ -585,6 +601,10 @@ class MemSpace extends Scope {
       return this._removeMemberValueDirect(scope, node, state)
     }
 
+    if (isUnknownNumericIndex(node)) {
+      scope.updates?.delete(node)
+      return
+    }
     let index: any
     switch (node.type) {
       case 'Identifier':
@@ -656,6 +676,15 @@ class MemSpace extends Scope {
     let index: any
     if (!node) {
       return undefined
+    }
+
+    if (isUnknownNumericIndex(node)) {
+      const stored = scope.updates?.get(node)
+      if (stored) return stored
+      if (!createIfNotExists) return new UndefinedValue()
+      const member = new MemberExprValue(scope.qid, scope, node, true, node.ast?.node, node.loc)
+      if (scope.taint?.isTaintedRec) member.taint?.propagateFrom(scope)
+      return member
     }
 
     // MemberAccess 递归解析：当 node 本身是 MemberExprValue（如 kmm.modules）时，
@@ -778,7 +807,7 @@ class MemSpace extends Scope {
                 }
               }
             }
-            if (scope.taint.hasTraces() && val.taint) {
+            if (scope.taint?.hasTraces() && val.taint) {
               val.taint.inheritTracesFrom(scope.taint)
             }
           } else if (scope.value && scope.type !== 'Literal') {
@@ -810,7 +839,7 @@ class MemSpace extends Scope {
           if (val.taint && !val.taint?.hasTags() && scope.taint?.hasTags()) {
             for (const t of scope.taint.getTags()) val.taint.addTag(t)
           }
-          if (val.taint && !val.taint.hasTraces() && scope.taint.hasTraces()) {
+          if (val.taint && !val.taint.hasTraces() && scope.taint?.hasTraces()) {
             val.taint.inheritTracesFrom(scope.taint)
           }
           // 成员读结果由带 buffer 的 receiver 派生时保留一跳 carrier，避免 getter 只保留递归污点而丢失深层 SOURCE donor。
@@ -862,7 +891,7 @@ class MemSpace extends Scope {
           if (res.taint && !res.taint?.hasTags() && scope.taint?.hasTags()) {
             for (const t of scope.taint.getTags()) res.taint.addTag(t)
           }
-          if (res.taint && !res.taint.hasTraces() && scope.taint.hasTraces()) {
+          if (res.taint && !res.taint.hasTraces() && scope.taint?.hasTraces()) {
             res.taint.mergeTracesFrom(scope.taint)
           }
         }

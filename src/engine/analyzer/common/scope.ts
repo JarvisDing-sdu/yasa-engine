@@ -10,6 +10,7 @@ const { addSrcLineInfo } = require('./source-line')
 const ASTUtil = require('../../../util/ast-util')
 
 import type Unit from './value/unit'
+import { isUnknownNumericIndex } from './value/primitive'
 import { AstRefList } from './value/ast-ref-list'
 import { TaintRecord } from './value/taint-record'
 
@@ -48,7 +49,7 @@ class Scope {
   }
 
   static getDefScopeRec(scope: Unit, node: any, limit: number): Unit | undefined {
-    if (!node || !limit) {
+    if (!node || !limit || isUnknownNumericIndex(node)) {
       return scope
     }
     switch (node.type) {

@@ -97,7 +97,7 @@ function registerDefinition(
   coordinates: RawCoordinates,
   raw: Buffer
 ): void {
-  const origin = mapOrigin(unit.sourceMap, coordinates.location(declaration.offset).line)
+  const origin = mapOrigin(unit.sourceMap, coordinates.lineAt(declaration.offset))
   const system = origin?.system && origin.physicalFile !== unit.context.sourceFile
   const included = unit.libraryBodies?.some(
     (range) => declaration.offset >= range.begin && declaration.offset < range.end
@@ -156,7 +156,7 @@ function indexUnitSymbols(
   definitions: Map<string, SymbolDefinition[]>
 ): Map<string, FamilySymbol> {
   const raw = fs.readFileSync(path.join(unit.directory, unit.context.language === 'cpp' ? 'unit.ii' : 'unit.i'))
-  const coordinates = new RawCoordinates(raw.toString())
+  const coordinates = new RawCoordinates(raw)
   const symbols = new Map<string, FamilySymbol>()
   const { declarations } = unit.metadata!
   const byId = new Map(declarations.map((d) => [d.id, d]))

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'url'
 // Black-box acceptance: no imports from the mixed runner, parser or ID helpers.
 // Run from engine: node --import tsx node_modules/mocha/bin/mocha test/c-family/test-mixed-cli.ts
 const ENGINE = path.resolve(__dirname, '../..')
-const FIXTURES = path.resolve(ENGINE, '../workstreams/yasa-cpp-extension/fixtures/mixed')
+const FIXTURES = path.resolve(ENGINE, '../workstreams/c-family/yasa-cpp-extension/fixtures/mixed')
 const GOLD_BYTES = fs.readFileSync(path.join(FIXTURES, 'gold.json'))
 const sha256 = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
 const identity = (value: unknown[]): string => sha256(JSON.stringify(value))
