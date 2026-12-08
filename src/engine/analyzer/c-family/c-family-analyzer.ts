@@ -1,19 +1,110 @@
 import * as fs from 'fs'
-import CAnalyzer = require('../c/common/c-analyzer')
+import CppAnalyzer = require('../cpp/common/cpp-analyzer')
+import type { CallInfo } from '../common/call-args'
 
 const AstUtil = require('../../../util/ast-util')
+const { lodashCloneWithTag } = require('../../../util/clone-util')
 
 /** One instance contains exactly one selected link domain. */
-class CFamilyAnalyzer extends CAnalyzer {
-  protected override readonly languageId: string = 'cpp'
+class CFamilyAnalyzer extends CppAnalyzer {
+  protected override languageId: string = 'cpp'
 
   private staticKeys = new Set<string>()
 
-  private compilerGraphPrepared = false
+  private unitLanguage = new Map<string, string>()
 
   private compilerFunctions = new Map<string, any>()
 
-  private directCalls = new Map<string, Set<string>>()
+  get hasCUnits(): boolean {
+    return this.options.cFamilyUnits.some((unit: any) => unit.language === 'c')
+  }
+
+  // Out-of-line bodies retain their defining module as their lexical scope.
+  private readonly externalDefinitions = new Map<string, { closure: any; definition: any } | null>()
+
+  // Inline definitions from a project header are instantiated in multiple modules.
+  private readonly moduleMethods = new Map<string, Map<string, { closure: any; definition: any } | null>>()
+
+  // Internal names and inline definitions can recur in other translation units.
+  private readonly graphMethods = new Map<string, Map<string, { closure: any; definition: any } | null>>()
+
+  resolveCallgraphMethod(call: any): { closure: any; definition: any } | undefined {
+    const symbol = call?._meta?.clangSameUnitMethod
+    if (!symbol) return undefined
+    return this.graphMethods.get(call.loc?.sourcefile)?.get(symbol) || undefined
+  }
+
+  override processFunctionDefinition(scope: any, node: any, state: any): any {
+    const closure = super.processFunctionDefinition(scope, node, state)
+    const graphSymbol = node._meta?.clangSameUnitMethodDefinition
+    const file = node.loc?.sourcefile
+    if (graphSymbol && file && scope.vtype === 'class') {
+      let methods = this.graphMethods.get(file)
+      if (!methods) {
+        methods = new Map()
+        this.graphMethods.set(file, methods)
+      }
+      const prior = methods.get(graphSymbol)
+      methods.set(graphSymbol, prior === undefined || prior?.definition === node ? { closure, definition: node } : null)
+    }
+    const symbol = node._meta?.clangDirectMethodDefinition || (node._meta?.clangExternalConstructor && node._meta.clang?.mangledName)
+    if (symbol && scope.vtype === 'class') {
+      const match = { closure, definition: node }
+      const previous = this.externalDefinitions.get(symbol)
+      this.externalDefinitions.set(symbol, previous === undefined || previous?.definition === node ? match : null)
+      const file = node.loc?.sourcefile
+      if (node._meta?.clangDirectMethodDefinition && file) {
+        let methods = this.moduleMethods.get(file)
+        if (!methods) {
+          methods = new Map()
+          this.moduleMethods.set(file, methods)
+        }
+        const local = methods.get(symbol)
+        methods.set(symbol, local === undefined || local?.definition === node ? match : null)
+      }
+    }
+    return closure
+  }
+
+  /** Select the exact out-of-line body without changing the class overload set. */
+  private directMethod(symbol: string | undefined, file?: string, receiver?: any): any {
+    if (!symbol) return undefined
+    const match = (file ? this.moduleMethods.get(file)?.get(symbol) : undefined) ?? this.externalDefinitions.get(symbol)
+    if (!match) return undefined
+    const bound = lodashCloneWithTag(match.closure)
+    bound.ast = match.definition
+    bound.ast.fdef = match.definition
+    bound.overloaded = undefined
+    bound._this = receiver
+    return bound
+  }
+
+  protected override bindMemberReceiver(member: any, receiver: any, node: any): any {
+    // The receiver may be a union after a branch or loop. A statically selected
+    // nonvirtual method still has one body, and its this value is that same union.
+    const symbol = node._meta?.clangDirectMethod
+    if (symbol) {
+      const bound = this.directMethod(symbol, node.loc?.sourcefile, receiver)
+      if (bound) return bound
+    }
+    return super.bindMemberReceiver(member, receiver, node)
+  }
+
+  protected override heapConstructorBySymbol(closure: any, symbol: string): any {
+    return super.heapConstructorBySymbol(closure, symbol) ??
+      super.heapConstructorBySymbol(this.externalDefinitions.get(symbol)?.closure, symbol)
+  }
+
+  override buildNewObject(fdef: any, fclos: any, state: any, node: any, scope: any, callInfo: CallInfo): any {
+    // A qualified class name can be unavailable in the caller's runtime scope.
+    // Keep the caller's class if its qualified name identifies the same owner.
+    const symbol = node._meta?.clangConstructorSymbol
+    const owner = symbol && this.externalDefinitions.get(symbol)?.closure.parent
+    if (owner?.ast?.cdef && owner.ast.cdef._meta.qualifiedName !== fdef?._meta?.qualifiedName) {
+      return super.buildNewObject(owner.ast.cdef, owner, state, node, scope, callInfo)
+    }
+    return super.buildNewObject(fdef, fclos, state, node, scope, callInfo)
+  }
 
   /**
    * Persist phase boundaries so timeout reports identify unfinished work.
@@ -29,61 +120,22 @@ class CFamilyAnalyzer extends CAnalyzer {
     }
   }
 
-  /** Compiler-resolved direct calls establish roots without interpreting every body twice. */
-  prepareCfamilyCallGraph(): void {
-    if (this.compilerGraphPrepared) return
-    this.compilerGraphPrepared = true
-    const CallgraphChecker = require('../../../checker/callgraph/callgraph-checker')
-    const { Graph } = require('../../../checker/common/checker-kit')
-    const checker = new CallgraphChecker(null)
-    this.ainfo.callgraph = this.ainfo.callgraph || new Graph()
-    const functions = Object.values(this.topScope.context.funcs) as any[]
-    const byName = new Map<string, any>()
-    this.compilerFunctions = byName
-    for (const closure of functions) {
-      const ast = closure.ast?.fdef
-      if (ast?.type !== 'FunctionDefinition') continue
-      byName.set(ast.id.name, closure)
-      this.ainfo.callgraph.addNode(checker.prettyPrint(closure, ast, ast), {
-        funcDefNodehash: ast._meta?.nodehash,
-        funcSymbolUuid: closure.uuid,
-      })
-    }
-    for (const closure of functions) {
-      const ast = closure.ast?.fdef
-      if (ast?.type !== 'FunctionDefinition') continue
-      const walk = (node: any): void => {
-        if (!node || typeof node !== 'object') return
-        if (Array.isArray(node)) {
-          node.forEach(walk)
-          return
-        }
-        if (node.type === 'CallExpression' && node.callee?._meta?.cFamilySymbol?.kind === 'function') {
-          const { name } = node.callee
-          const calls = this.directCalls.get(ast.id.name) || new Set<string>()
-          calls.add(name)
-          this.directCalls.set(ast.id.name, calls)
-          const target = byName.get(name) || { name, qid: name, vtype: 'fclos' }
-          checker.triggerAtFunctionCallBefore(
-            this,
-            closure.parent,
-            node,
-            { callstack: [closure] },
-            { fclos: target, ainfo: this.ainfo }
-          )
-        }
-        for (const [key, value] of Object.entries(node)) if (!['parent', 'loc', '_meta'].includes(key)) walk(value)
-      }
-      walk(ast.body)
-    }
-  }
-
   /**
    * Cover main and recursive components that have no zero-indegree function.
    * @param entries
    * @returns {any[]} Additional closures needed to cover the compiler call graph.
    */
   extraCompilerRoots(entries: any[]): any[] {
+    const graph = this.ainfo.callgraph
+    const calls = new Map<string, Set<string>>()
+    const byUuid = new Map(Array.from(this.compilerFunctions, ([name, closure]) => [closure.uuid, name] as const))
+    for (const edge of graph.edges.values()) {
+      const caller = byUuid.get(graph.nodes.get(edge.sourceNodeId)?.opts?.funcSymbolUuid)
+      const target = byUuid.get(graph.nodes.get(edge.targetNodeId)?.opts?.funcSymbolUuid)
+      if (!caller || !target) continue
+      if (!calls.has(caller)) calls.set(caller, new Set())
+      calls.get(caller)!.add(target)
+    }
     const visited = new Set<string>()
     const selected: any[] = []
     const reach = (name: string): void => {
@@ -92,7 +144,7 @@ class CFamilyAnalyzer extends CAnalyzer {
         const current = work.pop()!
         if (visited.has(current)) continue
         visited.add(current)
-        work.push(...(this.directCalls.get(current) || []))
+        work.push(...(calls.get(current) || []))
       }
     }
     for (const entry of entries) reach(entry.functionName)
@@ -124,10 +176,27 @@ class CFamilyAnalyzer extends CAnalyzer {
         }
       }
       this.sourceCodeCache.set(unit.moduleFile, fs.readFileSync(unit.projectTextFile, 'utf8').split('\n'))
-      AstUtil.annotateAST(unit.ast, { skipSourcefile: true })
+      this.unitLanguage.set(unit.moduleFile, unit.language)
+      this.languageId = unit.language
+      const ast = JSON.parse(fs.readFileSync(unit.astFile, 'utf8'))
+      AstUtil.annotateAST(ast, { skipSourcefile: true })
       this.recordProgress('unit-start', { file: unit.moduleFile })
-      this.processModule(unit.ast, unit.moduleFile)
+      this.processModule(ast, unit.moduleFile)
       this.recordProgress('unit-complete', { file: unit.moduleFile })
+    }
+    for (const closure of Object.values<any>(this.topScope.context.funcs)) {
+      const def = closure.ast?.fdef
+      if (def?.type === 'FunctionDefinition') this.compilerFunctions.set(def.id.name, closure)
+    }
+  }
+
+  override executeCall(node: any, closure: any, state: any, scope: any, callInfo: any): any {
+    const previous = this.languageId
+    this.languageId = this.unitLanguage.get(closure?.ast?.fdef?.loc?.sourcefile) || previous
+    try {
+      return super.executeCall(node, closure, state, scope, callInfo)
+    } finally {
+      this.languageId = previous
     }
   }
 
@@ -139,7 +208,13 @@ class CFamilyAnalyzer extends CAnalyzer {
    * @returns {any} The existing symbolic value.
    */
   override processIdentifier(scope: any, node: any, state: any): any {
+    const method = this.directMethod(node._meta?.clangDirectMethod, node.loc?.sourcefile)
+    if (method) return method
     const symbol = node?._meta?.cFamilySymbol
+    if (symbol?.kind === 'function') {
+      const definition = this.compilerFunctions.get(symbol.key)
+      if (definition) return definition
+    }
     return super.processIdentifier(symbol?.kind === 'variable' && symbol.global ? this.topScope : scope, node, state)
   }
 
@@ -152,7 +227,7 @@ class CFamilyAnalyzer extends CAnalyzer {
    * @param oldValue
    * @returns {any} The saved symbolic value.
    */
-  saveVarInScope(scope: any, node: any, value: any, state: any, oldValue: any = null): any {
+  override saveVarInScope(scope: any, node: any, value: any, state: any, oldValue: any = null): any {
     const symbol = node?._meta?.cFamilySymbol
     return super.saveVarInScope(
       symbol?.kind === 'variable' && symbol.global ? this.topScope : scope,

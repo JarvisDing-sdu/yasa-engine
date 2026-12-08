@@ -1687,6 +1687,11 @@ class Analyzer extends BaseAnalyzer {
       })
     }
 
+    return this.processIfBranches(scope, node, state, test)
+  }
+
+  /** The condition and its checker hooks have already been evaluated once. */
+  protected processIfBranches(scope: ScopeType, node: IfStatement, state: State, test: any): VoidValueType {
     let b: string = 'U' // abstraction.evaluate(test, state.pcond);
     if (test?.type === 'Literal' && test.value === true) {
       b = 'T'
@@ -2403,14 +2408,18 @@ class Analyzer extends BaseAnalyzer {
         resolved_prop = this.processInstruction(scope, prop, state)
       }
     }
-    const res = this.getMemberValue(defscope, resolved_prop, state)
-    if (node.object.type !== 'SuperExpression' && (res.vtype !== 'union' || !Array.isArray(res.value))) {
-      res._this = defscope
-    }
+    const res = this.bindMemberReceiver(this.getMemberValue(defscope, resolved_prop, state), defscope, node)
     if (this.checkerManager && this.checkerManager.checkAtMemberAccess) {
       this.checkerManager.checkAtMemberAccess(this, defscope, node, state, { res })
     }
     return res
+  }
+
+  protected bindMemberReceiver(member: SymbolValueType, receiver: SymbolValueType, node: MemberAccess): SymbolValueType {
+    if (node.object.type !== 'SuperExpression' && (member.vtype !== 'union' || !Array.isArray(member.value))) {
+      member._this = receiver
+    }
+    return member
   }
 
   // TODO slice
@@ -2452,7 +2461,8 @@ class Analyzer extends BaseAnalyzer {
    */
   processObjectExpression(scope: ScopeType, node: ObjectExpression, state: State): SymbolValueType {
     // FIXME
-    const objSid = `<object_${node.loc?.start?.line}_${node.loc?.end?.line}>`
+    const binding = node._meta?.aggregateName
+    const objSid = `<object_${node.loc?.start?.line}_${node.loc?.end?.line}${binding ? '_' + binding : ''}>`
     let res = new Scoped(scope.qid, {
       sid: objSid,
       parent: scope,
@@ -5127,6 +5137,19 @@ class Analyzer extends BaseAnalyzer {
     return obj
   }
 
+  protected heapConstructorBySymbol(closure: any, symbol: string): any {
+    if (!closure) return undefined
+    const selected = [closure.ast?.fdef, ...(closure.overloaded || [])].find(
+      (candidate: any) => candidate?._meta?.clang?.mangledName === symbol
+    )
+    if (!selected) return undefined
+    const bound = lodashCloneWithTag(closure)
+    bound.ast = selected
+    bound.ast.fdef = selected
+    bound.overloaded = undefined
+    return bound
+  }
+
   /**
    * Create a new object. Record the fields and initialize their values
    * @param fdef
@@ -5257,6 +5280,11 @@ class Analyzer extends BaseAnalyzer {
         }
       }
     }
+    const constructorSymbol = node._meta?.clangConstructorSymbol
+    if (constructorSymbol) {
+      ctorClos = this.heapConstructorBySymbol(ctorClos, constructorSymbol)
+      paras = ctorClos?.ast.fdef.parameters
+    }
     if (paras) {
       if (paras.type === 'ParameterList') paras = paras.parameters
       const len = Math.min(paras.length, argvalues.length)
@@ -5289,7 +5317,7 @@ class Analyzer extends BaseAnalyzer {
     // try execute ctor
     if (ctorClos) {
       if (this.checkerManager && this.checkerManager.checkAtNewObject) {
-        this.checkerManager.checkAtNewObject(this, scope, fdef, state, {
+        this.checkerManager.checkAtNewObject(this, scope, constructorSymbol ? node : fdef, state, {
           callInfo,
           state,
           fclos: ctorClos,

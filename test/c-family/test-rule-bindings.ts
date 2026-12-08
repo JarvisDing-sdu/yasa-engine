@@ -1,5 +1,5 @@
 import * as assert from 'assert'
-import { resolveRuleConfig } from '../../src/engine/parser/c-family/rule-config'
+import { collectRuleEntrypoints, hasConfiguredEntrypoint, resolveRuleConfig, type RuleEntrypoint } from '../../src/engine/parser/c-family/rule-config'
 
 describe('compiler-bound custom rules', () => {
   const index: any = new Map([['unit', new Map([
@@ -17,4 +17,16 @@ describe('compiler-bound custom rules', () => {
   it('leaves unmatched external API names available for library models', () => {
     assert.deepStrictEqual(resolveRuleConfig([{ fsig: 'getenv' }], index, [], '/project'), [{ fsig: 'getenv' }])
   })
+  it('retains explicit file entrypoints after releasing per-unit trees', () => {
+    const rules = [{ entries: [{ functionName: 'run', filePath: 'main.c' }] }]
+    assert.ok(hasConfiguredEntrypoint(rules))
+    assert.ok(!hasConfiguredEntrypoint([{ sources: [{ fsig: 'run' }] }]))
+    const entrypoints: RuleEntrypoint[] = []
+    const ast = { type: 'FunctionDefinition', id: { name: '__cf_a' }, loc: { sourcefile: '/project/generated.c' },
+      _meta: { cFamilySymbol: { displayName: 'run' }, originalLocation: { sourcefile: '/project/main.c' } } }
+    collectRuleEntrypoints({ body: [ast] }, entrypoints)
+    assert.strictEqual(resolveRuleConfig(rules, index, entrypoints, '/project')[0].entries[0].functionName, '__cf_a')
+    assert.throws(() => resolveRuleConfig(rules, index, [], '/project'), /entrypoint not found/)
+  })
+
 })

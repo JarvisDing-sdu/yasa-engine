@@ -7,8 +7,9 @@ import { pipeline } from 'stream/promises'
 import type { BuildContext, Diagnostic } from './build-context'
 import type { SourceSegment } from './source-map'
 import { decodeLineMarkers } from './source-map'
-import type { CompilerMetadata, CompilerAstConsumer } from './compiler-declarations'
-import { readCompilerDeclarations } from './compiler-declarations'
+import type { AstNode, CompilerMetadata, CompilerAstConsumer } from './compiler-declarations'
+import { declarationsFromTree, declarationsFromRoots, readCompilerDeclarations } from './compiler-declarations'
+import { compilerAstBatches, nativeCompilerAstBudget, preservesNativeIntegers } from './compiler-ast-batches'
 import { compactCompilerJson } from './compiler-json'
 
 const execute = promisify(execFile)
@@ -17,10 +18,43 @@ const takesValue = new Set(['-o', '-MF', '-MT', '-MQ', '-MJ'])
 const preprocessValues = new Set(['-I', '-isystem', '-iquote', '-idirafter', '-include', '-imacros', '-D', '-U'])
 const actions = new Set(['-c', '-S', '-E', '-M', '-MM', '-MD', '-MMD', '-MP', '-MG', '--'])
 
+/** Share dependency digests within one build. Each lookup still reads and compares the actual bytes. */
+export class DependencyDigestCache {
+  private readonly entries = new Map<string, { bytes: Buffer; digest: string; weight: number }>()
+  private weight = 0
+
+  constructor(private readonly budget = 16 * 1024 * 1024) {}
+
+  digest(file: string): string {
+    const bytes = fs.readFileSync(file)
+    const cached = this.entries.get(file)
+    if (cached?.bytes.equals(bytes)) return cached.digest
+    if (cached) {
+      this.entries.delete(file)
+      this.weight -= cached.weight
+    }
+    const digest = sha(bytes)
+    const weight = bytes.length + Buffer.byteLength(file) + 128
+    if (weight <= this.budget) {
+      for (const [path, entry] of this.entries) {
+        if (this.weight + weight <= this.budget) break
+        this.entries.delete(path)
+        this.weight -= entry.weight
+      }
+      this.entries.set(file, { bytes, digest, weight })
+      this.weight += weight
+    }
+    return digest
+  }
+}
+
 export interface CompilerPreprocessTimings {
   dependencySnapshotMs: number
   clangPreprocessMs: number
   astDumpMs: number
+  batchedUnits?: number
+  fusedUnits?: number
+  fusedConversionMs?: number
   declarationReadMs: number
   totalMs: number
 }
@@ -38,6 +72,7 @@ export interface CompilerPreparedUnit {
   directory: string
   libraryBodies?: { begin: number; end: number }[]
   timings?: CompilerPreprocessTimings
+  unboundUastFile?: string
 }
 
 /**
@@ -117,21 +152,20 @@ export function dependencyFiles(text: string, directory: string): string[] {
 }
 
 /**
- * Stream the compiler AST to disk and read its declaration metadata.
+ * Stream the compiler AST to disk.
  * @param context Original compiler invocation and language selection.
  * @param directory Directory containing the preprocessed unit and compiler products.
  * @param env Compiler environment.
  * @param timeout Compiler execution timeout in milliseconds.
- * @returns {Promise<CompilerMetadata>} Declarations from the preprocessed input.
+ * @returns Path to the compact compiler output.
  */
-async function readDeclarationMetadata(
+async function dumpCompilerAst(
   context: BuildContext,
   directory: string,
   env: NodeJS.ProcessEnv,
   timeout: number,
-  consumer?: CompilerAstConsumer,
   timings?: CompilerPreprocessTimings
-): Promise<CompilerMetadata> {
+): Promise<string> {
   const compiler = context.argv[0]
   const astFile = path.join(directory, 'compiler-ast.json')
   const rawFile = path.join(directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i')
@@ -170,10 +204,26 @@ async function readDeclarationMetadata(
     throw error
   } finally { fs.closeSync(stderr) }
   if (timings) timings.astDumpMs = Date.now() - astStarted
-  const declarationStarted = Date.now()
-  const metadata = await readCompilerDeclarations(astFile, consumer)
-  if (timings) timings.declarationReadMs = Date.now() - declarationStarted
-  return metadata
+  return astFile
+}
+
+/** Keep full-TU metadata until wrapper selection; replay only bounded declaration groups. */
+function decodeGraphAst(file: string): { metadata: CompilerMetadata; inner: Iterable<AstNode>; batched: boolean } | undefined {
+  if (fs.statSync(file).size <= nativeCompilerAstBudget) {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(fs.readFileSync(file))
+    if (!preservesNativeIntegers(text)) return undefined
+    const root = JSON.parse(text)
+    return { metadata: declarationsFromTree(root), inner: root.inner || [], batched: false }
+  }
+  const batches = compilerAstBatches(file)
+  if (!batches) return undefined
+  function* roots(groups: Iterable<AstNode[]>) {
+    for (const inner of groups) yield { kind: 'TranslationUnitDecl', inner }
+  }
+  function* declarations(groups: Iterable<AstNode[]>) {
+    for (const inner of groups) yield* inner
+  }
+  return { metadata: declarationsFromRoots(roots(batches)), inner: declarations(batches), batched: true }
 }
 
 /**
@@ -185,7 +235,9 @@ async function readDeclarationMetadata(
 export async function preprocessUnit(
   context: BuildContext,
   outDir: string,
-  astConsumer?: (raw: string, sourceMap: SourceSegment[]) => CompilerAstConsumer
+  astConsumer?: (raw: string, sourceMap: SourceSegment[]) => CompilerAstConsumer,
+  dependencyCache = new DependencyDigestCache(),
+  prepareUast?: (unit: CompilerPreparedUnit, raw: string, root: { inner?: Iterable<AstNode> }) => Promise<void>
 ): Promise<CompilerPreparedUnit> {
   const directory = path.join(outDir, context.unitId)
   fs.mkdirSync(directory, { recursive: true })
@@ -248,7 +300,7 @@ export async function preprocessUnit(
     const before = new Map(
       dependencyFiles(fs.readFileSync(beforeFile, 'utf8'), context.directory).map((file) => [
         file,
-        sha(fs.readFileSync(file)),
+        dependencyCache.digest(file),
       ])
     )
     const preprocessStarted = Date.now()
@@ -277,7 +329,7 @@ export async function preprocessUnit(
     const systemFiles = new Set(decoded.sourceMap.filter((s) => s.origin.system).map((s) => s.origin.physicalFile))
     result.dependencies = dependencyFiles(fs.readFileSync(depFile, 'utf8'), context.directory).map((file) => ({
       file,
-      sha256: sha(fs.readFileSync(file)),
+      sha256: dependencyCache.digest(file),
       system: systemFiles.has(file),
     }))
     if (
@@ -286,15 +338,38 @@ export async function preprocessUnit(
     ) {
       throw new Error('Input dependencies changed during compiler preprocessing')
     }
-    result.metadata = await readDeclarationMetadata(
-      context,
-      directory,
-      env,
-      timeout,
-      astConsumer?.(raw, decoded.sourceMap),
-      result.timings
-    )
-    if (result.dependencies.some((d) => sha(fs.readFileSync(d.file)) !== d.sha256))
+    const astFile = await dumpCompilerAst(context, directory, env, timeout, result.timings)
+    const declarationStarted = Date.now()
+    if (prepareUast && !astConsumer) {
+      let decoded
+      try {
+        decoded = decodeGraphAst(astFile)
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error
+      }
+      if (decoded) {
+        result.metadata = decoded.metadata
+        if (result.timings) result.timings.declarationReadMs = Date.now() - declarationStarted
+        const conversionStarted = Date.now()
+        try {
+          await prepareUast(result, raw, { inner: decoded.inner })
+          if (result.timings) {
+            if (decoded.batched) result.timings.batchedUnits = 1
+            else result.timings.fusedUnits = 1
+          }
+        } catch {
+          // The optional handoff may fail (e.g. a deep tree or an unwritable
+          // temporary file). Retry conversion in its original domain/parse stage.
+          fs.rmSync(path.join(directory, 'unbound-uast.v8'), { force: true })
+        }
+        if (result.timings) result.timings.fusedConversionMs = Date.now() - conversionStarted
+      }
+    }
+    if (!result.metadata) {
+      result.metadata = await readCompilerDeclarations(astFile, astConsumer?.(raw, decoded.sourceMap))
+      if (result.timings) result.timings.declarationReadMs = Date.now() - declarationStarted
+    }
+    if (result.dependencies.some((d) => dependencyCache.digest(d.file) !== d.sha256))
       throw new Error('Input dependencies changed during declaration analysis')
     const environmentNames = [
       'PATH',
@@ -323,7 +398,7 @@ export async function preprocessUnit(
   if (result.timings) result.timings.totalMs = Date.now() - startedAt
   fs.writeFileSync(
     path.join(directory, 'prepared.json'),
-    JSON.stringify({ ...result, text: undefined, metadata: undefined }, null, 2)
+    JSON.stringify({ ...result, text: undefined, metadata: undefined, unboundUastFile: undefined }, null, 2)
   )
   return result
 }

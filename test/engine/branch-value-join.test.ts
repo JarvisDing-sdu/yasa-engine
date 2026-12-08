@@ -25,6 +25,15 @@ function alternatives(value: any): number[] {
   return items.flatMap(alternatives).sort((a: number, b: number) => a - b)
 }
 
+describe('metadata on joined branches', () => {
+  it('preserves the metadata of a resolved branch when another value has none', () => {
+    const resolved = literal(7)
+    resolved.setMisc('buffer', 'kept')
+    const joined = new BVTValue('', 'joined', { left: resolved, right: 'literal' })
+    assert.deepStrictEqual(joined.getMisc('buffer'), ['kept', undefined])
+  })
+})
+
 describe('member receiver lookup', () => {
   const MemSpace = require('../../src/engine/analyzer/common/memSpace')
   const { MemberExprValue } = require('../../src/engine/analyzer/common/value/member-expr')
@@ -38,6 +47,32 @@ describe('member receiver lookup', () => {
     registry.setGlobalSymbolTable(new SymbolTable())
   })
   afterEach(() => registry.setGlobalSymbolTable(previousTable))
+
+  it('keeps unknown numeric indices symbolic across reads, writes and removals', () => {
+    const receiver = scope('buffer')
+    const length = new PrimitiveValue('', 'length', null, 'number')
+    const other = new PrimitiveValue('', 'other', null, 'number')
+    const zero = literal(0)
+    const nullKey = { type: 'Literal', value: 'null' }
+    const concrete = literal(41)
+    const updated = literal(42)
+    mem.saveVarInScopeRec(receiver, zero, concrete, {})
+    mem.saveVarInScopeRec(receiver, nullKey, concrete, {})
+    const unknown = mem.getMemberValue(receiver, length, {})
+    assert.strictEqual(unknown.type, 'MemberAccess')
+    assert.strictEqual(unknown.computed, true)
+    mem.saveVarInScopeRec(receiver, length, updated, {})
+    assert.strictEqual(mem.getMemberValue(receiver, length, {}), updated)
+    assert.strictEqual(mem.getMemberValue(receiver, other, {}).type, 'MemberAccess')
+    mem.saveVarInScopeRec(receiver, length, concrete, { brs: ['L'], br_index: 0 })
+    const joined = mem.getMemberValue(receiver, length, {})
+    assert.strictEqual(joined.vtype, 'union')
+    assert.deepStrictEqual(alternatives(joined), [41, 42])
+    mem._removeMemberValueDirect(receiver, length, {})
+    assert.strictEqual(mem.getMemberValue(receiver, length, {}).type, 'MemberAccess')
+    assert.strictEqual(mem.getMemberValue(receiver, zero, {}), concrete)
+    assert.strictEqual(mem.getMemberValue(receiver, nullKey, {}), concrete)
+  })
 
   it('uses an already evaluated symbolic receiver for both reads and writes', () => {
     const key = new IdentifierRefValue('', 'key', null, null)

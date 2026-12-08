@@ -13,8 +13,9 @@ const examples = [
   { name: 'different C functions own different local static variables', code: '#include <stdlib.h>\nvoid f(void) { static char *p; p = getenv("X"); }\nint g(void) { static char *p = "true"; return system(p); }\nint main(void) { f(); return g(); }\n', flags: [], findings: 0 },
   { name: 'assembly aliases use the actual C ABI symbol', code: '#include <stdlib.h>\n#ifdef __APPLE__\nint run(const char *) __asm__("_system");\n#else\nint run(const char *) __asm__("system");\n#endif\nint main(void) { return run(getenv("X")); }\n', flags: [], findings: 1 },
   { name: 'language switches after the source do not change that source', code: '#include <stdlib.h>\nint class = 1;\nint main(void) { return system(getenv("X")); }\n', flags: ['-x', 'c'], after: ['-x', 'c++'], findings: 1 },
-  { name: 'unsupported semantics in a required system body prevent success', code: '#include <stdlib.h>\n#include <input.h>\nint main() { return system(input()); }\n', header: 'static inline char *input() { return new char[4]; }\n', flags: ['-isystem', '.'], findings: 0, cpp: true, partial: true },
-  { name: 'system-header dynamic global initialization prevents silent success', code: '#include <input.h>\nint main() { return 0; }\n', header: '#include <stdlib.h>\nclass Global { public: Global() { system(getenv("X")); } };\nstatic Global initialize;\n', flags: ['-isystem', '.'], findings: 0, cpp: true, partial: true },
+  { name: 'retains the allocator for a fixed-size array in a required system body', code: '#include <stdlib.h>\n#include <input.h>\nint main() { return system(input()); }\n', header: 'static inline char *input() { return new char[4]; }\n', flags: ['-isystem', '.'], findings: 0, cpp: true, allocator: true },
+  { name: 'unsupported semantics in a required system body prevent success', code: '#include <stdlib.h>\n#include <input.h>\nint main() { return system(input(4)); }\n', header: 'static inline char *input(int n) { return new char[n]; }\n', flags: ['-isystem', '.'], findings: 0, cpp: true, partial: 'clang_conversion_partial', message: 'cpp_allocation_semantics: 1' },
+  { name: 'system-header dynamic global initialization prevents silent success', code: '#include <input.h>\nint main() { return 0; }\n', header: '#include <stdlib.h>\nclass Global { public: Global() { system(getenv("X")); } };\nstatic Global initialize;\n', flags: ['-isystem', '.'], findings: 0, cpp: true, partial: 'unsupported_cpp_semantics', message: 'CXXConstructExpr' },
   { name: 'recursive main remains a program entrypoint', code: '#include <stdlib.h>\nvoid harmless(void) {}\nint main(int argc, char **argv) { if (argc < 0) return main(argc + 1, argv); return system(getenv("X")); }\n', flags: [], findings: 1 },
   { name: 'a mutually recursive root component is not silently omitted', code: '#include <stdlib.h>\nint b(int);\nint a(int n) { if (n) return b(n - 1); return system(getenv("X")); }\nint b(int n) { return a(n - 1); }\nint main(void) { return 0; }\n', flags: [], findings: 1 },
 ] as const
@@ -54,10 +55,15 @@ describe('mixed scanner review regressions', function () {
         assert.notStrictEqual(result.status, 0, result.stdout + result.stderr)
         const manifest = JSON.parse(fs.readFileSync(path.join(report, 'analysis-manifest.json'), 'utf8'))
         assert.notStrictEqual(manifest.status, 'complete')
-        assert.ok(manifest.units.some((u: any) => u.diagnostics.some((d: any) => d.code === 'unsupported_cpp_semantics')))
+        assert.ok(manifest.units.some((u: any) => u.diagnostics.some((d: any) => d.code === input.partial && d.message === input.message)))
         return
       }
       assert.strictEqual(result.status, 0, result.stdout + result.stderr)
+      if (input.allocator) {
+        const units = path.join(report, 'units')
+        const [id] = fs.readdirSync(units)
+        assert.match(fs.readFileSync(path.join(units, id, 'uast.json'), 'utf8'), /"lowering"\s*:\s*"allocator_call"/)
+      }
       const summary = JSON.parse(fs.readFileSync(path.join(report, 'scan_summary.json'), 'utf8'))
       assert.strictEqual(summary.status, 'complete')
       assert.ok(summary.entryPointCount > 0)

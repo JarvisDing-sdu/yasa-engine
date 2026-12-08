@@ -9,13 +9,13 @@ import { readCompilationDatabase } from '../engine/parser/c-family/compilation-d
 import { selectBuildContexts } from '../engine/parser/c-family/build-selection'
 import type { CompilerPreparedUnit } from '../engine/parser/c-family/compiler-preprocess'
 import type { CompileEntry } from '../engine/parser/c-family/build-context'
-import { preprocessUnit } from '../engine/parser/c-family/compiler-preprocess'
+import { DependencyDigestCache, preprocessUnit } from '../engine/parser/c-family/compiler-preprocess'
 import type { FamilyParsedUnit } from '../engine/parser/c-family/c-family-ast-builder'
-import { parsePreparedUnit } from '../engine/parser/c-family/c-family-ast-builder'
+import { parsePreparedUnit, prepareGraphUast } from '../engine/parser/c-family/c-family-ast-builder'
 import { buildSymbolIndex } from '../engine/parser/c-family/symbol-index'
 import { mapOrigin } from '../engine/parser/c-family/source-map'
 import retainLibraryBodies from '../engine/parser/c-family/library-bodies'
-import { resolveRuleConfig, modeledAPIs } from '../engine/parser/c-family/rule-config'
+import { resolveRuleConfig, modeledAPIs, hasConfiguredEntrypoint, collectRuleEntrypoints, type RuleEntrypoint } from '../engine/parser/c-family/rule-config'
 
 const execute = promisify(execFile)
 const read = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -50,6 +50,9 @@ interface CFamilyRunState {
     uastConversionUnitTotals: Record<string, number>
   }
 }
+
+// The worker reads the serialized UAST. Keep only the provenance it needs here.
+type ParsedUnitRecord = Omit<FamilyParsedUnit, 'ast'>
 
 type DomainSymbolIndex = ReturnType<typeof buildSymbolIndex>
 
@@ -87,7 +90,7 @@ async function parallelMap<T, U>(items: T[], workers: number, fn: (item: T) => P
  * @param value Report object containing a generated location.
  * @param units Parsed units with compiler provenance.
  */
-function mapGeneratedLocation(value: any, units: FamilyParsedUnit[]): void {
+function mapGeneratedLocation(value: any, units: ParsedUnitRecord[]): void {
   if (!value.loc?.sourcefile || !value.loc.start?.line) return
   const unit = units.find((u) => value.loc.sourcefile === u.moduleFile)
   if (!unit) return
@@ -108,7 +111,7 @@ function mapGeneratedLocation(value: any, units: FamilyParsedUnit[]): void {
  * @param physical SARIF physical location, when present.
  * @param units Parsed units with compiler provenance.
  */
-function mapPhysicalLocation(physical: any, units: FamilyParsedUnit[]): void {
+function mapPhysicalLocation(physical: any, units: ParsedUnitRecord[]): void {
   if (!physical?.artifactLocation?.uri || !physical.region?.startLine) return
   const { uri } = physical.artifactLocation
   const unit = units.find((u) => uri.includes(path.basename(u.moduleFile)))
@@ -134,7 +137,7 @@ function mapPhysicalLocation(physical: any, units: FamilyParsedUnit[]): void {
  * @param names Runtime symbol keys and their display names.
  * @returns {any} Mapped report value.
  */
-function mapReport(value: any, units: FamilyParsedUnit[], names: Map<string, string>): any {
+function mapReport(value: any, units: ParsedUnitRecord[], names: Map<string, string>): any {
   if (!value || typeof value !== 'object') return value
   if (Array.isArray(value)) return value.map((item) => mapReport(item, units, names))
   mapGeneratedLocation(value, units)
@@ -176,20 +179,27 @@ function findUncoveredSources(sourcePath: string, report: string, entries: Compi
  * @param valid Prepared units in this domain.
  * @param index Symbol identities scoped to this domain.
  * @param state Scan artifacts and atomic manifest checkpoint.
- * @returns {Promise<FamilyParsedUnit[]>} Units with an AST, including partial parses.
+ * @param backend Selected UAST backend.
+ * @param entrypoints Destination for explicit rule entrypoint bindings, when needed.
+ * @returns Units with a serialized AST, including partial parses.
  */
 async function parseDomainUnits(
   valid: CompilerPreparedUnit[],
   index: DomainSymbolIndex,
   state: CFamilyRunState,
-  backend: 'tree-sitter' | 'clang' = 'tree-sitter'
-): Promise<FamilyParsedUnit[]> {
+  backend: 'tree-sitter' | 'clang' = 'clang',
+  entrypoints?: RuleEntrypoint[]
+): Promise<ParsedUnitRecord[]> {
   const { manifest, save } = state
-  const parsed: FamilyParsedUnit[] = []
+  const parsed: ParsedUnitRecord[] = []
   for (const unit of valid) {
     // eslint-disable-next-line no-await-in-loop -- Preserve shared parser initialization and per-unit manifest checkpoints in selection order.
     const parsedUnit = await parsePreparedUnit(unit, index.get(unit.context.unitId)!, backend)
-    parsed.push(parsedUnit)
+    if (parsedUnit.ast) {
+      const { ast, ...record } = parsedUnit
+      if (entrypoints) collectRuleEntrypoints(ast, entrypoints)
+      parsed.push(record)
+    }
     const row = manifest.units.find((r: any) => r.unitId === unit.context.unitId)
     if (parsedUnit.status === 'parsed') row.status = 'parsed'
     else row.status = parsedUnit.status === 'partial' ? 'partial' : 'parse_failed'
@@ -197,7 +207,7 @@ async function parseDomainUnits(
     row.functionDeclarations = unit.metadata!.declarations.filter((d) => d.kind === 'FunctionDecl').length
     save()
   }
-  return parsed.filter((u) => u.ast)
+  return parsed
 }
 
 /**
@@ -207,6 +217,7 @@ async function parseDomainUnits(
  * @param originalRules Unresolved rule configuration.
  * @param index Symbol identities scoped to this domain.
  * @param ready Parsed units selected for the worker.
+ * @param entrypoints Function definitions used by explicit entrypoint rules.
  * @returns {Promise<string>} Directory containing the worker's raw reports.
  */
 async function executeDomainWorker(
@@ -214,14 +225,15 @@ async function executeDomainWorker(
   directory: string,
   originalRules: any,
   index: DomainSymbolIndex,
-  ready: FamilyParsedUnit[]
+  ready: ParsedUnitRecord[],
+  entrypoints: RuleEntrypoint[]
 ): Promise<string> {
   const workerReport = path.join(directory, 'report')
   const job = path.join(directory, 'request.json')
   const resolvedRules = path.join(directory, 'resolved-rules.json')
   fs.writeFileSync(
     resolvedRules,
-    JSON.stringify(resolveRuleConfig(originalRules, index, ready, path.resolve(request.sourcePath)), null, 2)
+    JSON.stringify(resolveRuleConfig(originalRules, index, entrypoints, path.resolve(request.sourcePath)), null, 2)
   )
   fs.writeFileSync(
     job,
@@ -233,7 +245,8 @@ async function executeDomainWorker(
         dumpAllCG: request.dumpAllCG,
         callgraphOnly: request.callgraphOnly,
         units: ready.map((u) => ({
-          ast: u.ast,
+          astFile: path.join(u.prepared.directory, 'uast.json'),
+          language: u.prepared.context.language,
           moduleFile: u.moduleFile,
           projectTextFile: path.join(u.prepared.directory, 'project.txt'),
           dependencies: u.prepared.dependencies,
@@ -278,7 +291,7 @@ function collectDomainResults(
   state: CFamilyRunState,
   profileId: string,
   domain: any,
-  ready: FamilyParsedUnit[],
+  ready: ParsedUnitRecord[],
   index: DomainSymbolIndex,
   workerReport: string,
   callgraphOnly: boolean
@@ -366,18 +379,22 @@ async function analyzeDomain(
   manifest.domains.push(domain)
   try {
     if (!valid.length) throw new Error('No prepared translation units in this domain')
-    for (const unit of valid) retainLibraryBodies(unit, modeledAPIs(originalRules))
+    for (const unit of valid) {
+      if (!unit.libraryBodies) retainLibraryBodies(unit, modeledAPIs(originalRules))
+    }
     const index = buildSymbolIndex(valid)
     const conversionStarted = Date.now()
     for (const unit of valid) addTimingTotals(state.phaseTimings.precompileUnitTotals, unit.timings)
-    const ready = await parseDomainUnits(valid, index, state, request.astBackend)
+    const entrypoints: RuleEntrypoint[] = []
+    const ready = await parseDomainUnits(valid, index, state, request.astBackend,
+      hasConfiguredEntrypoint(originalRules) ? entrypoints : undefined)
     state.phaseTimings.uastConversionMs += Date.now() - conversionStarted
     for (const unit of ready) addTimingTotals(state.phaseTimings.uastConversionUnitTotals, unit.timings)
     if (!ready.length) throw new Error('No parsed translation units in this domain')
     const directory = path.join(report, 'domains', createHash('sha256').update(domainId).digest('hex'))
     fs.mkdirSync(directory, { recursive: true })
     const workerStarted = Date.now()
-    const workerReport = await executeDomainWorker(request, directory, originalRules, index, ready)
+    const workerReport = await executeDomainWorker(request, directory, originalRules, index, ready, entrypoints)
     state.phaseTimings.workerWallMs += Date.now() - workerStarted
     collectDomainResults(state, profileId, domain, ready, index, workerReport, !!request.callgraphOnly)
     for (const unit of ready) {
@@ -391,6 +408,13 @@ async function analyzeDomain(
       : 'partial'
   } catch (error: any) {
     recordDomainFailure(domain, valid, state, error)
+  } finally {
+    for (const unit of selected) {
+      if (unit.unboundUastFile) {
+        fs.rmSync(unit.unboundUastFile, { force: true })
+        delete unit.unboundUastFile
+      }
+    }
   }
   save()
 }
@@ -408,7 +432,7 @@ function finalizeManifest(
 ): void {
   const { manifest, results } = state
   if (manifest.units.every((u: any) => u.status === 'analyzed')) manifest.status = 'complete'
-  else manifest.status = results.length ? 'partial' : 'failed'
+  else manifest.status = results.length || state.graphs.some(domain => Object.keys(domain.graph.nodes || {}).length) ? 'partial' : 'failed'
   for (const unit of prepared) {
     if (
       unit.dependencies.some(
@@ -448,7 +472,7 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
   const manifest: any = {
     version: 1,
     language: 'c-cpp',
-    astBackend: request.astBackend || 'tree-sitter',
+    astBackend: request.astBackend || 'clang',
     status: 'running',
     sourcePath: path.resolve(request.sourcePath),
     units: [],
@@ -513,8 +537,11 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     const products = path.join(report, 'units')
     fs.mkdirSync(products)
     const preprocessStarted = Date.now()
+    const dependencyCache = new DependencyDigestCache()
+    const graphModels = request.callgraphOnly && (request.astBackend ?? 'clang') === 'clang' ? modeledAPIs(originalRules) : undefined
     const prepared = await parallelMap(contexts, request.workers, async (context) => {
-      const unit = await preprocessUnit(context, products)
+      const unit = await preprocessUnit(context, products, undefined, dependencyCache,
+        graphModels ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, graphModels) : undefined)
       const row = manifest.units.find((r: any) => r.unitId === context.unitId)
       row.status = unit.status === 'prepared' ? 'prepared' : 'preprocess_failed'
       row.diagnostics = unit.diagnostics
@@ -588,7 +615,7 @@ export async function runCfamilyCLI(directory: string | null, args: string[]): P
     .option('--ruleConfigFile <file>')
     .option('--checkerPackIds <ids>')
     .option('--checkerIds <ids>')
-    .option('--astBackend <backend>', 'UAST frontend: tree-sitter or clang', 'tree-sitter')
+    .option('--astBackend <backend>', 'UAST frontend: tree-sitter or clang', 'clang')
     .option('--dumpAllCG')
     .option('--callgraphOnly')
   try {

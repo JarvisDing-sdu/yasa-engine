@@ -271,6 +271,12 @@ function addNodeHash(obj: any, visited: WeakSet<any> = new WeakSet(), astManager
         parentHash,
       ]
 
+      // Clang template instantiations share source text, range and parent.
+      // Use the ABI symbol, stable across compiler runs, to distinguish bodies
+      // even when hashes are assigned before an AST manager exists.
+      if (obj.type === 'FunctionDefinition' && obj._meta.languageLinkage === 'C++' && obj._meta.clang?.mangledName)
+        hashParts.push(obj._meta.clang.mangledName)
+
       const baseNodehash = md5(hashParts.join('_'))
       let nodehash = baseNodehash
 

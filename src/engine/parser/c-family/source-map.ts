@@ -20,6 +20,7 @@ export interface SourceSegment {
  * @returns {{text: string, sourceMap: SourceSegment[]}} Decoded text and provenance segments.
  */
 function decodeMarkerFilename(encoded: string): string {
+  if (!encoded.includes('\\')) return encoded
   const chunks: Buffer[] = []
   for (const match of encoded.matchAll(/\\(?:[0-7]{1,3}|.)|[^\\]+/g)) {
     const token = match[0]
@@ -85,25 +86,28 @@ export function mapOrigin(map: SourceSegment[], line: number): SourceOrigin | nu
 
 /** Use byte offsets from Clang against the original, unmodified UTF-8 text. */
 export class RawCoordinates {
-  private bytes: Buffer
+  private readonly bytes: Buffer
+  private readonly starts = [0]
+  private readonly utf16Starts = [0]
+  private readonly nonAsciiLines = new Set<number>()
 
-  private starts = [0]
-
-  /**
-   * Index original UTF-8 newline byte positions.
-   * @param raw
-   */
-  constructor(raw: string) {
-    this.bytes = Buffer.from(raw)
-    for (let i = 0; i < this.bytes.length; i++) if (this.bytes[i] === 10) this.starts.push(i + 1)
+  constructor(raw: string | Buffer) {
+    this.bytes = typeof raw === 'string' ? Buffer.from(raw) : raw
+    let extraBytes = 0
+    for (let i = 0; i < this.bytes.length; i++) {
+      const byte = this.bytes[i]
+      if (byte >= 128) this.nonAsciiLines.add(this.starts.length)
+      if (byte !== 10) continue
+      const start = this.starts[this.starts.length - 1]
+      if (this.nonAsciiLines.has(this.starts.length)) {
+        extraBytes += i - start - this.bytes.toString('utf8', start, i).length
+      }
+      this.starts.push(i + 1)
+      this.utf16Starts.push(i + 1 - extraBytes)
+    }
   }
 
-  /**
-   * Translate a raw byte offset into generated parser coordinates.
-   * @param offset
-   * @returns {{line: number, column: number}} Generated line and UTF-16 column.
-   */
-  location(offset: number): { line: number; column: number } {
+  lineAt(offset: number): number {
     let lo = 0
     let hi = this.starts.length - 1
     while (lo <= hi) {
@@ -111,8 +115,24 @@ export class RawCoordinates {
       if (this.starts[mid] <= offset) lo = mid + 1
       else hi = mid - 1
     }
-    const start = this.starts[Math.max(hi, 0)]
-    return { line: hi + 1, column: this.bytes.subarray(start, offset).toString('utf8').length + 1 }
+    return hi + 1
+  }
+
+  private columnOffset(line: number, offset: number): number {
+    const start = this.starts[Math.max(0, line - 1)]
+    if (!this.nonAsciiLines.has(line) && offset >= 0) return Math.min(offset, this.bytes.length) - start
+    return this.bytes.subarray(start, offset).toString('utf8').length
+  }
+
+  location(offset: number): { line: number; column: number } {
+    const line = this.lineAt(offset)
+    return { line, column: this.columnOffset(line, offset) + 1 }
+  }
+
+  /** Convert a Clang byte position to an index in the JavaScript source string. */
+  stringOffset(offset: number): number {
+    const line = this.lineAt(offset)
+    return this.utf16Starts[line - 1] + this.columnOffset(line, offset)
   }
 }
 
@@ -128,7 +148,8 @@ export function projectText(text: string, map: SourceSegment[], sourceFile: stri
   for (const segment of map) {
     if (!segment.origin.system || segment.origin.physicalFile === sourceFile) continue
     for (let i = segment.generatedStartLine - 1; i < segment.generatedEndLine; i++) {
-      lines[i] = lines[i].replace(/[^\r]/g, ' ')
+      const line = lines[i]
+      lines[i] = line.includes('\r') ? line.replace(/[^\r]/g, ' ') : ' '.repeat(line.length)
     }
   }
   return lines.join('\n')

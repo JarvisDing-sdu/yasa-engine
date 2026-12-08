@@ -68,6 +68,19 @@ describe('compiler-configured dumpAST', function () {
     assert.strictEqual(JSON.parse(fs.readFileSync(path.join(report, 'manifest.json'), 'utf8')).completed, 3)
   })
 
+  it('forwards source-prefix mapping and target ISA switches to Clang preprocessing', () => {
+    fs.writeFileSync(source, '#if !defined(__RTM__) || !defined(__WAITPKG__) || !defined(__AES__) || !defined(__POPCNT__) || defined(__AVX__) || !defined(__x86_64__) || !defined(__SSP_ALL__)\n#error target flags lost\n#endif\nconst char *mapped_file = __FILE__;')
+    writeDb([['clang', '--target=x86_64-unknown-linux-gnu', '-m64', '-mrtm', '-mwaitpkg', '-maes', '-mpopcnt', '-mno-avx', '-fstack-protector-all',
+      '-Wl,-z,relro,-z,now', '-Wl,-znoexecheap', '-ffile-prefix-map=' + dir + '=/mapped', '-c', source]])
+    const result = cli(['--cAstBackend', 'clang'])
+    assert.strictEqual(result.status, 0, result.stdout + result.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    assert.strictEqual(ast.body.find((n:any) => n.id?.name === 'mapped_file').init.value, '/mapped/main.c')
+    fs.unlinkSync(report)
+    writeDb([[...argv[0], '-Wl,-z,now,-z,unknown']])
+    assert.match(cli(['--cAstBackend', 'clang']).stderr, /Unsupported compiler option/)
+  })
+
   it('uses the selected command and maps project headers and shared-brace branches to original lines', () => {
     writeDb(argv)
     const ambiguous = cli()
@@ -130,7 +143,7 @@ describe('compiler-configured dumpAST', function () {
 
   it('preserves floating-point and CPU build flags through both AST backends', () => {
     fs.writeFileSync(source, '#if defined(__FAST_MATH__) && defined(__SSE2__)\nint selected(void){return 1;}\n#else\nint fallback(void){return 0;}\n#endif\n')
-    const flags = ['-ffast-math', '-fvisibility-inlines-hidden', '-fno-strict-aliasing', '-ffunction-sections', '-fdata-sections', '-fdiagnostics-color=always', '-mbranches-within-32B-boundaries', '-msse', '-msse2', '-mrecip=none', '-coverage']
+    const flags = ['-ffast-math', '-fvisibility-inlines-hidden', '-fno-strict-aliasing', '-fno-semantic-interposition', '-fdiagnostics-color', '-funwind-tables', '-momit-leaf-frame-pointer', '-march=native', '-ffunction-sections', '-fdata-sections', '-fdiagnostics-color=always', '-mbranches-within-32B-boundaries', '-msse', '-msse2', '-mrecip=none', '-coverage', '-Qunused-arguments', '-Wa,--noexecstack']
     writeDb([['clang', ...flags, '-c', source, '-o', path.join(dir, 'unused.o')]])
     for (const backend of ['tree-sitter', 'clang']) {
       const result = cli(['--cAstBackend', backend])
@@ -141,6 +154,20 @@ describe('compiler-configured dumpAST', function () {
       assert.ok(!fs.existsSync(path.join(dir, 'unused.o')))
       fs.unlinkSync(report)
     }
+  })
+
+  it('preserves disabled RTTI and exception semantics in C++ exports', () => {
+    const cpp = path.join(dir, 'config.cpp')
+    fs.writeFileSync(cpp, '#if defined(__cpp_exceptions) || defined(__cpp_rtti)\n#error unexpected C++ configuration\n#endif\nint selected() { return 1; }\n')
+    const flags = ['-fno-exceptions', '-fno-cxx-exceptions', '-fno-rtti', '-fmerge-all-constants', '-fmath-errno',
+      '-fno-vectorize', '-fno-slp-vectorize', '-fcolor-diagnostics', '-fdiagnostics-show-option']
+    const args = ['clang++', ...flags, '-c', cpp]
+    fs.writeFileSync(database, JSON.stringify([{ directory: dir, file: cpp, arguments: args }]))
+    const result = cli(['--sourcePath', cpp, '--language', 'cpp', '--cAstBackend', 'clang'])
+    assert.strictEqual(result.status, 0, result.stderr)
+    const ast = JSON.parse(fs.readFileSync(report, 'utf8'))
+    assert.ok(functions(ast).selected)
+    for (const flag of flags) assert.ok(ast._meta.compilerDump.argv.includes(flag))
   })
 
   it('records diagnostics, #line presumed source and direct cc flags', () => {

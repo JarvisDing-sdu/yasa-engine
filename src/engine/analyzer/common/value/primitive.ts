@@ -1,5 +1,10 @@
 import { DataValue } from './data-value'
 
+// For example, a compiler size expression can have a known type but no modeled value.
+export function isUnknownNumericIndex(node: any): boolean {
+  return node?.type === 'Literal' && node.vtype === 'primitive' && node.literalType === 'number' && node.value == null
+}
+
 export interface PrimitiveValueOptions {
   sid?: string
   qid?: string

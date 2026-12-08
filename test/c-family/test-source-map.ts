@@ -46,4 +46,17 @@ describe('compiler source provenance', () => {
     const offset = Buffer.byteLength(raw.slice(0, raw.indexOf('target')))
     assert.deepStrictEqual(coordinates.location(offset), { line: 2, column: 9 })
   })
+  it('maps retained byte ranges across ASCII, UTF-8, CRLF and an empty last line', () => {
+    const raw = 'extern int a;\r\n// 🐈 é\r\nint 变量;\n'
+    const bytes = Buffer.from(raw)
+    const coordinates = new RawCoordinates(bytes)
+    for (let offset = 0; offset <= bytes.length; offset++) {
+      const prefix = bytes.toString('utf8', 0, offset)
+      const lines = prefix.split('\n')
+      assert.strictEqual(coordinates.stringOffset(offset), prefix.length)
+      assert.strictEqual(coordinates.lineAt(offset), lines.length)
+      assert.deepStrictEqual(coordinates.location(offset), { line: lines.length, column: lines.at(-1)!.length + 1 })
+    }
+  })
+
 })

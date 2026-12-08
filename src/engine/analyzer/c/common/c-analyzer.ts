@@ -16,6 +16,7 @@ const { executeViaEntryPointExecutor } =
 const { handleException } = require('../../common/exception-handler')
 const { applyCLibraryModel } = require('./builtins/c-builtins')
 const StateUtil = require('../../../util/state-util')
+import { supportsIndexedAssignment } from '../../../parser/c-family/indexed-reference'
 const { foldConstant } = require('./c-const-eval')
 const { CTypeIndex } = require('./c-types')
 const { CCallbackIndex } = require('./c-callbacks')
@@ -25,7 +26,7 @@ const { lodashCloneWithTag } = require('../../../../util/clone-util')
 
 const {
   valueUtil: {
-    ValueUtil: { Scoped, ObjectValue, UndefinedValue, PrimitiveValue, UnionValue },
+    ValueUtil: { Scoped, ObjectValue, UndefinedValue, VoidValue, PrimitiveValue, UnionValue },
   },
 } = require('../../common')
 
@@ -47,7 +48,7 @@ const NUMERIC_CONVERSIONS = new Set([
 ])
 
 /** parser-C 把这些运算符表示为同名 CallExpression */
-const COMPILE_TIME_OPERATORS = new Set(['sizeof', 'alignof', '_Alignof', '__alignof__', 'offsetof', '__builtin_types_compatible_p'])
+const COMPILE_TIME_OPERATORS = new Set(['sizeof', 'sizeof...', 'alignof', '_Alignof', '__alignof__', 'offsetof', '__builtin_types_compatible_p'])
 
 /**
  * 数组、struct/union 以及 typedef 名（无法区分时按聚合处理）
@@ -200,6 +201,96 @@ function containsLabel(node: any, labels: Set<string>): boolean {
  */
 class CAnalyzer extends Analyzer {
   private lambdaCaptureSequence = 0
+  private indexedWrite?: { call: any; receiver?: any; index?: any }
+
+  override processMemberAccess(scope: any, node: any, state: any): any {
+    let member = super.processMemberAccess(scope, node, state)
+    const qualified = node._meta?.clangQualifiedMethod
+    if (qualified) {
+      // Explicit qualification suppresses virtual dispatch but keeps the
+      // already evaluated object as the receiver of the selected base body.
+      const names = new Set([qualified.owner, qualified.owner.split('::').at(-1)])
+      for (const name of names) {
+        const owner = this.processInstruction(scope, { type: 'Identifier', name }, state)
+        if (name !== qualified.owner && owner?.ast?.cdef?._meta?.qualifiedName !== qualified.owner) continue
+        const method = owner?.getMemberValue?.(node.property.name)
+        if (method?.vtype !== 'fclos') continue
+        const candidates = [method.ast?.fdef, ...(method.overloaded || [])]
+        const selected = candidates.find(fn => fn?._meta?.clang?.mangledName === qualified.symbol)
+        if (!selected) continue
+        const bound = lodashCloneWithTag(method)
+        bound.ast.node = selected
+        bound.ast.fdef = selected
+        bound.overloaded = undefined
+        bound._this = member._this
+        return bound
+      }
+      return new UndefinedValue()
+    }
+    if (node._meta?.clangDestructorOwner && member.vtype !== 'fclos') {
+      // The pointer may originate outside this translation unit. A nonvirtual destructor
+      // has a static target even when the object's field values are unknown.
+      const owner = this.processInstruction(scope, { type: 'Identifier', name: node._meta.clangDestructorOwner }, state)
+      const target = owner?.getMemberValue?.(node.property.name)
+      if (target?.vtype === 'fclos' && target.ast?.fdef?._meta?.clang?.mangledName === node._meta.clangDestructorSymbol) {
+        const bound = lodashCloneWithTag(target)
+        bound._this = member._this
+        member = bound
+      }
+    }
+    // Clang gives the selected operator's function type even when runtime argument values
+    // no longer distinguish int from long (or a const receiver from a mutable receiver).
+    const clang = node.property?._meta?.clang
+    const methodSymbol = node._meta?.clangConstructorSymbol || node._meta?.clangDestructorSymbol
+    const indexedCall = node.property?.name === 'operator[]' && clang?.kind === 'DeclRefExpr' && clang.type
+    if (!methodSymbol && !indexedCall) return member
+    if (member.vtype !== 'fclos') return methodSymbol ? new UndefinedValue() : member
+    const overloads = member.overloaded?.filter(() => true) || []
+    let selected
+    if (methodSymbol) {
+      selected = member.ast?.fdef?._meta?.clang?.mangledName === methodSymbol ? member.ast.fdef :
+        overloads.find((fn: any) => fn._meta?.clang?.mangledName === methodSymbol)
+      // The translation unit may contain only the declaration of the selected body.
+      if (!selected) return new UndefinedValue()
+    } else {
+      const matching = overloads.filter((fn: any) => fn._meta?.clang?.type === clang.type)
+      selected = matching.length === 1 ? matching[0] :
+        matching.find((fn: any) => fn._meta?.clang?.id === node.property._meta.clangDeclarationId)
+      if (!selected) return member
+    }
+    if (overloads.length <= 1 && selected === member.ast.fdef && (!overloads.length || selected === overloads[0])) return member
+    const bound = lodashCloneWithTag(member)
+    bound.ast = selected
+    bound.ast.fdef = selected
+    bound.overloaded = undefined
+    return bound
+  }
+
+  override buildCallArgs(node: any, argvalues: any[], fclos: any) {
+    const args = super.buildCallArgs(node, argvalues, fclos)
+    const write = this.indexedWrite
+    if (write && write.call === node) {
+      write.receiver = args.receiver
+      write.index = argvalues[0]
+    }
+    return args
+  }
+
+  saveVarInScope(scope: any, node: any, value: any, state: any, oldValue: any = null): any {
+    const write = this.indexedWrite
+    if (write && write.call === node && write.receiver && write.index) {
+      if (node._meta.clangStdSubscript === 'array')
+        return this.saveVarInScopeRec(write.receiver, write.index, value, state)
+      const field = { type: 'Identifier', name: node._meta.clangIndexedReference, loc: node.loc }
+      let storage = this.getMemberValueNoCreate(write.receiver, field, state)
+      if (!storage || ['undefine', 'uninitialized', 'symbol'].includes(storage.vtype)) {
+        storage = new ObjectValue(write.receiver.qid, { sid: field.name, parent: write.receiver })
+        this.saveVarInCurrentScope(write.receiver, field, storage, state)
+      }
+      return this.saveVarInScopeRec(storage, write.index, value, state)
+    }
+    return super.saveVarInScope(scope, node, value, state, oldValue)
+  }
 
   /** 文件名 → 模块 scope */
   private moduleScopes = new Map<string, any>()
@@ -460,12 +551,13 @@ class CAnalyzer extends Analyzer {
    * @returns 函数值
    */
   override processFunctionDefinition(scope: any, node: any, state: any): any {
-    if (node._meta?.cppLambda?.captureSemantics === 'scalar_snapshot') {
+    const capture = node._meta?.cppLambda
+    if (capture?.captureSemantics === 'scalar_snapshot' || capture?.captureSemantics === 'array_snapshot') {
       const position = node.loc?.start
       const captured = Scope.createSubScope(`<capture_${position?.line}_${position?.column}_${++this.lambdaCaptureSequence}>`, scope, 'scope')
-      for (const binding of node._meta.cppLambda.captures || []) {
+      for (const binding of capture.captures || []) {
         const value = this.processInstruction(scope, binding.value, state)
-        captured.setMemberValue(binding.name, lodashCloneWithTag(value))
+        captured.setMemberValue(binding.name, binding.value._meta?.clangArrayCopy ? value : lodashCloneWithTag(value))
       }
       return super.processFunctionDefinition(captured, node, state)
     }
@@ -525,12 +617,33 @@ class CAnalyzer extends Analyzer {
     }
   }
 
+  override processUnaryExpression(scope: any, node: any, state: any): any {
+    if (node._meta?.clangPseudoDestructor) {
+      this.processInstruction(scope, node.argument, state)
+      return new VoidValue()
+    }
+    if (!node._meta?.clangDelete) return super.processUnaryExpression(scope, node, state)
+    this.processInstruction(scope, node.argument, state)
+    return new UndefinedValue()
+  }
+
   /** GNU statement expressions yield their last value inside a local block scope. */
   override processSequence(scope: any, node: any, state: any): any {
-    if (!node._meta?.gnuStatementExpression) return super.processSequence(scope, node, state)
+    const deleting = node._meta?.clangDelete?.lowering === 'guarded_calls'
+    if (!deleting && !node._meta?.gnuStatementExpression && !node._meta?.clangArrayCopy && node._meta?.clangAllocation?.lowering !== 'initialized_storage')
+      return super.processSequence(scope, node, state)
     const start = node.loc?.start
     const block = Scope.createSubScope(`<statement_expression_${start?.line}_${start?.column}>`, scope, 'scope')
-    return super.processSequence(block, node, state)
+    const value = super.processSequence(block, node, state)
+    return deleting || node._meta.clangStatementExpression?.yieldsValue === false ? new UndefinedValue() : value
+  }
+
+  override processCastExpression(scope: any, node: any, state: any): any {
+    const value = super.processCastExpression(scope, node, state)
+    if (node._meta?.clangIntegralToBoolean && value?.type === 'Literal' &&
+        typeof value.value === 'number' && Number.isSafeInteger(value.value) && !value.taint?.isTaintedRec)
+      return new PrimitiveValue(scope.qid, '<integral_to_bool>', value.value !== 0, 'boolean', 'Literal', node.loc)
+    return value
   }
 
   /**
@@ -542,6 +655,26 @@ class CAnalyzer extends Analyzer {
    */
   override processCallExpression(scope: any, node: any, state: any): any {
     const callee = node?.callee
+    if (node._meta?.clangNoexcept) return new UndefinedValue()
+    if (node._meta?.clangTypeid) {
+      if (node._meta.clangTypeid.evaluation === 'evaluated') this.processInstruction(scope, node.arguments[0], state)
+      return new UndefinedValue()
+    }
+    if (node._meta?.clangBitCast) {
+      return super.processUnaryExpression(scope, { ...node, type: 'UnaryExpression', operator: '__builtin_bit_cast', argument: node.arguments[0], isSuffix: false }, state)
+    }
+    if (node._meta?.clangStdSubscript) {
+      const receiver = this.processInstruction(scope, callee.object, state)
+      const index = this.processInstruction(scope, node.arguments[0], state)
+      const write = this.indexedWrite
+      if (write && write.call === node) {
+        write.receiver = receiver
+        write.index = index
+      }
+      const storage = node._meta.clangStdSubscript === 'array' ? receiver :
+        this.getMemberValueNoCreate(receiver, { type: 'Identifier', name: node._meta.clangIndexedReference }, state)
+      return storage ? this.getMemberValue(storage, index, state) : new UndefinedValue()
+    }
     if (callee?.type === 'Identifier' && COMPILE_TIME_OPERATORS.has(callee.name)) {
       return new PrimitiveValue(scope.qid, `<${callee.name}>`, null, 'number', 'Literal', node.loc)
     }
@@ -676,7 +809,7 @@ class CAnalyzer extends Analyzer {
       return this.topScope.value[node.id.name]
     }
     if (!node.init && !node._meta?.isParameter && isAggregateType(node.varType)) {
-      const init = { type: 'ObjectExpression', properties: [], loc: node.loc, _meta: { aggregate: true } }
+      const init = { type: 'ObjectExpression', properties: [], loc: node.loc, _meta: { aggregateName: node.id?.name } }
       return super.processVariableDeclaration(target, { ...node, init }, state)
     }
     const init = this.types.keyInitializer(node.init, node.varType)
@@ -750,6 +883,21 @@ class CAnalyzer extends Analyzer {
    * @returns 赋值结果
    */
   override processAssignmentExpression(scope: any, node: any, state: any): any {
+    // C++17 sequences a compound assignment's RHS before evaluating its target.
+    // This is also a permitted evaluation order for compiler-produced C expressions.
+    if (node?._meta?.clang?.kind === 'CompoundAssignOperator') {
+      node = { ...node, right: this.processInstruction(scope, node.right, state) }
+    }
+    if (node?.left?._meta?.clangIndexedReference && supportsIndexedAssignment(node.operator)) {
+      // Capture the receiver and index from the actual invocation. Never re-evaluate either at write-back.
+      const previous = this.indexedWrite
+      this.indexedWrite = { call: node.left }
+      try {
+        return super.processAssignmentExpression(scope, node, state)
+      } finally {
+        this.indexedWrite = previous
+      }
+    }
     if (node?.left?.type === 'DereferenceExpression' && node.operator === '=') {
       return this.assignThroughPointer(scope, node, state)
     }
@@ -830,7 +978,8 @@ class CAnalyzer extends Analyzer {
       const key = target.computed ? this.processInstruction(scope, target.property, state) : target.property
       location = { scope: receiver, node: key, member: true }
     }
-    if (isLocation(target) && targetType && !this.types.isStruct(targetType) && !this.types.isArray(targetType)) {
+    if (isLocation(target) && (node._meta?.clangHeapReference ||
+        targetType && !this.types.isStruct(targetType) && !this.types.isArray(targetType))) {
       const address = new ObjectValue(scope.qid, { sid: `&${AstUtil.prettyPrintAST(target)}`, parent: scope })
       this.pointees.set(address, location)
       this.addresses.add(address)
@@ -1104,6 +1253,16 @@ class CAnalyzer extends Analyzer {
       const taken = constant ? node.consequent : node.alternative
       return taken ? this.processInstruction(scope, taken, state) : new UndefinedValue()
     }
+    return super.processIfStatement(scope, node, state)
+  }
+
+  protected override processIfBranches(scope: any, node: any, state: any, test: any): any {
+    if (node._meta?.clangDeleteGuard && test?.type === 'Literal' &&
+        ((test.literalType === 'null' && test.value === null) || test.value === 0)) return new UndefinedValue()
+    // A proven branch can return, break or continue. Wrapping it in CBranch
+    // would reset that flow state as though there were another reachable path.
+    if (test?.type === 'Literal' && typeof test.value === 'boolean')
+      return super.processIfBranches(scope, node, state, test)
     const results: BranchResult[] = []
     const consequent = this.branch(node.consequent, results)
     const alternative = this.branch(node.alternative, results)
@@ -1112,7 +1271,7 @@ class CAnalyzer extends Analyzer {
     if (alternative === node.alternative && consequent?.type === 'CBranch') {
       consequent.snapshot = this.languageId !== 'c' || this.types.branchExits.get(node.consequent) !== false
     }
-    const ret = super.processIfStatement(scope, { ...node, consequent, alternative }, state)
+    const ret = super.processIfBranches(scope, { ...node, consequent, alternative }, state, test)
     const result = results[0]
     if (results.length === 1 && result.dead && result.before && [...result.reasons].every((r) => r === 'return')) {
       this.restoreScopes(result.before)
@@ -1217,6 +1376,20 @@ class CAnalyzer extends Analyzer {
     }
     const result = super.processBinaryExpression(scope, node, state)
     return this.propagateNumeric(result, [result?.left, result?.right])
+  }
+
+  override processTupleExpression(scope: any, node: any, state: any): any {
+    const deferred = node._meta?.clangDeferredAssignment
+    if (deferred) {
+      const [target, operand] = node.elements
+      // C++17 evaluates the RHS first. Keep the result symbolic until lookup
+      // establishes the operator and the location it can modify.
+      const right = this.processInstruction(scope, operand, state)
+      return super.processBinaryExpression(scope, { ...node, type: 'BinaryExpression', operator: deferred.operator, left: target, right }, state)
+    }
+    if (!node._meta?.clangThreeWayComparison) return super.processTupleExpression(scope, node, state)
+    const [left, right] = node.elements
+    return super.processBinaryExpression(scope, { ...node, type: 'BinaryExpression', operator: '<=>', left, right }, state)
   }
 
   /** A break on one branch still reaches the loop/switch exit when the other branch returns. */

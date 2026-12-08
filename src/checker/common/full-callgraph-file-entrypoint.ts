@@ -119,10 +119,6 @@ function restoreNodeFromReferences(node: any, astManager?: any, symbolTable?: an
  * @param analyzer
  */
 function makeFullCallGraph(analyzer: any): void {
-  if (typeof analyzer.prepareCfamilyCallGraph === 'function') {
-    analyzer.prepareCfamilyCallGraph()
-    return
-  }
   performanceTracker.start(`startAnalyze.makeFullCallGraph(BySymbolInterpret)`)
   config.loadDefaultRule = false
   config.loadExternalRule = false
@@ -133,7 +129,7 @@ function makeFullCallGraph(analyzer: any): void {
   config.loadExternalRule = true
   const backupCheckerManager = analyzer.checkerManager
   analyzer.checkerManager = newCheckerManager
-  const watchCGlobals = config.language === 'c'
+  const watchCGlobals = config.language === 'c' || analyzer.hasCUnits === true
   if (watchCGlobals) beginCNamespaceJoins(analyzer.topScope)
   try {
     interpretCallGraphFunctions(analyzer)

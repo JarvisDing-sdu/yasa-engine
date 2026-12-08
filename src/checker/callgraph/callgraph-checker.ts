@@ -77,10 +77,11 @@ class CallgraphChecker extends CheckerCallgraph {
    */
   triggerAtFunctionCallBefore(analyzer: any, scope: any, node: any, state: any, info: any): void {
     const { fclos, ainfo } = info
-    if (!fclos) {
+    const method = node?._meta?.clangSameUnitMethod && analyzer.resolveCallgraphMethod?.(node)
+    if (!fclos && !method) {
       return
     }
-    const fdecl = fclos.ast?.fdef
+    const fdecl = method?.definition || fclos?.ast?.fdef
     if (fdecl && fdecl.type !== 'FunctionDefinition') {
       return
     }
@@ -88,8 +89,8 @@ class CallgraphChecker extends CheckerCallgraph {
     if (!stack) {
       return
     }
-    const to = fclos
-    const toAST = fclos.ast?.fdef
+    const to = method?.closure || fclos
+    const toAST = fdecl
     const callSiteNode = node
 
     const from = stack[stack.length - 1] || { name: '<__entry_point__>', sid: '<__entry_point__>', vtype: 'fclos' }
