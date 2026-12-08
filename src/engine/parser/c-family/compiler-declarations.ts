@@ -58,6 +58,7 @@ export interface AstNode {
   definitionData?: { isTrivial?: boolean }
   mangledName?: string
   previousDecl?: string
+  parentDeclContextId?: string
   storageClass?: string
   inline?: boolean
   init?: string
@@ -170,6 +171,7 @@ interface JsonLexemes {
 interface AstReaderState {
   metadata: CompilerMetadata
   bodies: WeakMap<AstNode, { range?: CompilerDeclaration['range'] }>
+  templatePatternOwners: Set<string>
   trivialTypes: Set<string>
   rootComplete: boolean
   consumer?: CompilerAstConsumer
@@ -307,7 +309,7 @@ function collectTrivialType(node: AstNode, stack: JsonParser['stack'], trivialTy
  * @param stack Active ancestry carrying the enclosing variable's initializer metadata.
  * @returns {boolean} Whether the expression belongs to a file-scope variable initializer.
  */
-function isGlobalInitializer(node: AstNode, stack: JsonParser['stack']): boolean {
+function isGlobalInitializer(node: AstNode, stack: JsonParser['stack'], patternOwners: Set<string>): boolean {
   if (!node.kind?.endsWith('Expr')) return false
   let initializer = false
   let templateParent = false
@@ -326,6 +328,9 @@ function isGlobalInitializer(node: AstNode, stack: JsonParser['stack']): boolean
       return false
     if (['VarDecl', 'VarTemplateSpecializationDecl'].includes(ancestor.kind || '') && ancestor.init) {
       if (ancestor.constexpr) return false
+      // Out-of-line static member definitions of the primary template are
+      // namespace children in Clang JSON. Only an instantiation has storage.
+      if (!ancestor.mangledName && ancestor.parentDeclContextId && patternOwners.has(ancestor.parentDeclContextId)) return false
       initializer = true
     }
   }
@@ -338,14 +343,14 @@ function isGlobalInitializer(node: AstNode, stack: JsonParser['stack']): boolean
  * @param stack Active ancestry used to distinguish global initializers from local code.
  * @param metadata Output metadata receiving unsupported syntax diagnostics.
  */
-function collectUnsupported(node: AstNode, stack: JsonParser['stack'], metadata: CompilerMetadata): void {
+function collectUnsupported(node: AstNode, stack: JsonParser['stack'], state: AstReaderState): void {
   if (node.isImplicit || !node.kind || !unsupportedKinds.has(node.kind)) return
   const offset = node.loc?.offset ?? node.range?.begin?.offset
   if (!isOffset(offset)) return
   const unsupported: CompilerMetadata['unsupported'][number] = { kind: node.kind, offset }
   if (node.kind === 'CXXConstructExpr') unsupported.type = node.type?.desugaredQualType || node.type?.qualType
-  if (isGlobalInitializer(node, stack)) unsupported.globalInitializer = true
-  metadata.unsupported.push(unsupported)
+  if (isGlobalInitializer(node, stack, state.templatePatternOwners)) unsupported.globalInitializer = true
+  state.metadata.unsupported.push(unsupported)
 }
 
 /**
@@ -471,7 +476,8 @@ function collectNode(
   const range = byteRange(node.range)
   if (node.kind === 'CompoundStmt' && parent?.kind === 'FunctionDecl') state.bodies.set(parent, { range })
   collectTrivialType(node, stack, state.trivialTypes)
-  collectUnsupported(node, stack, state.metadata)
+  if (node.kind === 'CXXRecordDecl' && node.id && parent?.kind === 'ClassTemplateDecl') state.templatePatternOwners.add(node.id)
+  collectUnsupported(node, stack, state)
   collectReference(node, range, state.metadata)
   collectDeclaration(node, range, stack, state)
 }
@@ -554,6 +560,7 @@ function readerState(consumer?: CompilerAstConsumer): AstReaderState {
   return {
     metadata: { declarations: [], references: [], unsupported: [] },
     bodies: new WeakMap(),
+    templatePatternOwners: new Set(),
     trivialTypes: new Set(),
     rootComplete: false,
     consumer,

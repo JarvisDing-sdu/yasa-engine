@@ -82,6 +82,10 @@ class CallgraphChecker extends CheckerCallgraph {
       return
     }
     const fdecl = method?.definition || fclos?.ast?.fdef
+    // The registration index reports the concrete closures at this same site.
+    // A symbolic formal parameter is not an additional function definition.
+    if (!fdecl && configCallgraph.makeAllCG && fclos?.vtype === 'uninitialized' &&
+        analyzer.hasResolvedVariableCallback?.(node.callee, fclos.ast?.node)) return
     if (fdecl && fdecl.type !== 'FunctionDefinition') {
       return
     }
