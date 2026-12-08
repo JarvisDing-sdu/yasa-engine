@@ -3,7 +3,7 @@ import retainLibraryBodies from './library-bodies'
 import { ClangUastConverter } from './clang-uast'
 import * as fs from 'fs'
 import * as path from 'path'
-import { compilerConstantResolver } from './compiler-constants'
+import { compilerConstantResolver, nativeConstantResolver } from './compiler-constants'
 import type { CompilerPreparedUnit } from './compiler-preprocess'
 import type { FamilySymbol } from './symbol-index'
 import { projectText, mapOrigin, RawCoordinates } from './source-map'
@@ -31,6 +31,12 @@ function modulePath(unit: CompilerPreparedUnit): string {
   return path.join(unit.directory, unit.context.unitId + (unit.context.language === 'cpp' ? '.cpp' : '.c'))
 }
 
+function constantsFor(unit: CompilerPreparedUnit) {
+  return unit.nativeConstants
+    ? nativeConstantResolver(unit.context, unit.nativeConstants, unit.nativeUnsupportedConstants || {})
+    : compilerConstantResolver(unit.context, unit.directory)
+}
+
 /** Select wrappers with complete TU metadata, leaving cross-unit binding to the domain index. */
 export async function prepareGraphUast(unit: CompilerPreparedUnit, raw: string,
   root: { inner?: Iterable<Parameters<ClangUastConverter['add']>[0]> }, modeledNames: Set<string>): Promise<void> {
@@ -43,7 +49,7 @@ export async function prepareGraphUast(unit: CompilerPreparedUnit, raw: string,
     converter.indexLibraryDeclarations(node)
     converter.add(node)
   }
-  const ast = await converter.finishWithCompilerValues(compilerConstantResolver(context, unit.directory))
+  const ast = await converter.finishWithCompilerValues(constantsFor(unit))
   // Preserve shared node identities while waiting for the other units' declarations.
   const file = path.join(unit.directory, 'unbound-uast.v8')
   fs.writeFileSync(file, serialize(ast))
@@ -228,7 +234,7 @@ export async function parsePreparedUnit(
       } else ast = await require('./clang-uast').convertClangAstFile(path.join(prepared.directory, 'compiler-ast.json'), {
         raw, sourceMap: prepared.sourceMap, sourcefile: moduleFile, originalSourcefile: context.sourceFile,
         language: context.language, languageVersion: context.standard || undefined, retainedRanges: prepared.libraryBodies,
-        validated: true, resolveConstants: compilerConstantResolver(context, prepared.directory),
+        validated: true, resolveConstants: constantsFor(prepared),
       })
       timings.clangUastMs = Date.now() - conversionStarted
     } else {

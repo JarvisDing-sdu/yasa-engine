@@ -9,6 +9,7 @@ import { readCompilationDatabase } from '../engine/parser/c-family/compilation-d
 import { selectBuildContexts } from '../engine/parser/c-family/build-selection'
 import type { CompilerPreparedUnit } from '../engine/parser/c-family/compiler-preprocess'
 import type { CompileEntry } from '../engine/parser/c-family/build-context'
+import { NativeExtractorSession, type NativeMode } from '../engine/parser/c-family/native-extractor'
 import { CompilerVersionCache } from '../engine/parser/c-family/compiler-version'
 import { DependencyDigestCache, preprocessUnit } from '../engine/parser/c-family/compiler-preprocess'
 import type { FamilyParsedUnit } from '../engine/parser/c-family/c-family-ast-builder'
@@ -30,6 +31,8 @@ export interface CFamilyRequest {
   workers: number
   ruleConfigFile?: string
   astBackend?: 'tree-sitter' | 'clang'
+  nativeExtractor?: NativeMode
+  nativeExtractorPath?: string
   dumpAllCG?: boolean
   callgraphOnly?: boolean
 }
@@ -474,6 +477,7 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     version: 1,
     language: 'c-cpp',
     astBackend: request.astBackend || 'clang',
+    nativeExtractor: request.nativeExtractor ?? 'off',
     status: 'running',
     sourcePath: path.resolve(request.sourcePath),
     units: [],
@@ -507,6 +511,8 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
   try {
     if (request.astBackend && !['tree-sitter', 'clang'].includes(request.astBackend))
       throw new Error('Unknown astBackend')
+    if (!['off', 'auto', 'required'].includes(manifest.nativeExtractor)) throw new Error('Unknown nativeExtractor mode')
+    if (manifest.nativeExtractor !== 'off' && manifest.astBackend !== 'clang') throw new Error('Native extraction requires --astBackend clang')
     if (!Number.isSafeInteger(request.workers) || request.workers < 1)
       throw new Error('workerCount must be a positive integer')
     const entries = await readCompilationDatabase(path.resolve(request.compileCommands))
@@ -540,14 +546,19 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     const preprocessStarted = Date.now()
     const dependencyCache = new DependencyDigestCache()
     const versions = new CompilerVersionCache()
+    const mode = request.nativeExtractor ?? 'off'
+    const native = mode === 'off' ? undefined : new NativeExtractorSession(mode, request.nativeExtractorPath, [...modeledAPIs(originalRules)])
+    const nativeModels = native && new Set(native.modeled)
     const graphModels = request.callgraphOnly && (request.astBackend ?? 'clang') === 'clang' ? modeledAPIs(originalRules) : undefined
     const prepared = await parallelMap(contexts, request.workers, async (context) => {
       const unit = await preprocessUnit(context, products, undefined, dependencyCache,
-        graphModels ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, graphModels) : undefined, versions)
+        graphModels ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, graphModels) : undefined, versions,
+        native, nativeModels ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, nativeModels) : undefined)
       const row = manifest.units.find((r: any) => r.unitId === context.unitId)
       row.status = unit.status === 'prepared' ? 'prepared' : 'preprocess_failed'
       row.diagnostics = unit.diagnostics
       row.artifactHash = unit.artifactHash
+      row.frontend = unit.frontend
       save()
       return unit
     })
@@ -584,6 +595,11 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
         {
           language: 'c-cpp',
           status: manifest.status,
+          nativeExtractor: { requested: manifest.nativeExtractor, routes: manifest.units.reduce((counts: Record<string, number>, row: any) => {
+            const route = row.frontend?.actual ?? 'not-run'
+            counts[route] = (counts[route] ?? 0) + 1
+            return counts
+          }, {}) },
           findingCount: results.length,
           fileCount: manifest.units.length,
           entryPointCount,
@@ -618,6 +634,8 @@ export async function runCfamilyCLI(directory: string | null, args: string[]): P
     .option('--checkerPackIds <ids>')
     .option('--checkerIds <ids>')
     .option('--astBackend <backend>', 'UAST frontend: tree-sitter or clang', 'clang')
+    .option('--nativeExtractor <mode>', 'Clang extraction: off, auto (retry CLI), or required', 'off')
+    .option('--nativeExtractorPath <file>', 'Path to the version-matched native Clang extraction helper')
     .option('--dumpAllCG')
     .option('--callgraphOnly')
   try {
@@ -644,6 +662,8 @@ export async function runCfamilyCLI(directory: string | null, args: string[]): P
       reportDir: options.report,
       ruleConfigFile: options.ruleConfigFile,
       astBackend: options.astBackend,
+      nativeExtractor: options.nativeExtractor,
+      nativeExtractorPath: options.nativeExtractorPath,
       dumpAllCG: options.dumpAllCG || options.checkerIds?.split(',').includes('callgraph') || Boolean(options.callgraphOnly),
       callgraphOnly: Boolean(options.callgraphOnly),
     })

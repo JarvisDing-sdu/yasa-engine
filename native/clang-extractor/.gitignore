@@ -1,0 +1,4 @@
+/build/
+/cmake-build-*/
+/yasa-clang-extractor
+/yasa-clang-extractor.exe

@@ -32,3 +32,22 @@ describe('compiler constants with target-specific object symbols', function () {
     })
   }
 })
+
+describe('native compiler constants', () => {
+  const { nativeConstantResolver } = require('../../src/engine/parser/c-family/compiler-constants')
+  const context = { language: 'cpp', argv: ['clang++', '-c', '/src.cpp'], sourceFile: '/src.cpp', directory: '/' }
+  it('reads exact integer and boolean values only for requested AST symbols', async () => {
+    const resolve = nativeConstantResolver(context, { _Zcount: '9007199254740991', __Zflag: false }, { unused: 'too wide' })
+    assert.deepStrictEqual([...await resolve(new Map([['_Zcount', 'long'], ['__Zflag', 'bool']]))],
+      [['_Zcount', Number.MAX_SAFE_INTEGER], ['__Zflag', false]])
+  })
+
+  it('requires fallback for missing, explicitly unsupported, or inexact requested values', async () => {
+    const targets = new Map([['sym', 'unsigned long long']])
+    for (const value of ['1208925819614629174706183', '-1', '1.5']) {
+      await assert.rejects(nativeConstantResolver(context, { sym: value }, {})(targets), /native constant/i)
+    }
+    await assert.rejects(nativeConstantResolver(context, {}, { sym: 'wide' })(targets), /wide/)
+    await assert.rejects(nativeConstantResolver(context, {}, {})(targets), /missing/i)
+  })
+})
