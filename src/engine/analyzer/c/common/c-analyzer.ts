@@ -16,7 +16,7 @@ const { executeViaEntryPointExecutor } =
 const { handleException } = require('../../common/exception-handler')
 const { applyCLibraryModel } = require('./builtins/c-builtins')
 const StateUtil = require('../../../util/state-util')
-import { supportsIndexedAssignment } from '../../../parser/c-family/indexed-reference'
+import { stringContent, supportsIndexedAssignment } from '../../../parser/c-family/indexed-reference'
 const { foldConstant } = require('./c-const-eval')
 const { CTypeIndex } = require('./c-types')
 const { CCallbackIndex } = require('./c-callbacks')
@@ -680,6 +680,10 @@ class CAnalyzer extends Analyzer {
       }
       const storage = node._meta.clangStdSubscript === 'array' ? receiver :
         this.getMemberValueNoCreate(receiver, { type: 'Identifier', name: node._meta.clangIndexedReference }, state)
+      // A summarized string supplies the default character until that index is explicitly written.
+      if (node._meta.clangStdSubscript === 'basic_string' && Object.prototype.hasOwnProperty.call(receiver.value || {}, stringContent.name) &&
+          !Object.prototype.hasOwnProperty.call(storage?.value || {}, index?.value))
+        return this.getMemberValueNoCreate(receiver, stringContent, state)
       return storage ? this.getMemberValue(storage, index, state) : new UndefinedValue()
     }
     if (callee?.type === 'Identifier' && COMPILE_TIME_OPERATORS.has(callee.name)) {

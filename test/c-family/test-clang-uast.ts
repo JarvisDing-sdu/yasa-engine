@@ -1109,6 +1109,20 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(ast._meta.clangBackend.unsupported.std_array_initializer_layout, 1)
   })
 
+  it('tags only compiler-resolved standard basic_string methods', () => {
+    const ast = dumpCpp('string-methods', `#include <string>
+      struct MyString { void assign(const char*); void append(const char*); const char* c_str(); char* data(); };
+      void f(std::string& s, MyString& other) {
+        s.assign("a"); s.append("b"); s.c_str(); s.data();
+        other.assign("a"); other.append("b"); other.c_str(); other.data();
+      }`)
+    const calls = walk(ast, 'CallExpression').filter(n => n.callee.type === 'MemberAccess')
+    assert.deepStrictEqual(calls.map(n => n._meta.clangCppBuiltin), [
+      'basic_string.assign', 'basic_string.append', 'basic_string.c_str', 'basic_string.data',
+      undefined, undefined, undefined, undefined,
+    ])
+  })
+
   it('models real standard vector references while preserving proxy and custom subscript calls', () => {
     const source = path.join(directory, 'vector-references.cpp')
     fs.writeFileSync(source, `#include <vector>

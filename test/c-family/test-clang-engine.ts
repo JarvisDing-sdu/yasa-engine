@@ -47,6 +47,35 @@ describe('Engine consumption of Clang-produced UAST', function () {
       sarif: JSON.parse(fs.readFileSync(path.join(report, 'report.sarif'), 'utf8')) }
   }
 
+  it('tracks standard basic_string contents across calls without tainting lookalikes', () => {
+    const { sarif } = scan('string-summaries', `#include <string>
+extern "C" char *getenv(const char *); extern "C" int system(const char *);
+struct MyString { void assign(const char*){} void append(const char*){} const char* c_str(){return "ok";} const char* data(){return "ok";} };
+int main(){
+  std::string a, b;
+  a.assign(getenv("A")); system(a.c_str());
+  b.assign("safe_"); b.append(getenv("B")); system(b.data());
+  b.assign(a); system(b.c_str());
+  b.assign("safe"); b.append(a); system(b.c_str());
+  a.append("_suffix"); system(a.c_str());
+  system(b.assign(getenv("C")).c_str());
+  b.assign("safe"); system(b.c_str());
+  a.assign(getenv("D")); b.assign("safe"); system(b.data());
+  MyString other; other.assign(getenv("E")); other.append(getenv("F")); system(other.c_str()); system(other.data());
+  b[0]=getenv("G")[0]; system(b.c_str());
+  b.assign("safe"); system(b.c_str());
+  a.assign(getenv("H")); char buf[]={a[0], 0}; system(buf);
+}`, true)
+    // The SARIF writer emits the checker's configured description rather than a ruleId.
+    const checkers: { checkerId: string; description: string }[] = require('../../resource/checker/checker-config.json')
+    const sinks = sarif.runs.flatMap((run: any) => run.results.map((result: any) => {
+      assert.deepStrictEqual(checkers.filter(c => c.description === result.message.text).map(c => c.checkerId), ['taint_flow_c_cpp_input'])
+      const { artifactLocation, region } = result.locations[0].physicalLocation
+      return [result.sinkInfo.sinkRule, result.sinkInfo.sinkAttribute, path.basename(artifactLocation.uri), region.startLine]
+    })).sort((a: any[], b: any[]) => a[3] - b[3])
+    assert.deepStrictEqual(sinks, [6, 7, 8, 9, 10, 11, 15, 17].map(line => ['system', ['CCommandInjection'], 'main.cpp', line]))
+  })
+
   it('produces resolved call edges for direct, macro, callback, lambda and template-method calls', () => {
     const source = fs.readFileSync(path.join(__dirname, 'clang-fixtures/semantic.cpp'), 'utf8')
     const { graph } = scan('semantic', source, true)
