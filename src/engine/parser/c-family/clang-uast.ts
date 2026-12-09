@@ -181,6 +181,7 @@ export class ClangUastConverter {
   private readonly subscriptFields = new Map<string, string>()
   private readonly forwardedArrayFields = new Map<string, { field: string; subscript: string }>()
   private readonly systemSubscripts = new Set<string>()
+  private readonly stringMethods = new Map<string, string>()
   private readonly subscriptCalls: any[] = []
   private readonly referenceAssignments: any[] = []
   private readonly constantMethods = new Map<string, { type: string; value: number | boolean } | { type: string; constantId: string }>()
@@ -2287,6 +2288,8 @@ export class ClangUastConverter {
         }
         const call = this.attach(UAST.callExpression(target, this.arguments(children.slice(1), context, ref.id || '')), node)
         if (method?.staticallyBound) call._meta.clangSameUnitMethod = method.symbol
+        const builtin = node.kind === 'CXXMemberCallExpr' && this.stringMethods.get(id)
+        if (builtin) call._meta.clangCppBuiltin = builtin
         return call
       }
       case 'CXXOperatorCallExpr': {
@@ -2450,15 +2453,20 @@ export class ClangUastConverter {
     }
   }
 
-  observeSubscript(node: Ast): void {
+  observeLibraryMethod(node: Ast, owner?: Ast, namespaces: string[] = []): void {
+    const stringMethod = owner?.kind === 'ClassTemplateSpecializationDecl' && owner.name === 'basic_string' &&
+      /^std(?:::(?:__1|__cxx11))?$/.test(namespaces.join('::')) && ['assign', 'append', 'c_str', 'data'].includes(node.name || '')
+    if (!node.id || (!stringMethod && node.name !== 'operator[]')) return
     const offset = this.begins(node)
-    if (node.id && offset !== undefined && mapOrigin(this.options.sourceMap, this.coordinates.lineAt(offset))?.system)
-      this.systemSubscripts.add(node.id)
+    if (offset === undefined || !mapOrigin(this.options.sourceMap, this.coordinates.lineAt(offset))?.system) return
+    if (stringMethod) this.stringMethods.set(node.id, `basic_string.${node.name}`)
+    else this.systemSubscripts.add(node.id)
   }
 
   /** The standalone reader supplies complete namespace subtrees, including omitted library headers. */
-  indexLibraryDeclarations(node: Ast): void {
-    if (node.kind === 'CXXMethodDecl' && node.name === 'operator[]') this.observeSubscript(node)
+  indexLibraryDeclarations(node: Ast, namespaces: string[] = [], owner?: Ast): void {
+    if (node.kind === 'NamespaceDecl') namespaces = [...namespaces, node.name || '']
+    if (node.kind === 'CXXMethodDecl') this.observeLibraryMethod(node, owner, namespaces)
     if (node.completeDefinition) {
       for (const method of node.inner || []) {
         if (!method.constexpr || (method.kind !== 'CXXMethodDecl' && method.kind !== 'CXXConversionDecl')) continue
@@ -2475,7 +2483,7 @@ export class ClangUastConverter {
       }
     }
     if (['NamespaceDecl', 'LinkageSpecDecl', 'ClassTemplateDecl', 'VarTemplateDecl', 'ClassTemplateSpecializationDecl', 'CXXRecordDecl'].includes(node.kind || ''))
-      for (const child of node.inner || []) this.indexLibraryDeclarations(child)
+      for (const child of node.inner || []) this.indexLibraryDeclarations(child, namespaces, node)
   }
 
   private indexImportedRecord(node: Ast, scopes: string[] | undefined): void {

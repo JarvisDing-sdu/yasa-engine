@@ -35,7 +35,7 @@ export interface CompilerMetadata {
 }
 
 export interface CompilerAstConsumer {
-  observeSubscript?(node: AstNode): void
+  observeLibraryMethod?(node: AstNode, owner?: AstNode, namespaces?: string[]): void
   observeConstantMethod?(owner: AstNode, method: AstNode, body: AstNode): void
   observeConstantInitializer?(declaration: AstNode, initializer: AstNode): void
   shouldRetain(node: AstNode): boolean
@@ -525,7 +525,11 @@ function createAstParser(state: AstReaderState): JsonParser {
           if (owner) state.consumer.observeConstantMethod(owner, parent.value, value)
         }
       }
-      if (value.kind === 'CXXMethodDecl' && value.name === 'operator[]') state.consumer.observeSubscript?.(value)
+      if (value.kind === 'CXXMethodDecl') {
+        if (value.name === 'operator[]') state.consumer.observeLibraryMethod?.(value)
+        else if (parent.value?.name === 'basic_string')
+          state.consumer.observeLibraryMethod?.(value, parent.value, declarationScope(this.stack).scopeNames)
+      }
       // Header subtrees are released incrementally. A type predicate needs just
       // its operands and their substitution/qualification wrappers, not a header AST.
       if (value.kind?.endsWith('Type') && insideTypePredicate(this.stack)) return

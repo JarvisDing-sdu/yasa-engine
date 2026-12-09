@@ -199,13 +199,35 @@ void appendSpecializations(const T *templ, std::vector<const Decl *> &children,
     }
 }
 
+bool isStdBasicStringSummaryMethod(const CXXMethodDecl *m) {
+  const auto *id = m->getIdentifier();
+  if (!id)
+    return false;
+  llvm::StringRef name = id->getName();
+  if (name != "assign" && name != "append" && name != "c_str" && name != "data")
+    return false;
+  const auto *spec =
+      llvm::dyn_cast_or_null<ClassTemplateSpecializationDecl>(m->getParent());
+  if (!spec || !spec->getIdentifier() || spec->getName() != "basic_string")
+    return false;
+  std::vector<llvm::StringRef> namespaces;
+  for (const DeclContext *dc = spec->getDeclContext(); dc; dc = dc->getParent())
+    if (const auto *ns = llvm::dyn_cast<NamespaceDecl>(dc))
+      namespaces.push_back(ns->getName());
+  if (namespaces.size() == 1)
+    return namespaces[0] == "std";
+  return namespaces.size() == 2 && namespaces[1] == "std" &&
+         (namespaces[0] == "__1" || namespaces[0] == "__cxx11");
+}
+
 std::optional<Node> select(const Decl *d, const Selection &s) {
   if (s.owned(d) || llvm::isa<UsingShadowDecl>(d))
     return Node{d, Mode::full, {}};
   if (auto *m = llvm::dyn_cast<CXXMethodDecl>(d)) {
     if (m->isConstexpr())
       return Node{d, Mode::full, {}};
-    if (m->getOverloadedOperator() == OO_Subscript)
+    if (m->getOverloadedOperator() == OO_Subscript ||
+        isStdBasicStringSummaryMethod(m))
       return Node{d, Mode::shell, {}};
   }
   if (auto *v = llvm::dyn_cast<VarDecl>(d);

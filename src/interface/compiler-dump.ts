@@ -43,7 +43,7 @@ async function dumpEntry(entry: CompileEntry, database: string, backend: string,
       const prepared = await preprocessUnit(context, temporary, (raw: string, map: typeof sourceMap) => {
         converter = new ClangUastConverter({ raw, sourceMap: map, sourcefile: generatedSource, originalSourcefile: source,
           language: context.language, languageVersion: context.standard || undefined })
-        return { observeSubscript: (node: any) => converter.observeSubscript(node),
+        return { observeLibraryMethod: converter.observeLibraryMethod.bind(converter),
           observeConstantMethod: (owner: any, method: any, body: any) => converter.observeConstantMethod(owner, method, body),
           observeConstantInitializer: (declaration: any, initializer: any) => converter.observeConstantInitializer(declaration, initializer),
           shouldRetain: (node: any) => converter.includesDeclaration(node), consume: (node: any) => converter.add(node) }

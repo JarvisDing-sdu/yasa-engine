@@ -41,6 +41,7 @@ static int local(int a) { return a + 1; }
 template<class T> T identity(T v) { return v; }
 struct C { int method(); }; C obj;
 int padded[4] = {obj.method(), obj.method()};
+unsigned long str_size = sizeof(std::__cxx11::basic_string<char>) + sizeof(MyString);
 int OUT(int a) { return local(identity(a)) + safe<5> + flag<5> + plain<255>; }
 '''.replace("OUT", name))
     raw = subprocess.check_output([driver, "-E", "-x", "c++", "-std=c++17", "-funsigned-char",
@@ -86,6 +87,11 @@ int OUT(int a) { return local(identity(a)) + safe<5> + flag<5> + plain<255>; }
     # IDs in the native AST and metadata have to agree within THIS translation unit.
     tree = json.loads((target / "tree.json").read_bytes())
     assert any(n.get("name") == "local" and n.get("id") == local["id"] for n in children(tree))
+    # Retained std::basic_string summary shells keep native and fallback UAST parity under C++17.
+    string_specs = [n for n in children(tree) if n.get("kind") == "ClassTemplateSpecializationDecl" and n.get("name") == "basic_string"]
+    string_methods = {c.get("name") for spec in string_specs for c in spec.get("inner", []) if c.get("kind") == "CXXMethodDecl"}
+    assert string_methods == {"assign", "append", "c_str", "data"}, string_methods
+    assert not any(n.get("kind") == "CXXRecordDecl" and n.get("name") == "MyString" for n in children(tree))
     instances = [row for row in decls if row["name"] == "identity" and row["kind"] == "FunctionDecl"]
     assert all(row.get("template") for row in instances) and any("mangledName" in row for row in instances)
     assert any("mangledName" not in row for row in instances)
@@ -111,6 +117,16 @@ template<unsigned N> constexpr unsigned long long wide = (1ULL << N) - 1;
 static_assert(wide<63> > 0, "instantiate unrelated wide value");
 template<unsigned N> constexpr unsigned __int128 wider = (static_cast<unsigned __int128>(1) << N) + 7;
 static_assert(wider<80> != 7, "do not truncate to the low word");
+namespace std { namespace __cxx11 {
+template<class T> struct basic_string {
+  basic_string &assign(const T *);
+  basic_string &append(const T *);
+  const T *c_str() const;
+  T *data();
+  void ignored();
+};
+} }
+struct MyString { void assign(const char *); };
 ''')
         left = check_tu(exe, driver, root, "left", capabilities)
         right = check_tu(exe, driver, root, "right", capabilities)

@@ -1,5 +1,7 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 import CAnalyzer = require('../../c/common/c-analyzer')
+import type { CallInfo } from '../../common/call-args'
+import { applyCppLibraryModel } from './builtins/cpp-builtins'
 
 const {
   valueUtil: {
@@ -105,6 +107,13 @@ function collectNamespaceEntries(ast: any): { usings: UsingEntry[]; prototypes: 
 /** Namespace lookup is shared by reads and writes; qualified aliases never copy variable values. */
 class CppAnalyzer extends CAnalyzer {
   protected override readonly languageId: string = 'cpp'
+
+  override executeCall(node: any, fclos: any, state: any, scope: any, callInfo: CallInfo): any {
+    const result = super.executeCall(node, fclos, state, scope, callInfo)
+    if (node?.type === 'CallExpression' && node._meta?.clangCppBuiltin && !fclos?.ast?.fdef && callInfo?.callArgs)
+      return applyCppLibraryModel(this, node, scope, state, callInfo.callArgs) ?? result
+    return result
+  }
 
   private namespaceScopes = new WeakMap<object, Map<string, any>>()
 
