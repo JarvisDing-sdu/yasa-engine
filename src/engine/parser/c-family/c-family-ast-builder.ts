@@ -1,4 +1,4 @@
-import { serialize, deserialize } from 'v8'
+import { serialize, deserialize, getHeapStatistics } from 'v8'
 import retainLibraryBodies from './library-bodies'
 import { ClangUastConverter } from './clang-uast'
 import * as fs from 'fs'
@@ -39,7 +39,8 @@ function constantsFor(unit: CompilerPreparedUnit) {
 
 /** Select wrappers with complete TU metadata, leaving cross-unit binding to the domain index. */
 export async function prepareGraphUast(unit: CompilerPreparedUnit, raw: string,
-  root: { inner?: Iterable<Parameters<ClangUastConverter['add']>[0]> }, modeledNames: Set<string>): Promise<void> {
+  root: { inner?: Iterable<Parameters<ClangUastConverter['add']>[0]> }, modeledNames: Set<string>,
+  handoffBudgetBytes = 256 * 1024 * 1024): Promise<void> {
   retainLibraryBodies(unit, modeledNames, raw)
   const context = unit.context
   const converter = new ClangUastConverter({ raw, sourceMap: unit.sourceMap, sourcefile: modulePath(unit),
@@ -50,7 +51,16 @@ export async function prepareGraphUast(unit: CompilerPreparedUnit, raw: string,
     converter.add(node)
   }
   const ast = await converter.finishWithCompilerValues(constantsFor(unit))
-  // Preserve shared node identities while waiting for the other units' declarations.
+  // Charge the entire current V8 heap (including earlier TUs) and external memory,
+  // a conservative upper bound on the subset owned by pending converters. Check
+  // *after* conversion, synchronously with the transfer. No sampling delta or
+  // per-TU size guess, and no need to serialize an AST merely to weigh it.
+  const heap = getHeapStatistics()
+  if (heap.used_heap_size + heap.external_memory <= Math.min(handoffBudgetBytes, heap.heap_size_limit / 4)) {
+    // Each converter and its finished node graph are private to this TU.
+    unit.unboundUast = ast
+    return
+  }
   const file = path.join(unit.directory, 'unbound-uast.v8')
   fs.writeFileSync(file, serialize(ast))
   unit.unboundUastFile = file
@@ -227,7 +237,10 @@ export async function parsePreparedUnit(
     let ast: any
     if (backend === 'clang') {
       const conversionStarted = Date.now()
-      if (prepared.unboundUastFile) {
+      if (prepared.unboundUast) {
+        ast = prepared.unboundUast
+        delete prepared.unboundUast
+      } else if (prepared.unboundUastFile) {
         ast = deserialize(fs.readFileSync(prepared.unboundUastFile))
         fs.unlinkSync(prepared.unboundUastFile)
         delete prepared.unboundUastFile
@@ -312,6 +325,7 @@ export async function parsePreparedUnit(
   } catch (error: any) {
     result.diagnostics.push({ code: 'parse_failed', message: String(error.message) })
   } finally {
+    delete prepared.unboundUast
     timings.totalMs = Date.now() - startedAt
     fs.writeFileSync(path.join(prepared.directory, 'parse-timing.json'), JSON.stringify(timings, null, 2))
   }

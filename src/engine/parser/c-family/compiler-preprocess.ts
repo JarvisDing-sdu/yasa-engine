@@ -77,6 +77,7 @@ export interface CompilerPreparedUnit {
   directory: string
   libraryBodies?: { begin: number; end: number }[]
   timings?: CompilerPreprocessTimings
+  unboundUast?: object
   unboundUastFile?: string
   nativeConstants?: Record<string, string | boolean>
   nativeUnsupportedConstants?: Record<string, string>
@@ -477,6 +478,7 @@ export async function preprocessUnit(
       actual = 'cli-fallback'
     }
   }
+  if (result.status !== 'prepared') delete result.unboundUast
   const totalMs = Date.now() - started
   result.frontend = { requested: native?.mode ?? 'off', actual, reason, nativeAttemptMs, fallbackMs, totalMs,
     ...(actual === 'native' ? {constantProducer: 'clang-ast-apvalue' as const} : {}) }
@@ -485,7 +487,7 @@ export async function preprocessUnit(
     if (native) Object.assign(result.timings, { nativeAttemptMs, fallbackMs })
   }
   fs.writeFileSync(path.join(result.directory, 'prepared.json'), JSON.stringify({
-    ...result, text: undefined, metadata: undefined, unboundUastFile: undefined, nativeConstants: undefined,
+    ...result, text: undefined, metadata: undefined, unboundUast: undefined, unboundUastFile: undefined, nativeConstants: undefined,
     nativeUnsupportedConstants: undefined,
   }, null, 2))
   return result
