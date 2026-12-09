@@ -414,6 +414,7 @@ async function analyzeDomain(
     recordDomainFailure(domain, valid, state, error)
   } finally {
     for (const unit of selected) {
+      delete unit.unboundUast
       if (unit.unboundUastFile) {
         fs.rmSync(unit.unboundUastFile, { force: true })
         delete unit.unboundUastFile
