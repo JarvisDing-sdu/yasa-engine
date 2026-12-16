@@ -77,15 +77,29 @@ class CallgraphChecker extends CheckerCallgraph {
    */
   triggerAtFunctionCallBefore(analyzer: any, scope: any, node: any, state: any, info: any): void {
     const { fclos, ainfo } = info
-    const method = node?._meta?.clangSameUnitMethod && analyzer.resolveCallgraphMethod?.(node)
+    const method =
+      (node?._meta?.clangSameUnitMethod || node?.callee?._meta?.clangDirectMethod) &&
+      analyzer.resolveCallgraphMethod?.(node)
     if (!fclos && !method) {
       return
     }
     const fdecl = method?.definition || fclos?.ast?.fdef
     // The registration index reports the concrete closures at this same site.
     // A symbolic formal parameter is not an additional function definition.
-    if (!fdecl && configCallgraph.makeAllCG && fclos?.vtype === 'uninitialized' &&
-        analyzer.hasResolvedVariableCallback?.(node.callee, fclos.ast?.node)) return
+    if (!fdecl && configCallgraph.makeAllCG && fclos?.vtype === 'uninitialized') {
+      const stack = state.callstack
+      const targets = analyzer.resolveParameterCallbacks?.(
+        node.callee,
+        fclos.ast?.node,
+        stack?.[stack.length - 1]?.ast?.fdef
+      )
+      if (targets?.length) {
+        for (const target of targets)
+          this.triggerAtFunctionCallBefore(analyzer, scope, node, state, { ...info, fclos: target })
+        return
+      }
+      if (analyzer.hasResolvedVariableCallback?.(node.callee, fclos.ast?.node)) return
+    }
     if (fdecl && fdecl.type !== 'FunctionDefinition') {
       return
     }

@@ -39,7 +39,7 @@ def check_tu(exe, driver, root, name, capabilities):
     source.write_text('''#include <sentinel.hpp>
 static int local(int a) { return a + 1; }
 template<class T> T identity(T v) { return v; }
-struct C { int method(); }; C obj;
+struct C { int method(); int twice(int v) { int tmp = v; static int count; return tmp + count; } }; C obj;
 int padded[4] = {obj.method(), obj.method()};
 unsigned long str_size = sizeof(std::__cxx11::basic_string<char>) + sizeof(MyString);
 int OUT(int a) { return local(identity(a)) + safe<5> + flag<5> + plain<255>; }
@@ -87,6 +87,9 @@ int OUT(int a) { return local(identity(a)) + safe<5> + flag<5> + plain<255>; }
     # IDs in the native AST and metadata have to agree within THIS translation unit.
     tree = json.loads((target / "tree.json").read_bytes())
     assert any(n.get("name") == "local" and n.get("id") == local["id"] for n in children(tree))
+    twice = next(n for n in children(tree) if n.get('name') == 'twice' and n.get('kind') == 'CXXMethodDecl')
+    locals_ = {n['name']: n.get('functionId') for n in decls if n['name'] in ('tmp', 'count')}
+    assert locals_ == {'tmp': twice['id'], 'count': twice['id']}, locals_
     # Retained std::basic_string summary shells keep native and fallback UAST parity under C++17.
     string_specs = [n for n in children(tree) if n.get("kind") == "ClassTemplateSpecializationDecl" and n.get("name") == "basic_string"]
     string_methods = {c.get("name") for spec in string_specs for c in spec.get("inner", []) if c.get("kind") == "CXXMethodDecl"}

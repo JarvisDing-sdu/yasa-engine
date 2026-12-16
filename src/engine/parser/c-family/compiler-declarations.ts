@@ -284,7 +284,14 @@ function declarationScope(stack: JsonParser['stack']): DeclarationScope {
     if (ancestor.kind === 'NamespaceDecl') scope.scopeNames.push(ancestor.name || '')
     if (ancestor.kind === 'LinkageSpecDecl' && (ancestor.language === 'C' || ancestor.language === 'C++'))
       scope.languageLinkage = ancestor.language
-    if (ancestor.kind === 'FunctionDecl') scope.functionId = ancestor.id
+    if (
+      ancestor.kind === 'FunctionDecl' ||
+      ancestor.kind === 'CXXMethodDecl' ||
+      ancestor.kind === 'CXXConstructorDecl' ||
+      ancestor.kind === 'CXXDestructorDecl' ||
+      ancestor.kind === 'CXXConversionDecl'
+    )
+      scope.functionId = ancestor.id
   }
   return scope
 }

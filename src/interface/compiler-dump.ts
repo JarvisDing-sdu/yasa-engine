@@ -7,21 +7,39 @@ import { promisify } from 'util'
 import { Command } from 'commander'
 import { readCompilationDatabase, resolveLanguage } from '../engine/parser/c-family/compilation-database'
 import { selectBuildContexts } from '../engine/parser/c-family/build-selection'
-import type { CompileEntry } from '../engine/parser/c-family/build-context'
+import type * as CBuilder from '../engine/parser/c-family/c-family-ast-builder'
+import type * as ClangUast from '../engine/parser/c-family/clang-uast'
+import type { BuildContext } from '../engine/parser/c-family/build-context'
 import { CompilerVersionCache } from '../engine/parser/c-family/compiler-version'
-import { compilerArguments, DependencyDigestCache } from '../engine/parser/c-family/compiler-preprocess'
+import {
+  compilerArguments,
+  DependencyDigestCache,
+  preprocessUnit,
+  type CompilerPreparedUnit,
+} from '../engine/parser/c-family/compiler-preprocess'
 import { decodeLineMarkers, mapOrigin, projectText } from '../engine/parser/c-family/source-map'
 import { safeArguments } from '../engine/parser/c-family/compiler-export-options'
-import { compilerConstantResolver } from '../engine/parser/c-family/compiler-constants'
+import type { NativeExtractorSession } from '../engine/parser/c-family/native-extractor'
+import { CompilerPool } from './c-family-compiler-pool'
+import { compilerSession, compilerWorkers, parallelMap } from './c-family-compiler'
 
 const execute = promisify(execFile)
 
-async function dumpEntry(entry: CompileEntry, database: string, backend: string, dependencyCache: DependencyDigestCache, versions: CompilerVersionCache, report?: string) {
+interface DumpSession {
+  database: string
+  backend: string
+  dependencyCache: DependencyDigestCache
+  versions: CompilerVersionCache
+  native?: NativeExtractorSession
+}
+
+export async function dumpEntry(context: BuildContext, session: DumpSession, report?: string) {
+  const { database, backend, dependencyCache, versions, native } = session
+  const entry = context
   const source = fs.realpathSync(entry.sourceFile)
-  const [context] = selectBuildContexts([entry], { version: 1, profileId: 'single-ast-export', units: [{ entryId: entry.entryId, domainId: 'single-ast-export' }] })
   const flags = safeArguments(compilerArguments(context))
   const language = context.language === 'cpp' ? 'c++' : 'c'
-  const env = { ...process.env }
+  const env = { ...process.env, ...context.environment }
   delete env.DEPENDENCIES_OUTPUT
   delete env.SUNPRO_DEPENDENCIES
   const run = async (action: string) => execute(entry.argv[0], [...flags, '-x', language, action, entry.sourceFile], {
@@ -34,31 +52,61 @@ async function dumpEntry(entry: CompileEntry, database: string, backend: string,
   let ast: any
   let sourceMap: import('../engine/parser/c-family/source-map').SourceSegment[]
   let compilerStderr: string
+  let frontend: CompilerPreparedUnit['frontend']
+  let timings: CompilerPreparedUnit['timings']
   if (backend === 'clang') {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-clang-ast-'))
     try {
-      const { preprocessUnit } = require('../engine/parser/c-family/compiler-preprocess')
-      const { ClangUastConverter } = require('../engine/parser/c-family/clang-uast')
-      let converter: InstanceType<typeof ClangUastConverter>
-      const prepared = await preprocessUnit(context, temporary, (raw: string, map: typeof sourceMap) => {
-        converter = new ClangUastConverter({ raw, sourceMap: map, sourcefile: generatedSource, originalSourcefile: source,
-          language: context.language, languageVersion: context.standard || undefined })
-        return { observeLibraryMethod: converter.observeLibraryMethod.bind(converter),
-          observeConstantMethod: (owner: any, method: any, body: any) => converter.observeConstantMethod(owner, method, body),
-          observeConstantInitializer: (declaration: any, initializer: any) => converter.observeConstantInitializer(declaration, initializer),
-          shouldRetain: (node: any) => converter.includesDeclaration(node), consume: (node: any) => converter.add(node) }
-      }, dependencyCache, undefined, versions)
+      const { convertCompilerTree, constantsFor } =
+        require('../engine/parser/c-family/c-family-ast-builder') as typeof CBuilder
+      const prepared = await preprocessUnit(
+        context,
+        path.join(temporary, 'units'),
+        undefined,
+        dependencyCache,
+        async (unit, raw, root) => {
+          ast = await convertCompilerTree(unit, raw, root, generatedSource)
+        },
+        versions,
+        native
+      )
       if (prepared.status !== 'prepared') {
         const messages = prepared.diagnostics.map((diagnostic: any) => diagnostic.message)
-        for (const file of ['preprocess.stderr', 'declarations.stderr']) {
+        for (const file of [
+          'dependency-snapshot.stderr',
+          'preprocess.stderr',
+          'native.stderr',
+          'declarations.stderr',
+        ]) {
           const stderr = path.join(prepared.directory, file)
           if (fs.existsSync(stderr)) messages.push(fs.readFileSync(stderr, 'utf8'))
         }
         throw new Error(messages.join('\n'))
       }
       sourceMap = prepared.sourceMap
-      ast = await converter!.finishWithCompilerValues(compilerConstantResolver(context, prepared.directory))
-      compilerStderr = ['preprocess.stderr', 'declarations.stderr'].map(file => fs.readFileSync(path.join(prepared.directory, file), 'utf8')).join('\n')
+      frontend = prepared.frontend
+      timings = prepared.timings
+      // Oversized or deeply nested CLI trees use the original bounded streaming reader.
+      if (!ast) {
+        const { convertClangAstFile } = require('../engine/parser/c-family/clang-uast') as typeof ClangUast
+        const raw = fs.readFileSync(
+          path.join(prepared.directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i'),
+          'utf8'
+        )
+        ast = await convertClangAstFile(path.join(prepared.directory, 'compiler-ast.json'), {
+          raw,
+          sourceMap,
+          sourcefile: generatedSource,
+          originalSourcefile: source,
+          language: context.language,
+          languageVersion: context.standard || undefined,
+          validated: true,
+          resolveConstants: constantsFor(prepared),
+        })
+      }
+      compilerStderr = ['preprocess.stderr', frontend?.actual === 'native' ? 'native.stderr' : 'declarations.stderr']
+        .map((file) => fs.readFileSync(path.join(prepared.directory, file), 'utf8'))
+        .join('\n')
     } finally { fs.rmSync(temporary, { recursive: true, force: true }) }
   } else {
     const preprocessed = await run('-E')
@@ -92,7 +140,11 @@ async function dumpEntry(entry: CompileEntry, database: string, backend: string,
   }
   ast._meta.compilerDump = { compilationDatabase: database, entryId: entry.entryId, sourceFile: source,
     argv: entry.argv, directory: entry.directory, coverage: 'single_configuration', originalColumnKnown: false,
-    environment: 'current_process', systemHeaders: backend === 'clang' ? 'excluded_from_uast' : 'masked', backend, compilerStderr,
+    environment: Object.keys(context.environment).length ? 'build_profile' : 'current_process',
+    frontend,
+    systemHeaders: backend === 'clang' ? 'excluded_from_uast' : 'masked',
+    backend,
+    compilerStderr,
     status: ast._meta.parseErrors?.length ? 'syntax_errors' : ast._meta.clangBackend?.status === 'partial' ? 'partial_conversion' : 'no_syntax_errors' }
   for (const error of ast._meta.parseErrors || []) {
     const origin = mapOrigin(sourceMap, error.line)
@@ -106,78 +158,158 @@ async function dumpEntry(entry: CompileEntry, database: string, backend: string,
   if (report) fs.writeFileSync(report, json, { flag: 'wx' })
   else process.stdout.write(json + '\n')
   return { status: ast._meta.compilerDump.status, diagnostics: ast._meta.parseErrors?.length || 0,
-    conversionDiagnostics: ast._meta.clangBackend?.unsupported }
+    conversionDiagnostics: ast._meta.clangBackend?.unsupported,
+    frontend,
+    timings,
+  }
 }
 
-/** Run only when --cCompileCommands was explicitly selected. */
+/** The unified entry defaults to route B. Keep the legacy export flags for older reports. */
 export async function runCompilerDumpCLI(args: string[]): Promise<void> {
   const program = new Command().exitOverride()
-  program.requiredOption('--sourcePath <file>').requiredOption('--language <language>').option('--dumpAST').option('--dumpAllAST').option('--cAstBackend <backend>', 'tree-sitter or clang', 'tree-sitter')
-    .requiredOption('--cCompileCommands <file>').option('--cCompileEntry <id>').option('--report <file>').option('--single')
+  program
+    .requiredOption('--sourcePath <file>')
+    .requiredOption('--language <language>')
+    .option('--dumpAST')
+    .option('--dumpAllAST')
+    .option('--compileCommands <file>')
+    .option('--buildProfile <file>')
+    .option('--workerCount <number>')
+    .option('--astBackend <backend>')
+    .option('--nativeExtractor <mode>')
+    .option('--nativeExtractorPath <file>')
+    .option('--cAstBackend <backend>')
+    .option('--cCompileCommands <file>')
+    .option('--cCompileEntry <id>')
+    .option('--report <file>')
+    .option('--single')
+  let native: NativeExtractorSession | undefined
+  let pool: CompilerPool | undefined
   try {
     program.parse(args, { from: 'user' })
     const opts = program.opts()
-    if (!['tree-sitter', 'clang'].includes(opts.cAstBackend)) throw new Error('Unknown --cAstBackend')
-    if (!['c', 'cpp'].includes(opts.language)) throw new Error('--language must be c or cpp')
+    const unified = opts.language === 'c-cpp'
+    const backend = opts.astBackend ?? opts.cAstBackend ?? (unified ? 'clang' : 'tree-sitter')
+    if (!['tree-sitter', 'clang'].includes(backend)) throw new Error('Unknown --cAstBackend or --astBackend')
+    if (!unified && !['c', 'cpp'].includes(opts.language)) throw new Error('--language must be c-cpp, c or cpp')
+    if (opts.compileCommands && opts.cCompileCommands) throw new Error('Specify only one compilation database')
+    if (opts.cAstBackend && opts.astBackend) throw new Error('Specify only one AST backend')
+    if (backend !== 'clang' && (opts.nativeExtractorPath || (opts.nativeExtractor && opts.nativeExtractor !== 'off')))
+      throw new Error('Native extraction requires --astBackend clang')
+    const workers = compilerWorkers(opts.workerCount ?? (unified ? undefined : '1'))
     const source = fs.realpathSync(path.resolve(opts.sourcePath))
     if (!!opts.dumpAST === !!opts.dumpAllAST) throw new Error('Choose exactly one of --dumpAST or --dumpAllAST')
+    const sourceIsDirectory = fs.statSync(source).isDirectory()
     if (!opts.dumpAllAST && !fs.statSync(source).isFile()) throw new Error('--sourcePath must identify one source file')
-    const database = fs.realpathSync(path.resolve(opts.cCompileCommands))
+    if (!opts.compileCommands && !opts.cCompileCommands) throw new Error('Expected --compileCommands <file>')
+    const database = fs.realpathSync(path.resolve(opts.compileCommands || opts.cCompileCommands))
     const entries = await readCompilationDatabase(database)
-    const dependencyCache = new DependencyDigestCache()
-    const versions = new CompilerVersionCache()
-    if (opts.dumpAllAST) {
-      if (!opts.report) throw new Error('--dumpAllAST requires --report <new-directory>')
-      if (opts.cCompileEntry) throw new Error('--cCompileEntry is only available with --dumpAST')
-      const output = path.resolve(opts.report)
-      const sourceIsDirectory = fs.statSync(source).isDirectory()
-      const selected = [...new Map(entries.filter(entry => {
-        if (!fs.existsSync(entry.sourceFile)) return false
-        const file = fs.realpathSync(entry.sourceFile)
-        const relative = path.relative(source, file)
-        const inScope = sourceIsDirectory ? relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative) : file === source
-        return inScope && resolveLanguage(entry) === opts.language
-      }).map(entry => [entry.entryId, entry])).values()]
-      if (!selected.length) throw new Error('No matching compilation entries')
-      fs.mkdirSync(output)
-      const results: any[] = []
-      const writeManifest = () => {
-        const temporary = path.join(output, 'manifest.json.tmp')
-        fs.writeFileSync(temporary, JSON.stringify({
-          compilationDatabase: database, sourcePath: source, language: opts.language, astBackend: opts.cAstBackend,
-          coverage: 'compilation_database_entries', total: selected.length, completed: results.length, results,
-        }, null, 2))
-        fs.renameSync(temporary, path.join(output, 'manifest.json'))
-      }
-      writeManifest()
-      for (const entry of selected) {
-        const filename = entry.entryId + '.json'
-        const started = Date.now()
-        let result
-        try {
-          const summary = await dumpEntry(entry, database, opts.cAstBackend, dependencyCache, versions, path.join(output, filename))
-          result = { output: filename, exitCode: 0, ...summary }
-        } catch (error: any) {
-          console.error(`Compiler AST export failed: ${error.message}`)
-          result = { output: null, exitCode: 2, status: 'failed' }
-        }
-        results.push({ entryId: entry.entryId, sourceFile: entry.sourceFile, ...result, milliseconds: Date.now() - started })
-        writeManifest()
-      }
-      process.exitCode = results.some(result => result.exitCode !== 0) ? 2 : 0
+    const profile = opts.buildProfile ? JSON.parse(fs.readFileSync(path.resolve(opts.buildProfile), 'utf8')) : undefined
+    const contexts = profile ? selectBuildContexts(entries, profile) : entries
+    const matches = contexts.filter((entry) => {
+      if (!fs.existsSync(entry.sourceFile)) return false
+      const file = fs.realpathSync(entry.sourceFile)
+      const relative = path.relative(source, file)
+      return sourceIsDirectory
+        ? relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
+        : file === source
+    })
+    const distinct = [...new Map(matches.map((entry) => [entry.entryId, entry])).values()]
+    const selected = distinct.filter((entry) =>
+      opts.dumpAllAST
+        ? unified || resolveLanguage(entry) === opts.language
+        : !opts.cCompileEntry || opts.cCompileEntry === entry.entryId
+    )
+    if (!opts.dumpAllAST && selected.length !== 1)
+      throw new Error(
+        `Expected exactly one matching compile command; found ${selected.length}. Use --cCompileEntry with an entry ID. Available IDs: ${distinct.map((e) => e.entryId).join(', ') || '(none)'}`
+      )
+    if (!selected.length) throw new Error('No matching compilation entries')
+    if (!unified && resolveLanguage(selected[0]) !== opts.language)
+      throw new Error(`Compile command language does not match --language ${opts.language}`)
+    // A shared entry has identical flags and environment in all link domains.
+    // Dump it once. Different macro configurations always have different IDs.
+    const chosen = profile
+      ? (selected as BuildContext[])
+      : selectBuildContexts(selected, {
+          version: 1,
+          profileId: 'single-ast-export',
+          units: selected.map((entry) => ({ entryId: entry.entryId, domainId: 'single-ast-export' })),
+        })
+    if (backend === 'clang' && (unified || opts.nativeExtractor || opts.nativeExtractorPath))
+      native = compilerSession(opts.nativeExtractor, opts.nativeExtractorPath)
+    const session: DumpSession = {
+      database,
+      backend,
+      native,
+      dependencyCache: new DependencyDigestCache(),
+      versions: new CompilerVersionCache(),
+    }
+    if (!opts.dumpAllAST) {
+      await dumpEntry(chosen[0], session, opts.report && path.resolve(opts.report))
+      process.exitCode = 0
       return
     }
-    const matches = entries.filter((entry) => fs.existsSync(entry.sourceFile) && fs.realpathSync(entry.sourceFile) === source)
-    const distinct = [...new Map(matches.map((entry) => [entry.entryId, entry])).values()]
-    const chosen = opts.cCompileEntry ? distinct.filter((entry) => entry.entryId === opts.cCompileEntry) : distinct
-    if (chosen.length !== 1) throw new Error(`Expected exactly one matching compile command; found ${chosen.length}. Use --cCompileEntry with an entry ID. Available IDs: ${distinct.map((e) => e.entryId).join(', ') || '(none)'}`)
-    const entry = chosen[0]
-    if (resolveLanguage(entry) !== opts.language) throw new Error(`Compile command language does not match --language ${opts.language}`)
-    await dumpEntry(entry, database, opts.cAstBackend, dependencyCache, versions, opts.report && path.resolve(opts.report))
-    process.exitCode = 0
+    if (!opts.report) throw new Error('--dumpAllAST requires --report <new-directory>')
+    if (opts.cCompileEntry) throw new Error('--cCompileEntry is only available with --dumpAST')
+    const output = path.resolve(opts.report)
+    fs.mkdirSync(output)
+    const results: any[] = []
+    const writeManifest = () => {
+      const temporary = path.join(output, 'manifest.json.tmp')
+      const completed = results.filter(Boolean)
+      fs.writeFileSync(
+        temporary,
+        JSON.stringify(
+          {
+            compilationDatabase: database,
+            sourcePath: source,
+            language: opts.language,
+            astBackend: backend,
+            coverage: profile ? 'build_profile_entries' : 'compilation_database_entries',
+            profileId: profile?.profileId,
+            total: chosen.length,
+            completed: completed.length,
+            results: completed,
+          },
+          null,
+          2
+        )
+      )
+      fs.renameSync(temporary, path.join(output, 'manifest.json'))
+    }
+    writeManifest()
+    pool = CompilerPool.create(native, workers, chosen.length)
+    await parallelMap(chosen, workers, async (entry, index) => {
+      const filename = entry.entryId + '.json'
+      const started = Date.now()
+      let result
+      try {
+        const destination = path.join(output, filename)
+        const summary = pool
+          ? await pool.dump(entry, database, destination)
+          : await dumpEntry(entry, session, destination)
+        result = { output: filename, exitCode: 0, ...summary }
+      } catch (error: any) {
+        console.error(`Compiler AST export failed: ${error.message}`)
+        result = { output: null, exitCode: 2, status: 'failed', error: error.message }
+      }
+      results[index] = {
+        entryId: entry.entryId,
+        sourceFile: entry.sourceFile,
+        language: entry.language,
+        ...result,
+        milliseconds: Date.now() - started,
+      }
+      writeManifest()
+    })
+    process.exitCode = results.some((result) => result.exitCode !== 0) ? 2 : 0
   } catch (error: any) {
     if (error.code === 'commander.helpDisplayed') { process.exitCode = 0; return }
     console.error(`Compiler AST export failed: ${error.message}`)
     process.exitCode = 2
+  } finally {
+    await pool?.close()
+    await native?.close()
   }
 }

@@ -1,4 +1,4 @@
-const CDefaultTaintChecker = require('../c/c-default-taint-checker')
+const CDefaultTaintChecker = require('./c/c-default-taint-checker')
 const Config = require('../../../config')
 const EntryPoint = require('../../../engine/analyzer/common/entrypoint/entrypoint')
 const Constant = require('../../../util/constant')

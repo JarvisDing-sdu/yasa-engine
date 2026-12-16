@@ -1753,6 +1753,11 @@ class Analyzer extends BaseAnalyzer {
   processSwitchStatement(scope: ScopeType, node: SwitchStatement, state: State): VoidValueType {
     // cases: [ SwitchCase ]
     const test = this.processInstruction(scope, node.discriminant, state)
+    return this.processSwitchBranches(scope, node, state, test)
+  }
+
+  /** The discriminant may have side effects. Evaluate it once before dispatch. */
+  protected processSwitchBranches(scope: ScopeType, node: SwitchStatement, state: State, test: any): VoidValueType {
     if (test && test.type === 'Literal') {
       const testValue = (test as any as Literal).value
       for (const caseClause of node.cases) {
@@ -3597,6 +3602,10 @@ class Analyzer extends BaseAnalyzer {
     return { aborted: true, peakHeapMb: deltaInfo.peakMb, deltaHeapMb: deltaInfo.deltaMb }
   }
 
+  /** A full-graph traversal discards a root's return value. Language
+   * analyzers may prove that its execution cannot call or write anything. */
+  protected isReadOnlyGraphLeaf?(definition: any): boolean
+
   /**
    * process function calls; handle function unions
    * @param node: AST function call node
@@ -3619,15 +3628,15 @@ class Analyzer extends BaseAnalyzer {
     if (Config.miniSaveContextEnvironment) {
       return new CallExprValue(scope.qid, fclos, argvalues, node, node?.loc, fclos)
     }
-    if (
-      Config.makeAllCG &&
-      state.callstack?.length > 0 &&
-      this.ainfo?.callgraph?.nodes
-    ) {
-      const definition = fclos?.ast.fdef
+    if (Config.makeAllCG && this.ainfo?.callgraph?.nodes) {
+      const definition = fclos?.ast?.fdef
+      // A nested call may consume even a pure leaf's return value. Preserve
+      // the normal callee semantics there. Both shortcuts use the same checker.
       if (
         definition?.type === 'FunctionDefinition' &&
-        graphHasFunctionDefinition(this.ainfo.callgraph.nodes, definition, this.astManager)
+        (state.callstack?.length > 0
+          ? graphHasFunctionDefinition(this.ainfo.callgraph.nodes, definition, this.astManager)
+          : node === definition && !fclos.runtime?.execute && this.isReadOnlyGraphLeaf?.(definition))
       ) {
         this.checkerManager.checkAtFunctionCallBefore(this, scope, node, state, {
           callInfo,
@@ -4744,6 +4753,11 @@ class Analyzer extends BaseAnalyzer {
     return SourceLine.addSrcLineInfo(callTraced, callbackNode, callbackNode.loc.sourcefile, 'ARG PASS: ', fname, provenance)
   }
 
+  /** Language-specific proofs may admit a finite direct recursive call. */
+  protected allowRecursiveCall(_definition: any, _call: any, _depth: number): boolean {
+    return false
+  }
+
   executeFdeclOrExecute(
     fclos: any,
     state: State,
@@ -4761,13 +4775,9 @@ class Analyzer extends BaseAnalyzer {
     const savedInRange = this.inRange
     this.inRange = false
 
-    // avoid infinite loops,the re-entry should only less than 3
-    if (
-      fdecl &&
-      state.callstack.reduce((previousValue: any, currentValue: any) => {
-        return currentValue.ast.fdef === fdecl ? previousValue + 1 : previousValue
-      }, 0) > 0
-    ) {
+    const depth = fdecl && state.callstack.reduce((count: number, current: any) =>
+      current.ast.fdef === fdecl ? count + 1 : count, 0)
+    if (depth > 0 && !this.allowRecursiveCall(fdecl, node, depth)) {
       this.inRange = savedInRange
       return new CallExprValue(scope.qid, fclos, argvalues, node, node?.loc, fclos)
     }

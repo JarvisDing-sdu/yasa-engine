@@ -54,8 +54,10 @@ struct Collector {
   // unavailable.
   llvm::DenseMap<const Decl *, std::optional<Bytes>> bodies;
 
-  explicit Collector(ASTContext &ctx)
-      : ctx(ctx), sm(ctx.getSourceManager()), names(ctx) {}
+  llvm::StringRef prefixFile;
+  bool graph;
+  Collector(ASTContext &ctx, llvm::StringRef prefix, bool graph)
+      : ctx(ctx), sm(ctx.getSourceManager()), names(ctx), prefixFile(prefix), graph(graph) {}
 
   template <class F> void AddChild(F run) { AddChild("", run); }
   template <class F> void AddChild(llvm::StringRef label, F run) {
@@ -90,8 +92,10 @@ struct Collector {
       return {};
     // JSON offsets are raw file offsets. The contract receives a preprocessed
     // .i/.ii as the main physical file; #line affects only presumed locations.
-    if (!sm.isWrittenInMainFile(spelling))
-      return {};
+    if (!sm.isWrittenInMainFile(spelling)) {
+      auto file = sm.getFileEntryRefForID(sm.getFileID(spelling));
+      if (prefixFile.empty() || !file || file->getName() != prefixFile) return {};
+    }
     return sm.getFileOffset(spelling);
   }
 
@@ -186,6 +190,10 @@ struct Collector {
   void unsupportedNode(llvm::StringRef kind, SourceLocation location,
                        const CXXConstructExpr *construct = nullptr,
                        bool expression = false) {
+    // The Clang UAST converter reports project coverage itself. Only system
+    // initializers outside the selected bodies need the supplementary rows.
+    const bool global = expression && globalInit();
+    if (graph && !global) return;
     auto pos = offset(location);
     if (!pos)
       return;
@@ -194,7 +202,7 @@ struct Collector {
       row["type"] =
           QualType::getAsString(construct->getType().getSplitDesugaredType(),
                                 ctx.getPrintingPolicy());
-    if (expression && globalInit())
+    if (global)
       row["globalInitializer"] = true;
     unsupported.push_back(std::move(row));
   }
@@ -206,6 +214,10 @@ struct Collector {
         bodies[parent] = bytes(s->getSourceRange());
     }
     if (const auto *ref = dyn_cast<DeclRefExpr>(s)) {
+      // Keep references used by the link index and library-body selection.
+      // A parameter is never an external symbol. Its AST node (including
+      // the declaration ID used for callback registration) stays intact.
+      if (graph && isa<ParmVarDecl>(ref->getDecl())) return;
       if (const auto span = bytes(ref->getSourceRange())) {
         auto *target = ref->getDecl();
         references.push_back(Object{{"offset", span->first},
@@ -262,6 +274,7 @@ struct Collector {
     if (d->getKind() != Decl::Function && d->getKind() != Decl::Var &&
         d->getKind() != Decl::ParmVar)
       return;
+    if (graph && d->getKind() == Decl::ParmVar) return;
     auto pos = offset(d->getLocation());
     auto span = bytes(d->getSourceRange());
     if (!pos || !span)
@@ -278,6 +291,10 @@ struct Collector {
         continue;
       switch (f.decl->getKind()) {
       case Decl::Function:
+      case Decl::CXXMethod:
+      case Decl::CXXConstructor:
+      case Decl::CXXDestructor:
+      case Decl::CXXConversion:
         owner = cast<FunctionDecl>(f.decl);
         break;
       case Decl::FunctionTemplate:
@@ -301,6 +318,10 @@ struct Collector {
         break;
       }
     }
+    // Mirror indexUnitSymbols: automatic local variables do not participate
+    // in cross-unit binding. Static locals and their owners must be retained.
+    if (graph && owner && d->getKind() == Decl::Var &&
+        cast<VarDecl>(d)->getStorageClass() != SC_Static) return;
     if (d->getKind() == Decl::ParmVar && !owner)
       return;
     if (d->getKind() == Decl::Function && !symbol.empty() &&
@@ -421,9 +442,11 @@ public:
 };
 } // namespace
 
-ExtractionMetadata collectMetadata(clang::ASTContext &ctx) {
-  Collector collector(ctx);
-  Walker(collector).Visit(ctx.getTranslationUnitDecl());
+ExtractionMetadata collectMetadata(clang::ASTContext &ctx, llvm::StringRef prefixFile, bool graph) {
+  Collector collector(ctx, prefixFile, graph);
+  Walker walker(collector);
+  walker.setDeserialize(!prefixFile.empty());
+  walker.Visit(ctx.getTranslationUnitDecl());
   return collector.result();
 }
 } // namespace yasa

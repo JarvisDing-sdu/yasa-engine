@@ -1,0 +1,758 @@
+[
+  {
+    "category": "表达式与赋值",
+    "pairs": [
+      {
+        "id": "assignment-overwrite",
+        "positive": "completeness/expression/assign_direct_001_T",
+        "negative": "completeness/expression/overwrite_008_F",
+        "contrast": "赋值后直接读取，或先用常量覆盖"
+      },
+      {
+        "id": "assignment-chain",
+        "positive": "completeness/expression/assign_chain_002_T",
+        "negative": "completeness/expression/assign_chain_002_F",
+        "contrast": "连续赋值后读取左值，比较读取前是否被重新赋值"
+      },
+      {
+        "id": "pointer-cast",
+        "positive": "completeness/expression/cast_004_T",
+        "negative": "completeness/expression/cast_004_F",
+        "contrast": "经 void 指针转换后读取原变量或常量指针"
+      },
+      {
+        "id": "comma-order",
+        "positive": "completeness/expression/comma_005_T",
+        "negative": "completeness/expression/comma_005_F",
+        "contrast": "逗号表达式返回最后一个操作数，交换输入与初始值的顺序"
+      },
+      {
+        "id": "ternary-choice",
+        "positive": "completeness/expression/conditional_003_T",
+        "negative": "completeness/expression/conditional_003_F",
+        "contrast": "三目表达式有一支可选输入，或两支都返回常量"
+      },
+      {
+        "id": "literal-value",
+        "positive": "completeness/expression/constant_007_T",
+        "negative": "completeness/expression/constant_007_F",
+        "contrast": "已读取输入，分别传递该变量和字符串常量"
+      },
+      {
+        "id": "pointer-offset",
+        "positive": "completeness/expression/pointer_arith_006_T",
+        "negative": "completeness/expression/pointer_arith_006_F",
+        "contrast": "使用相同偏移，基址取输入或固定字符数组"
+      },
+      {
+        "id": "unevaluated-type",
+        "positive": "completeness/expression/sizeof_009_T",
+        "negative": "completeness/expression/sizeof_009_F",
+        "contrast": "比较指针值与仅依赖其类型的 sizeof 表达式"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "函数与调用上下文",
+    "pairs": [
+      {
+        "id": "return-value",
+        "positive": "accuracy/context_sensitive/return_value_002_T",
+        "negative": "accuracy/context_sensitive/return_const_003_F",
+        "contrast": "同样传入输入值，函数返回实参或常量"
+      },
+      {
+        "id": "multiple-calls",
+        "positive": "accuracy/context_sensitive/multi_invoke_005_T",
+        "negative": "accuracy/context_sensitive/multi_invoke_004_F",
+        "contrast": "同一函数调用两次，输入在第二次或第一次，始终读取第二次的结果"
+      },
+      {
+        "id": "callback-parameter",
+        "positive": "accuracy/context_sensitive/callback_008_T",
+        "negative": "accuracy/context_sensitive/callback_008_F",
+        "contrast": "回调被调用时转发原形参，或传入常量"
+      },
+      {
+        "id": "forward-declaration",
+        "positive": "accuracy/context_sensitive/forward_decl_009_T",
+        "negative": "accuracy/context_sensitive/forward_decl_009_F",
+        "contrast": "先声明后定义，函数体读取参数或常量"
+      },
+      {
+        "id": "indirect-argument",
+        "positive": "accuracy/context_sensitive/function_pointer_007_T",
+        "negative": "accuracy/context_sensitive/function_pointer_007_F",
+        "contrast": "函数指针调用保持相同，目标函数读取实参或常量"
+      },
+      {
+        "id": "global-store",
+        "positive": "accuracy/context_sensitive/global_var_011_T",
+        "negative": "accuracy/context_sensitive/global_var_011_F",
+        "contrast": "跨函数写入全局量后直接读取，或先重新赋值"
+      },
+      {
+        "id": "nested-forwarding",
+        "positive": "accuracy/context_sensitive/nested_call_006_T",
+        "negative": "accuracy/context_sensitive/nested_call_006_F",
+        "contrast": "中间层向下转发实参或常量"
+      },
+      {
+        "id": "argument-read",
+        "positive": "accuracy/context_sensitive/param_pass_001_T",
+        "negative": "accuracy/context_sensitive/param_pass_001_F",
+        "contrast": "形参直接读取，或先在函数内重新赋值"
+      },
+      {
+        "id": "recursive-argument",
+        "positive": "accuracy/context_sensitive/recursion_010_T",
+        "negative": "accuracy/context_sensitive/recursion_010_F",
+        "contrast": "固定递归三层，比较递归步转发原实参和常量"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "数组元素",
+    "pairs": [
+      {
+        "id": "array-index",
+        "positive": "accuracy/field_sensitive/array/array_elem_001_T",
+        "negative": "accuracy/field_sensitive/array/array_elem_002_F",
+        "contrast": "写入下标 0，读取同一下标或独立赋值的下标 1"
+      },
+      {
+        "id": "array-initializer",
+        "positive": "accuracy/field_sensitive/array/array_init_003_T",
+        "negative": "accuracy/field_sensitive/array/array_init_004_F",
+        "contrast": "初始化列表相同，分别取下标 0 和 1"
+      },
+      {
+        "id": "array-row",
+        "positive": "accuracy/field_sensitive/array/array_2d_005_T",
+        "negative": "accuracy/field_sensitive/array/array_2d_005_F",
+        "contrast": "二维数组列号相同，分别读取写入行和独立赋值的另一行"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "结构体字段与联合体",
+    "pairs": [
+      {
+        "id": "struct-field",
+        "positive": "accuracy/field_sensitive/struct/field_001_T",
+        "negative": "accuracy/field_sensitive/struct/field_002_F",
+        "contrast": "写入 data，分别读 data 和独立赋值的 safe 字段"
+      },
+      {
+        "id": "designated-initializer",
+        "positive": "accuracy/field_sensitive/struct/designated_005_T",
+        "negative": "accuracy/field_sensitive/struct/designated_006_F",
+        "contrast": "指定初始化相同，读取不同字段"
+      },
+      {
+        "id": "arrow-field",
+        "positive": "accuracy/field_sensitive/struct/arrow_003_T",
+        "negative": "accuracy/field_sensitive/struct/arrow_003_F",
+        "contrast": "通过结构体指针读取写入字段或独立字段"
+      },
+      {
+        "id": "arrow-owner",
+        "positive": "accuracy/field_sensitive/struct/arrow_alias_004_T",
+        "negative": "accuracy/field_sensitive/struct/arrow_alias_004_F",
+        "contrast": "通过指针写字段，比较它指向读取对象或独立对象"
+      },
+      {
+        "id": "nested-field",
+        "positive": "accuracy/field_sensitive/struct/nested_007_T",
+        "negative": "accuracy/field_sensitive/struct/nested_007_F",
+        "contrast": "嵌套字段写入后，分别读取该字段和外层独立字段"
+      },
+      {
+        "id": "struct-param-object",
+        "positive": "accuracy/field_sensitive/struct/struct_param_009_T",
+        "negative": "accuracy/field_sensitive/struct/struct_param_009_F",
+        "contrast": "被调函数读取同一字段，传入原对象或另一对象地址"
+      },
+      {
+        "id": "typedef-owner",
+        "positive": "accuracy/field_sensitive/struct/typedef_008_T",
+        "negative": "accuracy/field_sensitive/struct/typedef_008_F",
+        "contrast": "相同 typedef 类型，读取写入对象或独立实例的同名成员"
+      },
+      {
+        "id": "union-storage",
+        "positive": "accuracy/field_sensitive/struct/union_010_T",
+        "negative": "accuracy/field_sensitive/struct/union_010_F",
+        "contrast": "联合体同类型成员共用存储，比较读取前是否重新写入"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "结构体复制与传参",
+    "pairs": [
+      {
+        "id": "copy-initializer",
+        "positive": "c_semantics/aggregate/struct_copy_value_T",
+        "negative": "c_semantics/aggregate/struct_copy_no_alias_F",
+        "contrast": "初始化副本之前或之后写入原结构体，读取副本"
+      },
+      {
+        "id": "copy-assignment",
+        "positive": "c_semantics/aggregate/struct_assign_copy_T",
+        "negative": "c_semantics/aggregate/struct_assign_copy_F",
+        "contrast": "赋值复制之前或之后写入原结构体，读取副本"
+      },
+      {
+        "id": "copy-nested",
+        "positive": "c_semantics/aggregate/struct_nested_copy_T",
+        "negative": "c_semantics/aggregate/struct_nested_copy_F",
+        "contrast": "复制嵌套结构体前后改变内部字段，读取副本内部字段"
+      },
+      {
+        "id": "copy-array",
+        "positive": "c_semantics/aggregate/struct_array_member_copy_T",
+        "negative": "c_semantics/aggregate/struct_array_member_copy_F",
+        "contrast": "复制含数组的结构体前后改变元素，读取副本中的同一元素"
+      },
+      {
+        "id": "pointer-vs-value",
+        "positive": "c_semantics/aggregate/struct_pointer_parameter_writes_T",
+        "negative": "c_semantics/aggregate/struct_by_value_parameter_F",
+        "contrast": "函数内部修改字段，比较传入地址和传入副本对调用方的影响"
+      },
+      {
+        "id": "struct-value-read",
+        "positive": "c_semantics/aggregate/struct_by_value_parameter_reads_T",
+        "negative": "c_semantics/aggregate/struct_by_value_parameter_reads_F",
+        "contrast": "按值传参后读取传入字段或局部副本改写后的字段"
+      },
+      {
+        "id": "copy-pointee",
+        "positive": "c_semantics/aggregate/struct_pointer_member_shares_pointee_T",
+        "negative": "c_semantics/aggregate/struct_pointer_member_shares_pointee_F",
+        "contrast": "结构体复制后指针共享原缓冲区，或副本改指独立缓冲区"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "指针与别名",
+    "pairs": [
+      {
+        "id": "out-parameter",
+        "positive": "completeness/pointer/out_param_004_T",
+        "negative": "completeness/pointer/out_param_005_F",
+        "contrast": "输出形参写回输入值或固定值"
+      },
+      {
+        "id": "current-pointer",
+        "positive": "c_semantics/pointer/deref_reads_current_value_T",
+        "negative": "c_semantics/pointer/deref_reads_current_value_F",
+        "contrast": "取地址后重新赋值，比较最终解引用读取的值"
+      },
+      {
+        "id": "rebind-target",
+        "positive": "c_semantics/pointer/indirection_rebound_other_T",
+        "negative": "c_semantics/pointer/indirection_rebound_other_F",
+        "contrast": "重绑指针后写入，分别读取新目标和原目标"
+      },
+      {
+        "id": "field-alias",
+        "positive": "c_semantics/pointer/pointer_to_field_T",
+        "negative": "c_semantics/pointer/pointer_to_field_F",
+        "contrast": "通过字段地址写入，分别读取同一字段和兄弟字段"
+      },
+      {
+        "id": "double-target",
+        "positive": "c_semantics/pointer/double_indirection_T",
+        "negative": "c_semantics/pointer/double_indirection_F",
+        "contrast": "两次解引用写入，检查末端指针指向原变量还是独立变量"
+      },
+      {
+        "id": "out-target",
+        "positive": "c_semantics/pointer/double_out_parameter_T",
+        "negative": "c_semantics/pointer/double_out_parameter_F",
+        "contrast": "多级指针经形参写回，分别传入目标地址和另一个地址"
+      },
+      {
+        "id": "triple-target",
+        "positive": "c_semantics/pointer/triple_indirection_T",
+        "negative": "c_semantics/pointer/triple_indirection_F",
+        "contrast": "三次解引用写入，修改指针链的最后一个目标"
+      },
+      {
+        "id": "address-target",
+        "positive": "completeness/pointer/address_of_001_T",
+        "negative": "completeness/pointer/address_of_001_F",
+        "contrast": "解引用时指针指向输入变量或另一个局部变量"
+      },
+      {
+        "id": "pointer-replacement",
+        "positive": "completeness/pointer/pointer_copy_002_T",
+        "negative": "completeness/pointer/pointer_copy_002_F",
+        "contrast": "复制指针后比较是否改写副本"
+      },
+      {
+        "id": "two-pointers",
+        "positive": "completeness/pointer/two_pointers_006_T",
+        "negative": "completeness/pointer/two_pointers_006_F",
+        "contrast": "写指针和读指针分别指向同一变量或两个变量"
+      },
+      {
+        "id": "write-address",
+        "positive": "completeness/pointer/write_through_003_T",
+        "negative": "completeness/pointer/write_through_003_F",
+        "contrast": "经指针写入，分别指向最终读取的变量或其他变量"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "分支与循环",
+    "pairs": [
+      {
+        "id": "if-reachable",
+        "positive": "accuracy/flow_sensitive/if_001_T",
+        "negative": "accuracy/flow_sensitive/dead_branch_009_F",
+        "contrast": "分支条件可能成立或恒为假，分支内执行相同的读取"
+      },
+      {
+        "id": "return-order",
+        "positive": "accuracy/flow_sensitive/after_return_010_T",
+        "negative": "accuracy/flow_sensitive/after_return_010_F",
+        "contrast": "读取点位于 return 之前或之后"
+      },
+      {
+        "id": "do-body",
+        "positive": "accuracy/flow_sensitive/do_while_005_T",
+        "negative": "accuracy/flow_sensitive/do_while_005_F",
+        "contrast": "do 循环第一次读取之前是否重新赋值"
+      },
+      {
+        "id": "zero-condition",
+        "positive": "accuracy/flow_sensitive/do_while_once_012_T",
+        "negative": "accuracy/flow_sensitive/do_while_once_012_F",
+        "contrast": "常假条件分别放在循环尾和循环头，决定赋值是否执行一次"
+      },
+      {
+        "id": "for-bound",
+        "positive": "accuracy/flow_sensitive/for_004_T",
+        "negative": "accuracy/flow_sensitive/for_004_F",
+        "contrast": "相同 for 循环体执行三次或零次"
+      },
+      {
+        "id": "goto-condition",
+        "positive": "accuracy/flow_sensitive/goto_007_T",
+        "negative": "accuracy/flow_sensitive/goto_007_F",
+        "contrast": "条件跳转有路径可达，或条件恒假"
+      },
+      {
+        "id": "if-assignment",
+        "positive": "accuracy/flow_sensitive/if_else_002_T",
+        "negative": "accuracy/flow_sensitive/if_else_002_F",
+        "contrast": "输入赋值所在的分支可能执行，或条件恒假"
+      },
+      {
+        "id": "break-writing-order",
+        "positive": "accuracy/flow_sensitive/loop_break_011_T",
+        "negative": "accuracy/flow_sensitive/loop_break_011_F",
+        "contrast": "退出循环前交换两次赋值的先后顺序"
+      },
+      {
+        "id": "carried-value",
+        "positive": "accuracy/flow_sensitive/loop_carried_008_T",
+        "negative": "accuracy/flow_sensitive/loop_carried_008_F",
+        "contrast": "后一轮才读取上一轮写入的值，循环两次或一次"
+      },
+      {
+        "id": "switch-target",
+        "positive": "accuracy/flow_sensitive/switch_006_T",
+        "negative": "accuracy/flow_sensitive/switch_006_F",
+        "contrast": "switch 分支可由参数选中，或常量只选中 default"
+      },
+      {
+        "id": "while-entry",
+        "positive": "accuracy/flow_sensitive/while_003_T",
+        "negative": "accuracy/flow_sensitive/while_003_F",
+        "contrast": "while 循环可能进入，或入口条件恒假"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "跳转、返回与短路",
+    "pairs": [
+      {
+        "id": "return-path",
+        "positive": "c_semantics/control/conditional_return_T",
+        "negative": "c_semantics/control/both_branches_return_F",
+        "contrast": "只有一条分支提前返回，或两条分支都返回"
+      },
+      {
+        "id": "early-return",
+        "positive": "c_semantics/control/early_return_branch_effect_T",
+        "negative": "c_semantics/control/early_return_branch_effect_F",
+        "contrast": "输入赋值是否位于会提前返回的分支内"
+      },
+      {
+        "id": "constant-fold",
+        "positive": "c_semantics/control/live_if_folded_T",
+        "negative": "c_semantics/control/dead_if_folded_F",
+        "contrast": "折叠后的条件分别为真和假"
+      },
+      {
+        "id": "guard-write",
+        "positive": "c_semantics/control/guard_condition_side_effect_T",
+        "negative": "c_semantics/control/guard_condition_side_effect_F",
+        "contrast": "条件表达式内赋值，比较未提前返回的路径上保留的值"
+      },
+      {
+        "id": "short-circuit-and",
+        "positive": "c_semantics/control/short_circuit_and_live_T",
+        "negative": "c_semantics/control/short_circuit_and_F",
+        "contrast": "逻辑与左操作数为真或假，决定右侧赋值是否发生"
+      },
+      {
+        "id": "break-position",
+        "positive": "c_semantics/control/break_skips_rest_T",
+        "negative": "c_semantics/control/break_skips_rest_F",
+        "contrast": "循环内的赋值位于 break 前或后"
+      },
+      {
+        "id": "continue-position",
+        "positive": "c_semantics/control/continue_skips_rest_T",
+        "negative": "c_semantics/control/continue_skips_rest_F",
+        "contrast": "循环内的赋值位于 continue 前或后"
+      },
+      {
+        "id": "goto-reassignment",
+        "positive": "c_semantics/control/goto_bypasses_sanitizing_assignment_T",
+        "negative": "c_semantics/control/goto_bypasses_sanitizing_assignment_F",
+        "contrast": "跳到重新赋值之后或之前"
+      },
+      {
+        "id": "goto-join",
+        "positive": "c_semantics/control/goto_conditional_paths_T",
+        "negative": "c_semantics/control/goto_conditional_paths_F",
+        "contrast": "两条跳转路径中是否有一条绕过常量赋值"
+      },
+      {
+        "id": "goto-exit",
+        "positive": "c_semantics/control/goto_out_of_block_T",
+        "negative": "c_semantics/control/goto_out_of_block_F",
+        "contrast": "离开内层代码块时跳过或执行外层赋值"
+      },
+      {
+        "id": "goto-intermediate",
+        "positive": "c_semantics/control/goto_skips_intermediate_label_T",
+        "negative": "c_semantics/control/goto_skips_intermediate_label_F",
+        "contrast": "跳转直接进入中间标签或越过它"
+      },
+      {
+        "id": "goto-cleanup",
+        "positive": "c_semantics/control/goto_unconditional_clean_T",
+        "negative": "c_semantics/control/goto_unconditional_clean_F",
+        "contrast": "无条件跳转到常量赋值后或赋值处"
+      },
+      {
+        "id": "block-return",
+        "positive": "c_semantics/control/nested_return_T",
+        "negative": "c_semantics/control/nested_return_F",
+        "contrast": "内层代码块能正常结束，或直接从函数返回"
+      },
+      {
+        "id": "short-circuit-or",
+        "positive": "c_semantics/control/short_circuit_or_T",
+        "negative": "c_semantics/control/short_circuit_or_F",
+        "contrast": "逻辑或的左操作数决定是否执行右侧赋值"
+      },
+      {
+        "id": "short-circuit-condition",
+        "positive": "c_semantics/control/short_circuit_unknown_T",
+        "negative": "c_semantics/control/short_circuit_unknown_F",
+        "contrast": "逻辑与的左侧取参数或恒假，比较右侧赋值是否可达"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "跨文件与链接",
+    "pairs": [
+      {
+        "id": "static-inline",
+        "positive": "c_semantics/linkage/header_static_name_collision_T",
+        "negative": "c_semantics/linkage/header_static_name_collision_F",
+        "contrast": "调用点分别包含不同头文件，检查同名静态内联函数的归属"
+      },
+      {
+        "id": "static-scope",
+        "positive": "c_semantics/linkage/static_name_isolated_T",
+        "negative": "c_semantics/linkage/static_name_isolated_F",
+        "contrast": "两个文件存在同名静态函数，主文件中的函数分别返回输入和常量"
+      },
+      {
+        "id": "cross-file-parameter",
+        "positive": "completeness/cross_file/cross_file_call_001_T",
+        "negative": "completeness/cross_file/cross_file_call_001_F",
+        "contrast": "跨文件传递实参，接收方读取参数或先覆盖它"
+      },
+      {
+        "id": "cross-file-return",
+        "positive": "completeness/cross_file/cross_file_return_003_T",
+        "negative": "completeness/cross_file/cross_file_return_003_F",
+        "contrast": "跨文件读取返回值，返回输入或独立常量"
+      },
+      {
+        "id": "extern-storage",
+        "positive": "completeness/cross_file/extern_global_004_T",
+        "negative": "completeness/cross_file/extern_global_004_F",
+        "contrast": "读取跨文件共享变量前是否重新赋值"
+      },
+      {
+        "id": "header-inline",
+        "positive": "completeness/cross_file/header_inline_002_T",
+        "negative": "completeness/cross_file/header_inline_002_F",
+        "contrast": "头文件内联函数直接使用参数，或先改写参数"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "宏与条件编译",
+    "pairs": [
+      {
+        "id": "platform-branch",
+        "positive": "c_semantics/preprocessor/macro_platform_branch_T",
+        "negative": "c_semantics/preprocessor/macro_platform_branch_F",
+        "contrast": "相同平台配置下，交换预处理分支中的输入和常量"
+      },
+      {
+        "id": "macro-redefine",
+        "positive": "c_semantics/preprocessor/macro_redefine_to_tainted_T",
+        "negative": "c_semantics/preprocessor/macro_redefine_to_safe_F",
+        "contrast": "取消与重定义后，最后一次定义分别返回输入和常量"
+      },
+      {
+        "id": "header-macro",
+        "positive": "c_semantics/preprocessor/header_macro_T",
+        "negative": "c_semantics/preprocessor/header_macro_safe_F",
+        "contrast": "头文件中的同名宏分别展开成输入和常量"
+      },
+      {
+        "id": "conditional-definition",
+        "positive": "c_semantics/preprocessor/conditional_duplicate_function_T",
+        "negative": "c_semantics/preprocessor/conditional_duplicate_function_F",
+        "contrast": "同一编译配置下交换两个函数定义所在的条件分支"
+      },
+      {
+        "id": "platform-definition",
+        "positive": "c_semantics/preprocessor/conditional_duplicate_platform_T",
+        "negative": "c_semantics/preprocessor/conditional_duplicate_platform_F",
+        "contrast": "同一平台下交换两个同名函数定义所在的条件分支"
+      },
+      {
+        "id": "header-override",
+        "positive": "c_semantics/preprocessor/header_macro_redefined_after_include_T",
+        "negative": "c_semantics/preprocessor/header_macro_redefined_after_include_F",
+        "contrast": "包含头文件后重新定义宏或保留原定义"
+      },
+      {
+        "id": "definition-order",
+        "positive": "c_semantics/preprocessor/macro_defined_after_use_T",
+        "negative": "c_semantics/preprocessor/macro_defined_after_use_F",
+        "contrast": "函数式宏定义在调用后或调用前"
+      },
+      {
+        "id": "variadic-comma",
+        "positive": "c_semantics/preprocessor/macro_gnu_comma_paste_T",
+        "negative": "c_semantics/preprocessor/macro_gnu_comma_paste_F",
+        "contrast": "空可变参数展开时，宏传递实参或常量"
+      },
+      {
+        "id": "variadic-named",
+        "positive": "c_semantics/preprocessor/macro_gnu_named_variadic_T",
+        "negative": "c_semantics/preprocessor/macro_gnu_named_variadic_F",
+        "contrast": "具名可变参数展开时，第二个替换值来自输入或常量"
+      },
+      {
+        "id": "nested-else",
+        "positive": "c_semantics/preprocessor/macro_nested_conditional_else_T",
+        "negative": "c_semantics/preprocessor/macro_nested_conditional_else_F",
+        "contrast": "外层 else 生效，其中的普通函数返回输入或常量"
+      },
+      {
+        "id": "nested-guard",
+        "positive": "c_semantics/preprocessor/macro_nested_conditional_ifndef_T",
+        "negative": "c_semantics/preprocessor/macro_nested_conditional_ifndef_F",
+        "contrast": "未定义 USE_SAFE 时进入同一函数，分别读取输入和常量"
+      },
+      {
+        "id": "object-redefined",
+        "positive": "c_semantics/preprocessor/macro_object_redefine_T",
+        "negative": "c_semantics/preprocessor/macro_object_redefine_F",
+        "contrast": "对象宏被重新定义后取输入或常量"
+      },
+      {
+        "id": "macro-unshadow",
+        "positive": "c_semantics/preprocessor/macro_undef_restores_function_T",
+        "negative": "c_semantics/preprocessor/macro_undef_restores_function_F",
+        "contrast": "函数调用前取消或保留同名宏"
+      },
+      {
+        "id": "feature-selection",
+        "positive": "c_semantics/preprocessor/macro_unknown_feature_T",
+        "negative": "c_semantics/preprocessor/macro_unknown_feature_F",
+        "contrast": "两题均定义 FEATURE，比较两种相反的编译条件"
+      },
+      {
+        "id": "conditional-case",
+        "positive": "completeness/preprocessor/case_in_ifdef_005_T",
+        "negative": "completeness/preprocessor/case_in_ifdef_005_F",
+        "contrast": "同一宏配置下，比较 switch 内的 case 是否被编译"
+      },
+      {
+        "id": "include-guard",
+        "positive": "completeness/preprocessor/header_guard_003_T",
+        "negative": "completeness/preprocessor/header_guard_003_F",
+        "contrast": "头文件保护范围内，读取输入或固定值"
+      },
+      {
+        "id": "conditional-else",
+        "positive": "completeness/preprocessor/if_else_002_T",
+        "negative": "completeness/preprocessor/if_else_002_F",
+        "contrast": "USE_A 未定义，交换条件编译选中的赋值"
+      },
+      {
+        "id": "feature-enabled",
+        "positive": "completeness/preprocessor/ifdef_001_T",
+        "negative": "completeness/preprocessor/ifdef_001_F",
+        "contrast": "同一启用的条件块内分别读取输入和常量"
+      },
+      {
+        "id": "macro-return",
+        "positive": "completeness/preprocessor/macro_alias_004_T",
+        "negative": "completeness/preprocessor/macro_alias_004_F",
+        "contrast": "同名无参宏展开为函数调用或字符串常量"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "标准库数据传递",
+    "pairs": [
+      {
+        "id": "buffer-copy",
+        "positive": "completeness/libc_propagation/strcpy_001_T",
+        "negative": "completeness/libc_propagation/strcpy_safe_010_F",
+        "contrast": "同一复制操作分别使用输入和常量，读取目标缓冲区"
+      },
+      {
+        "id": "buffer-format",
+        "positive": "completeness/libc_propagation/snprintf_004_T",
+        "negative": "completeness/libc_propagation/snprintf_safe_005_F",
+        "contrast": "同一格式串下，替换参数分别为输入和常量"
+      },
+      {
+        "id": "fill-extent",
+        "positive": "c_semantics/libc/memset_partial_keeps_taint_T",
+        "negative": "c_semantics/libc/memset_overwrite_clears_taint_F",
+        "contrast": "写入输入后只覆盖前两个字节，或覆盖整个缓冲区"
+      },
+      {
+        "id": "copy-extent",
+        "positive": "c_semantics/libc/memcpy_partial_keeps_taint_T",
+        "negative": "c_semantics/libc/memcpy_partial_keeps_taint_F",
+        "contrast": "已写入输入，分别用常量覆盖开头两字节或整块数组"
+      },
+      {
+        "id": "format-argument",
+        "positive": "c_semantics/libc/snprintf_ignores_extra_argument_T",
+        "negative": "c_semantics/libc/snprintf_ignores_extra_argument_F",
+        "contrast": "相同实参被格式占位符使用，或因为没有占位符而被忽略"
+      },
+      {
+        "id": "format-literal",
+        "positive": "c_semantics/libc/snprintf_percent_literal_T",
+        "negative": "c_semantics/libc/snprintf_percent_literal_F",
+        "contrast": "格式中的 %% 仅输出百分号，增加 %s 后才使用参数"
+      },
+      {
+        "id": "format-second",
+        "positive": "c_semantics/libc/snprintf_second_argument_T",
+        "negative": "c_semantics/libc/snprintf_second_argument_F",
+        "contrast": "格式串有两个或一个占位符，比较第二个实参是否生效"
+      },
+      {
+        "id": "format-width",
+        "positive": "c_semantics/libc/snprintf_star_width_T",
+        "negative": "c_semantics/libc/snprintf_star_width_F",
+        "contrast": "星号宽度占用一个参数，比较文本参数是否取自输入"
+      },
+      {
+        "id": "append-content",
+        "positive": "c_semantics/libc/strcat_after_clean_T",
+        "negative": "c_semantics/libc/strcat_after_clean_F",
+        "contrast": "已有固定前缀，追加输入或固定后缀"
+      },
+      {
+        "id": "overwrite-string",
+        "positive": "c_semantics/libc/strcpy_overwrite_clears_taint_T",
+        "negative": "c_semantics/libc/strcpy_overwrite_clears_taint_F",
+        "contrast": "字符串覆盖时保留输入内容或改写成常量"
+      },
+      {
+        "id": "copy-length",
+        "positive": "c_semantics/libc/zero_length_memcpy_T",
+        "negative": "c_semantics/libc/zero_length_memcpy_F",
+        "contrast": "同一初始缓冲区，复制完整短标记或零字节"
+      },
+      {
+        "id": "copy-source",
+        "positive": "completeness/libc_propagation/memcpy_006_T",
+        "negative": "completeness/libc_propagation/memcpy_006_F",
+        "contrast": "复制相同字节数，源为输入或定长常量数组"
+      },
+      {
+        "id": "out-buffer",
+        "positive": "completeness/libc_propagation/out_buffer_param_011_T",
+        "negative": "completeness/libc_propagation/out_buffer_param_011_F",
+        "contrast": "辅助函数写入原数组或另一数组，最终读取原数组"
+      },
+      {
+        "id": "format-value",
+        "positive": "completeness/libc_propagation/sprintf_003_T",
+        "negative": "completeness/libc_propagation/sprintf_003_F",
+        "contrast": "同一格式模板，替换值分别为输入和常量"
+      },
+      {
+        "id": "scan-output",
+        "positive": "completeness/libc_propagation/sscanf_008_T",
+        "negative": "completeness/libc_propagation/sscanf_008_F",
+        "contrast": "格式读取后观察写入的数组或独立数组"
+      },
+      {
+        "id": "append-target",
+        "positive": "completeness/libc_propagation/strcat_002_T",
+        "negative": "completeness/libc_propagation/strcat_002_F",
+        "contrast": "追加操作写入最终读取的数组或另一数组"
+      },
+      {
+        "id": "dup-source",
+        "positive": "completeness/libc_propagation/strdup_009_T",
+        "negative": "completeness/libc_propagation/strdup_009_F",
+        "contrast": "复制输入字符串或固定字符串"
+      },
+      {
+        "id": "bounded-copy-source",
+        "positive": "completeness/libc_propagation/strncpy_007_T",
+        "negative": "completeness/libc_propagation/strncpy_007_F",
+        "contrast": "相同截断上限下复制输入或固定字符串"
+      }
+    ],
+    "unpaired": []
+  }
+]

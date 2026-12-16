@@ -124,9 +124,10 @@ const defaultFilter = (nd: any, prop: string, from: any): boolean => {
  * 遍历 AST 节点树，为每个节点添加 parent 指针和 sourcefile 信息
  * @param sourceunit 根 AST 节点
  */
-function adjustASTNode(sourceunit: any): any[] {
-  const visited = new Set()
-  visited.add(sourceunit)
+function adjustASTNode(sourceunit: any, jsonTree = false): any[] {
+  // Only freshly parsed JSON is guaranteed to be alias- and cycle-free.
+  // The parent links we install below are the sole new back edges.
+  const visited = jsonTree ? undefined : new Set([sourceunit])
   const worklist = [sourceunit]
   // 使用索引访问元素，避免 shift() 的 O(n) 开销
   let index = 0
@@ -137,7 +138,7 @@ function adjustASTNode(sourceunit: any): any[] {
     // 直接使用 for...in 遍历属性，避免 Object.keys() 创建数组的开销
     for (const prop in node) {
       // 跳过原型链上的属性
-      if (!Object.prototype.hasOwnProperty.call(node, prop)) continue
+      if ((jsonTree && prop === 'parent') || !Object.prototype.hasOwnProperty.call(node, prop)) continue
 
       const subNode = node[prop]
       // 跳过 null、undefined、非对象类型
@@ -146,7 +147,7 @@ function adjustASTNode(sourceunit: any): any[] {
       if (subNode.type) {
         const nodeType = subNode.type
         // 使用 visited Set 避免重复处理已访问的节点
-        if (!visited.has(subNode)) {
+        if (!visited?.has(subNode)) {
           if (nodeType === 'FunctionDefinition') {
             subNode.name = getFunctionDisplayName(subNode, node)
           } else if (nodeType === 'ClassDefinition') {
@@ -163,13 +164,13 @@ function adjustASTNode(sourceunit: any): any[] {
             subNode.loc.sourcefile = sourcefile
           }
           worklist.push(subNode)
-          visited.add(subNode)
+          visited?.add(subNode)
         }
       } else if (Array.isArray(subNode)) {
         const arrLen = subNode.length
         for (let i = 0; i < arrLen; i++) {
           const sn = subNode[i]
-          if (sn?.type && !visited.has(sn)) {
+          if (sn?.type && !visited?.has(sn)) {
             if (sn.type === 'FunctionDefinition') {
               sn.name = getFunctionDisplayName(sn, node)
             } else if (sn.type === 'ClassDefinition') {
@@ -186,7 +187,7 @@ function adjustASTNode(sourceunit: any): any[] {
               sn.loc.sourcefile = sourcefile
             }
             worklist.push(sn)
-            visited.add(sn)
+            visited?.add(sn)
           }
         }
       }
@@ -214,6 +215,19 @@ function annotateAST(node: any, options?: AnnotateOptions): any[] {
     if (options.skipSourcefile) skipSourcefile = true
   }
   return adjustASTNode(node)
+}
+
+/**
+ * Restore parent pointers after the compiler worker's private JSON handoff.
+ * Parse here so callers cannot opt an existing, possibly shared AST into
+ * the acyclic path.
+ */
+function readGraphAst(json: string, file: string): any {
+  const ast = JSON.parse(json)
+  sourcefile = file
+  skipSourcefile = false
+  adjustASTNode(ast, true)
+  return ast
 }
 
 function isLineColumn(position: any): boolean {
@@ -288,6 +302,15 @@ function addNodeHash(
       // even when hashes are assigned before an AST manager exists.
       if (obj.type === 'FunctionDefinition' && obj._meta.languageLinkage === 'C++' && obj._meta.clang?.mangledName)
         hashParts.push(obj._meta.clang.mangledName)
+
+      // A class template and all its instantiations can occupy the same range.
+      // Use the qualified specialization, never Clang's process-local pointer.
+      if (
+        obj.type === 'ClassDefinition' &&
+        obj._meta.clang?.kind === 'ClassTemplateSpecializationDecl' &&
+        obj._meta.qualifiedName
+      )
+        hashParts.push(obj._meta.qualifiedName)
 
       const baseNodehash = md5(hashParts.join('_'))
       let nodehash = baseNodehash
@@ -1202,6 +1225,7 @@ module.exports = {
   prettyPrint,
   prettyPrintAST,
   annotateAST,
+  readGraphAst,
   getFunctionDisplayName,
   isPlainSourceLocation,
   addNodeHash,

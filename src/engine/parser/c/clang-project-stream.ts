@@ -145,10 +145,25 @@ export function openClangProjectDriver(compiler: string, plugin: string, env: No
 }
 
 function spawnClangProjectDriver(executable: string, command: string, env: NodeJS.ProcessEnv): ClangProjectDriver {
+  const channel = openClangChannel(executable, command, env)
+  function request(args: string[], directory: string): NativeClangRead {
+    const receive = channel.send(args, directory)
+    return (visit) => receive((stream) => readClangProjectStream(stream, visit))
+  }
+  return {
+    request,
+    compile: (args, directory, visit) => request(args, directory)(visit),
+    fork: () => spawnClangProjectDriver(executable, command, env),
+    close: channel.close,
+  }
+}
+
+/** One in-flight translation unit per process. A NUL terminates its stdout response. */
+export function openClangChannel(executable: string, command: string, env: NodeJS.ProcessEnv, flags: string[] = []) {
   // The native driver can delegate an unusual command to the original compiler. Keep
   // both in one process group so cancellation also reaps a blocked compiler.
   const grouped = process.platform !== 'win32'
-  const child = spawn(executable, [], { env, detached: grouped, stdio: ['pipe', 'pipe', 'pipe'] })
+  const child = spawn(executable, flags, { env, detached: grouped, stdio: ['pipe', 'pipe', 'pipe'] })
   let diagnostics = ''
   child.stderr.setEncoding('utf8').on('data', (part: string) => { diagnostics = (diagnostics + part).slice(-16384) })
   // The exit promise always settles, including an error before the first request.
@@ -169,7 +184,7 @@ function spawnClangProjectDriver(executable: string, command: string, env: NodeJ
     } else child.kill()
   }
   let active = false
-  function request(args: string[], directory: string): NativeClangRead {
+  function send(args: string[], directory: string) {
     if (active) throw new Error('Clang driver already has an active translation unit')
     active = true
     diagnostics = ''
@@ -177,7 +192,7 @@ function spawnClangProjectDriver(executable: string, command: string, env: NodeJ
     // Sending now lets Clang parse while the parent consumes an earlier TU. The OS
     // pipe bounds the amount of unread output; consume each driver in request order.
     const sent = new Promise<Error | null | undefined>(resolve => child.stdin.write(message, resolve))
-    return async (visit: ProjectVisit) => {
+    return async <T>(consume: (stream: AsyncIterable<Buffer>) => Promise<T>) => {
       let bytes = 0
       async function* unitOutput() {
         for (;;) {
@@ -195,8 +210,8 @@ function spawnClangProjectDriver(executable: string, command: string, env: NodeJ
       try {
         const writeError = await sent
         if (writeError) throw writeError
-        const result = await readClangProjectStream(unitOutput(), visit)
-        return { bytes, result }
+        const result = await consume(unitOutput())
+        return { bytes, result, diagnostics }
       } catch (error) {
         stop()
         await closed
@@ -207,9 +222,7 @@ function spawnClangProjectDriver(executable: string, command: string, env: NodeJ
     }
   }
   return {
-    request,
-    compile: (args, directory, visit) => request(args, directory)(visit),
-    fork: () => spawnClangProjectDriver(executable, command, env),
+    send,
     async close(abort: boolean) {
       if (abort) stop()
       else child.stdin.end()

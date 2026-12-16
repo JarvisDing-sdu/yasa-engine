@@ -56,8 +56,8 @@ const analyzerLoaders = new Map<string, () => any>([
   ['GoAnalyzer', () => require('../engine/analyzer/golang/common/go-analyzer')],
   ['PythonAnalyzer', () => require('../engine/analyzer/python/common/python-analyzer')],
   ['PhpAnalyzer', () => require('../engine/analyzer/php/common/php-analyzer')],
-  ['CAnalyzer', () => require('../engine/analyzer/c/common/c-analyzer')],
-  ['CppAnalyzer', () => require('../engine/analyzer/cpp/common/cpp-analyzer')],
+  ['CAnalyzer', () => require('../engine/analyzer/c-family/c/c-analyzer')],
+  ['CppAnalyzer', () => require('../engine/analyzer/c-family/cpp/cpp-analyzer')],
   ['CFamilyAnalyzer', () => require('../engine/analyzer/c-family/c-family-analyzer')],
 ])
 
@@ -142,7 +142,7 @@ function isDataflowDbMode(mode: string): mode is DataflowDbMode {
  * @param {any} printf - Print function for output (optional)
  * @returns {Promise<any>} Analyzer results or undefined
  */
-async function execute(dir: any, args: any[] = [], printf?: any) {
+async function execute(dir: any, args: any[] = [], printf?: any, publicCLI = false) {
   let selectedLanguage: string | undefined
   for (let index = 0; index < args.length && args[index] !== '--'; index++) {
     if (args[index] === '--language') selectedLanguage = args[++index]
@@ -153,9 +153,32 @@ async function execute(dir: any, args: any[] = [], printf?: any) {
   const optionEnd = args.indexOf('--')
   const optionArgs = optionEnd < 0 ? args : args.slice(0, optionEnd)
   if ((optionArgs.includes('--dumpAST') || optionArgs.includes('--dumpAllAST')) &&
-      optionArgs.some((arg: unknown) => typeof arg === 'string' && (arg === '--cCompileCommands' || arg.startsWith('--cCompileCommands=')))) {
+    (selectedLanguage === 'c-cpp' ||
+      optionArgs.some(
+        (arg: unknown) =>
+          typeof arg === 'string' && (arg === '--cCompileCommands' || arg.startsWith('--cCompileCommands='))
+      ))
+  ) {
     const { runCompilerDumpCLI } = require('./compiler-dump')
     return runCompilerDumpCLI(args)
+  }
+  if (publicCLI && (selectedLanguage === 'c' || selectedLanguage === 'cpp')) {
+    const requestsGraph =
+      optionArgs.includes('--dumpAllCG') ||
+      optionArgs.includes('--callgraphOnly') ||
+      optionArgs.some((arg, i) => {
+        let ids: unknown
+        if (arg === '--checkerIds') ids = optionArgs[i + 1]
+        else if (typeof arg === 'string' && arg.startsWith('--checkerIds=')) ids = arg.slice(13)
+        return typeof ids === 'string' && ids.split(',').includes('callgraph')
+      })
+    if (requestsGraph) {
+      console.error(
+        'Use --language c-cpp --compileCommands <file> --buildProfile <file> --callgraphOnly --dumpAllCG for C/C++ project call graphs.'
+      )
+      process.exitCode = 2
+      return
+    }
   }
   if (selectedLanguage === 'c-cpp') {
     const { runCfamilyCLI } = require('./c-family-runner')

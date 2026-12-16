@@ -36,7 +36,7 @@ interface NamespaceSession {
 }
 
 const sessions = new WeakMap<object, NamespaceSession>()
-let activeObserver: MergeBindingObserver | undefined
+let activeWatch: Watch | undefined
 
 function sessionFor(scope: any): NamespaceSession | undefined {
   return sessions.get(scope) ?? (scope?.isCModule ? sessions.get(scope.parent) : undefined)
@@ -45,7 +45,10 @@ function sessionFor(scope: any): NamespaceSession | undefined {
 // An inventory follows data, closures (including any active call frame), and
 // lexical parents. If this costs more than the ordinary traversal can amortize,
 // use the existing dense merge for the remainder of this pass.
-const maxInventoryVisits = 32768
+// A global table of scalar constants (e.g. image lookups) can contain
+// tens of thousands of leaves. Counting it once is cheaper than walking
+// every leaf on every branch. Keep a finite ceiling for pathological graphs.
+const maxInventoryVisits = 131072
 const maxInventories = 512
 const unitSymbolTable = Unit.prototype.getSymbolTable
 const unitASTManager = Unit.prototype.getASTManager
@@ -135,7 +138,7 @@ function observeValue(watch: Watch, value: any): void {
 function startWatch(table: any): Watch {
   // A reentrant pass can share Units with its caller. Their mutation hooks
   // accept one observer, so the older pass must use dense joins from here.
-  activeObserver?.invalidate()
+  activeWatch?.observer.invalidate()
   const watch: Watch = {
     table,
     ast: getGlobalASTManager(),
@@ -184,7 +187,7 @@ function startWatch(table: any): Watch {
       },
       invalidate() {
         this.active = false
-        if (activeObserver === this) activeObserver = undefined
+        if (activeWatch?.observer === this) activeWatch = undefined
         watch.incoming.clear()
         watch.pending.clear()
         watch.stale.clear()
@@ -198,7 +201,7 @@ function startWatch(table: any): Watch {
       },
     },
   }
-  activeObserver = watch.observer
+  activeWatch = watch
   watch.unsubscribe = table.observeBindingChanges((uuid: string | null) => {
     if (!uuid) watch.observer.invalidate()
     else if (watch.bindingKinds.has(uuid)) watch.changed.add(uuid)
@@ -240,6 +243,59 @@ function hasPending(watch: Watch, visited?: Set<any>, root?: object): boolean {
     if (!keys.size) watch.pending.delete(members)
   }
   return false
+}
+
+/**
+ * A write to one global can force a dense join of every sibling. Lookup
+ * tables of literals have no branches, parents or callbacks to visit. Only
+ * skip their redundant re-registration while every slot still resolves to
+ * its original observed primitive. A changed UUID, identity or raw-map
+ * exposure forces the ordinary walk. The enclosing scope still joins.
+ */
+export function canSkipLiteralFields(
+  members: ValueRefMap,
+  snapshot: object | undefined,
+  visited: Set<object>
+): boolean {
+  const watch = activeWatch
+  if (
+    !watch ||
+    !snapshot ||
+    watch.rebuild ||
+    !watch.owners.has(members) ||
+    watch.stale.has(members) ||
+    watch.table !== getGlobalSymbolTable() ||
+    watch.ast !== getGlobalASTManager() ||
+    !watch.table.canObserveStableBindings() ||
+    watch.ast?.bindingIdentityRevision() !== watch.astRevision ||
+    !Config.makeAllCG ||
+    !isAuditFastOff()
+  )
+    return false
+  const records = new Set<object>()
+  const stable = members.hasStableLiteralFields(watch.table, watch.seen, (record) => {
+    if (visited.has(record)) return true
+    if (record.vtype !== 'object' || !(record instanceof EntityValue)) return false
+    if (
+      !watch.owners.has(record.members) ||
+      watch.stale.has(record.members) ||
+      !record.members.hasStandardPrototype() ||
+      !record.members.hasStableLiteralFields(watch.table, watch.seen)
+    )
+      return false
+    records.add(record)
+    // Object construction can leave a lexical parent distinct from the final
+    // array. Match the ordinary walk up to the first branch-bearing scope.
+    let parent = record.parent
+    while (parent && !visited.has(parent) && !records.has(parent)) {
+      if (parent._hasBVTFields) return false
+      records.add(parent)
+      parent = parent.parent
+    }
+    return true
+  })
+  if (stable) for (const record of records) visited.add(record)
+  return stable
 }
 
 export function canSkipGlobalJoin(global: any, visited: Set<any>): boolean {

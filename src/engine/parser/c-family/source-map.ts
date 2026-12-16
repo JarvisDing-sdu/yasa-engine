@@ -31,6 +31,31 @@ function decodeMarkerFilename(encoded: string): string {
   return Buffer.concat(chunks).toString('utf8')
 }
 
+// Clang -E quotes UTF-8 filename bytes as octal escapes. Recent Clang
+// frontends reject those escapes when rereading the filename in a linemarker.
+export function normalizeMarkerPaths(raw: string): string {
+  if (!/\\[23][0-7]{2}/.test(raw)) return raw
+  // Skip literals and comments: a multiline raw string may itself contain a
+  // line that looks exactly like a compiler directive.
+  const tokens =
+    /^#[ \t]+\d+[ \t]+"((?:\\.|[^"\\\n])*)"|R"([^\s()\\"]{0,16})\([\s\S]*?\)\2"|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'|\/\*[\s\S]*?\*\/|\/\/[^\n]*/gm
+  return raw.replace(tokens, (marker, filename?: string) => {
+    if (filename === undefined) return marker
+    const decoded = filename.replace(/\\\\|(?:\\[23][0-7]{2})+/g, (encoded) => {
+      if (encoded === '\\\\') return encoded
+      const bytes = Buffer.from(
+        encoded
+          .split('\\')
+          .slice(1)
+          .map((octal) => parseInt(octal, 8))
+      )
+      const utf8 = bytes.toString('utf8')
+      return Buffer.from(utf8).equals(bytes) ? utf8 : encoded
+    })
+    return marker.slice(0, marker.length - filename.length - 1) + decoded + '"'
+  })
+}
+
 export function decodeLineMarkers(raw: string, cwd: string): { text: string; sourceMap: SourceSegment[] } {
   const lines = raw.split('\n')
   const sourceMap: SourceSegment[] = []

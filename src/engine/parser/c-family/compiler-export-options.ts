@@ -16,7 +16,8 @@ export function safeArguments(args: string[]): string[] {
         /^-f(?:no-)?(?:fast-math|math-errno|merge-all-constants|vectorize|slp-vectorize|visibility-inlines-hidden|strict-aliasing|unwind-tables|semantic-interposition|exceptions|cxx-exceptions|rtti)$/.test(arg) ||
         /^-f(?:no-)?(?:color-diagnostics|diagnostics-show-option)$/.test(arg) ||
         /^-f(?:file|macro|debug)-prefix-map=[^=\r\n]+=[^\r\n]*$/.test(arg) ||
-        /^-m(?:32|64)$/.test(arg) || /^-m(?:no-)?(?:sse2?|ssse3|sse3|sse4\.[12]|popcnt|aes|pclmul|rtm|waitpkg|avx2?)$/.test(arg) ||
+      /^-m(?:32|64)$/.test(arg) ||
+      /^-m(?:no-)?(?:sse2?|ssse3|sse3|sse4\.[12]|popcnt|aes|pclmul|rtm|waitpkg|avx2?|fma)$/.test(arg) ||
         arg === '-mbranches-within-32B-boundaries' || arg === '-mrecip=none' ||
         arg === '-momit-leaf-frame-pointer' || arg === '-march=native' ||
         arg === '-Qunused-arguments' || arg === '-Wa,--noexecstack' ||

@@ -183,7 +183,7 @@ describe('branch termination and metadata', () => {
   })
 
   it('indexes source exits in nested C branches before interpreter state is attached', () => {
-    const { CTypeIndex } = require('../../src/engine/analyzer/c/common/c-types')
+    const { CTypeIndex } = require('../../src/engine/analyzer/c-family/c/c-types')
     const index = new CTypeIndex()
     const plain = { type: 'ScopedStatement', body: [] }
     const returns = { type: 'ReturnStatement' }
@@ -194,7 +194,7 @@ describe('branch termination and metadata', () => {
   })
 
   it('uses the C branch body to decide termination even when its scope snapshot contains a return', () => {
-    const CAnalyzer = require('../../src/engine/analyzer/c/common/c-analyzer')
+    const CAnalyzer = require('../../src/engine/analyzer/c-family/c/c-analyzer')
     const c = Object.create(CAnalyzer.prototype)
     const results = [{ before: { previous: { type: 'ReturnStatement' } } }]
     for (const returns of [false, true]) {
@@ -401,7 +401,7 @@ describe('BVT branch joins', () => {
 })
 
 describe('C call-graph namespace joins', () => {
-  const { beginCNamespaceJoins, canSkipGlobalJoin, endCNamespaceJoins } =
+  const { beginCNamespaceJoins, canSkipGlobalJoin, canSkipLiteralFields, endCNamespaceJoins } =
     require('../../src/engine/analyzer/common/global-branch-watch')
   const Config = require('../../src/config')
   const state = { brs: '', br_index: 0, pcond: [] }
@@ -432,6 +432,70 @@ describe('C call-graph namespace joins', () => {
     Config.makeAllCG = previousMode
   })
 
+  it('skips only unchanged literal slots, preserving branch writes and renamed values', () => {
+    const table = scope('table')
+    root.value.table = table
+    for (let i = 0; i < 256; i++) table.value[i] = literal(i)
+    const eligible = () => canSkipLiteralFields(table.members, table.members.prepareMergeSnapshot(table.members.mergeKeys()), new Set())
+    assert.strictEqual(eligible(), false)
+    assert.ok(canSkipGlobalJoin(root, new Set()))
+    assert.ok(eligible())
+    root.value.changed = new BVTValue('', 'changed', { L: literal(1), R: literal(2) })
+    join()
+    assert.deepStrictEqual(alternatives(root.value.changed), [1, 2])
+    assert.ok(eligible())
+    const last = table.value[255]
+    last.qid = 'renamed-in-scalar-table'
+    assert.strictEqual(eligible(), false)
+    join()
+    assert.strictEqual(table.value[255], last)
+    assert.strictEqual(Object.getOwnPropertyDescriptor(table.value, '255')!.value,
+      registry.getGlobalSymbolTable().calculateUUID(last))
+    table.value[65] = new BVTValue('', 'in-table', { L: literal(8), R: literal(9) })
+    assert.strictEqual(eligible(), false)
+    join()
+    assert.deepStrictEqual(alternatives(table.value[65]), [8, 9])
+  })
+
+  it('only skips flat records with visited parents and no nested branch writes', () => {
+    const { ObjectValue } = require('../../src/engine/util/value-util').ValueUtil
+    const table = scope('lookup')
+    table._hasBVTFields = true
+    root.value.lookup = table
+    for (let i = 0; i < 96; i++) {
+      const row = new ObjectValue('lookup', { sid: 'row' + i, parent: table })
+      row.value.a = literal(i)
+      row.value.b = literal(i + 1)
+      table.value[i] = row
+    }
+    assert.ok(canSkipGlobalJoin(root, new Set()))
+    const snapshot = table.members.prepareMergeSnapshot(table.members.mergeKeys())
+    assert.strictEqual(canSkipLiteralFields(table.members, snapshot, new Set()), false)
+    const visited = new Set([table])
+    assert.ok(canSkipLiteralFields(table.members, snapshot, visited))
+    assert.ok(visited.has(table.value[95]))
+    table.value[95].value.a = new BVTValue('', 'nested', { L: literal(8), R: literal(9) })
+    const fresh = new Set([table])
+    assert.strictEqual(canSkipLiteralFields(table.members, snapshot, fresh), false)
+    assert.strictEqual(fresh.size, 1)
+    join()
+    assert.deepStrictEqual(alternatives(table.value[95].value.a), [8, 9])
+  })
+
+  it('stops skipping a large literal table if a raw reference escapes', () => {
+    const table = scope('table')
+    for (let i = 0; i < 128; i++) table.value[i] = literal(i)
+    root.value.table = table
+    assert.ok(canSkipGlobalJoin(root, new Set()))
+    const snapshot = table.members.prepareMergeSnapshot(table.members.mergeKeys())
+    assert.ok(canSkipLiteralFields(table.members, snapshot, new Set()))
+    const ref = table.members._map.get('42')!
+    ref._direct = new BVTValue('', 'outside', { L: literal(5), R: literal(6) })
+    assert.strictEqual(canSkipLiteralFields(table.members, snapshot, new Set()), false)
+    join()
+    assert.deepStrictEqual(alternatives(table.value[42]), [5, 6])
+  })
+
   it('folds an indirectly installed callback tree in an already observed global object', () => {
     const box = scope('box')
     root.value.box = box
@@ -440,6 +504,36 @@ describe('C call-graph namespace joins', () => {
     box.value.callback = tree.uuid
     join()
     assert.deepStrictEqual(alternatives(box.value.callback), [1, 2])
+  })
+
+  it('observes privately cloned UUID slots and joins branch writes after copy-on-write', () => {
+    const box = scope('box')
+    box.value.unchanged = literal(7)
+    root.value.box = box
+    assert.ok(canSkipGlobalJoin(root, new Set()))
+    const clone = box.members._clone(() => registry.getGlobalSymbolTable())
+    clone.set('other', literal(3))
+    assert.ok(canSkipGlobalJoin(root, new Set()))
+    box.value.branch = new BVTValue('', 'new branch', { L: literal(1), R: literal(2) })
+    assert.strictEqual(canSkipGlobalJoin(root, new Set()), false)
+    join()
+    assert.deepStrictEqual(alternatives(box.value.branch), [1, 2])
+    assert.strictEqual(clone.get('branch'), null)
+    assert.strictEqual(box.value.other, undefined)
+  })
+
+  it('stops skipping joins when a detached sibling exposes a still-shared reference', () => {
+    const box = scope('box')
+    box.value.field = literal(1)
+    const clone = box.members._clone(() => registry.getGlobalSymbolTable())
+    clone.set('other', literal(2))
+    root.value.box = box
+    assert.ok(canSkipGlobalJoin(root, new Set()))
+    const ref = clone._map.get('field')!
+    ref._direct = new BVTValue('', 'external write', { L: literal(3), R: literal(4) })
+    assert.strictEqual(canSkipGlobalJoin(root, new Set()), false)
+    join()
+    assert.deepStrictEqual(alternatives(box.value.field), [3, 4])
   })
 
   it('keeps observing aliased fields across file scopes and the global scope', () => {

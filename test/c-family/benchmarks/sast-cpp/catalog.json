@@ -1,0 +1,212 @@
+[
+  {
+    "category": "引用绑定",
+    "pairs": [
+      {
+        "id": "reference",
+        "positive": "reference/reference_T",
+        "negative": "reference/reference_F",
+        "contrast": "引用绑定到哪个局部变量"
+      },
+      {
+        "id": "ref_return",
+        "positive": "ref_return/ref_return_T",
+        "negative": "ref_return/ref_return_F",
+        "contrast": "返回引用后写入，通过引用选择两个独立变量中的一个"
+      },
+      {
+        "id": "auto_ref",
+        "positive": "auto_ref/auto_ref_T",
+        "negative": "auto_ref/auto_ref_F",
+        "contrast": "auto 推导为引用或值，检查后续赋值是否写回原变量"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "Lambda 捕获",
+    "pairs": [
+      {
+        "id": "lambda",
+        "positive": "lambda/lambda_T",
+        "negative": "lambda/lambda_F",
+        "contrast": "改写变量后，读取的是捕获时的值还是被引用变量的当前值"
+      },
+      {
+        "id": "init_capture",
+        "positive": "init_capture/init_capture_T",
+        "negative": "init_capture/init_capture_F",
+        "contrast": "初始化捕获时选择输入变量或独立常量"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "函数模板",
+    "pairs": [
+      {
+        "id": "template",
+        "positive": "template/template_T",
+        "negative": "template/template_F",
+        "contrast": "同一个模板实例返回哪一个实参"
+      },
+      {
+        "id": "compile_branch",
+        "positive": "compile_branch/compile_branch_T",
+        "negative": "compile_branch/compile_branch_F",
+        "contrast": "if constexpr 在实例化时选择不同返回表达式"
+      },
+      {
+        "id": "specialization",
+        "positive": "specialization/specialization_T",
+        "negative": "specialization/specialization_F",
+        "contrast": "显式特化与主模板选择不同返回表达式"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "结构化绑定",
+    "pairs": [
+      {
+        "id": "binding",
+        "positive": "binding/binding_T",
+        "negative": "binding/binding_F",
+        "contrast": "解构后读取第一个或第二个成员"
+      },
+      {
+        "id": "binding_write",
+        "positive": "binding_write/binding_write_T",
+        "negative": "binding_write/binding_write_F",
+        "contrast": "通过结构化绑定写成员，比较引用绑定与副本绑定"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "名称与重载解析",
+    "pairs": [
+      {
+        "id": "namespace",
+        "positive": "namespace/namespace_T",
+        "negative": "namespace/namespace_F",
+        "contrast": "同名函数分属两个命名空间，限定名决定调用目标"
+      },
+      {
+        "id": "overload",
+        "positive": "overload/overload_T",
+        "negative": "overload/overload_F",
+        "contrast": "通过整数实参的类型选择不同重载"
+      },
+      {
+        "id": "default_arg",
+        "positive": "default_arg/default_arg_T",
+        "negative": "default_arg/default_arg_F",
+        "contrast": "调用时省略参数使用默认表达式，或显式传入常量"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "对象构造与复制",
+    "pairs": [
+      {
+        "id": "ctor",
+        "positive": "ctor/ctor_T",
+        "negative": "ctor/ctor_F",
+        "contrast": "构造函数初始化两个字段，比较读取的成员"
+      },
+      {
+        "id": "copy_ctor",
+        "positive": "copy_ctor/copy_ctor_T",
+        "negative": "copy_ctor/copy_ctor_F",
+        "contrast": "自定义复制构造函数保留原成员或改用常量初始化"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "成员与成员指针",
+    "pairs": [
+      {
+        "id": "member_data",
+        "positive": "member_data/member_data_T",
+        "negative": "member_data/member_data_F",
+        "contrast": "同一对象，通过成员指针选择两个字段之一"
+      },
+      {
+        "id": "member_fn",
+        "positive": "member_fn/member_fn_T",
+        "negative": "member_fn/member_fn_F",
+        "contrast": "通过成员函数指针选择返回成员或常量的方法"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "继承与虚函数",
+    "pairs": [
+      {
+        "id": "virtual",
+        "positive": "virtual/virtual_T",
+        "negative": "virtual/virtual_F",
+        "contrast": "通过同一基类引用调用，动态对象类型决定是否返回实参"
+      },
+      {
+        "id": "hidden_member",
+        "positive": "hidden_member/hidden_member_T",
+        "negative": "hidden_member/hidden_member_F",
+        "contrast": "子类隐藏基类同名成员，限定名决定读取哪个字段"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "运算符与隐式转换",
+    "pairs": [
+      {
+        "id": "functor",
+        "positive": "functor/functor_T",
+        "negative": "functor/functor_F",
+        "contrast": "调用函数对象，比较重载调用运算符返回的成员"
+      },
+      {
+        "id": "conversion",
+        "positive": "conversion/conversion_T",
+        "negative": "conversion/conversion_F",
+        "contrast": "传参时隐式调用转换运算符，返回成员值或常量"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "范围循环",
+    "pairs": [
+      {
+        "id": "range_loop",
+        "positive": "range_loop/range_loop_T",
+        "negative": "range_loop/range_loop_F",
+        "contrast": "范围循环按引用或按值遍历，检查对原数组的写回"
+      }
+    ],
+    "unpaired": []
+  },
+  {
+    "category": "异常与对象生命周期",
+    "pairs": [
+      {
+        "id": "catch_value",
+        "positive": "catch_value/catch_value_T",
+        "negative": "catch_value/catch_value_F",
+        "contrast": "捕获同一异常对象，读取输入字段或独立字段"
+      },
+      {
+        "id": "destructor",
+        "positive": "destructor/destructor_T",
+        "negative": "destructor/destructor_F",
+        "contrast": "离开局部作用域时析构写回，目标是读取变量或独立变量"
+      }
+    ],
+    "unpaired": []
+  }
+]

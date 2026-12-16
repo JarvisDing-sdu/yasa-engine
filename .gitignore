@@ -16,6 +16,7 @@ test/go/benchmarks
 test/python/benchmarks
 test/java/benchmarks
 test/php/benchmarks
+test/c-family/benchmarks/sast-c/case
 CNVD-*/
 TODO.md
 *.dot

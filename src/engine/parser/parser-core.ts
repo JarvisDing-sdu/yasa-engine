@@ -146,7 +146,7 @@ function hasValidNodeHash(ast: any, expectedSourcefile: string): boolean {
   return actualSourcefile === expectedSourcefile
 }
 
-type WorkerAstMode = 'serialize' | 'restore'
+type WorkerAstMode = 'serialize' | 'restore' | 'graph'
 
 /**
  * 遍历 AST 树，将已有 nodehash 的节点注册到 astManager（不重新计算 hash）
@@ -324,15 +324,47 @@ function processAst(
     } else {
       // Workers compute base hashes without a shared registry. A retry in the
       // main process must produce the same hashes even when locations collide.
-      addNodeHash(ast, undefined, workerMode === 'serialize' ? null : undefined)
+      addNodeHash(ast, undefined, workerMode === 'serialize' || workerMode === 'graph' ? null : undefined, {
+        skipPlainSourceLocations: workerMode === 'graph',
+      })
     }
   } catch (e) {
     handleException(e, `[processAst] addNodeHash 失败: ${fname}`, `[processAst] addNodeHash 失败: ${fname}`)
   }
 
-  if (workerMode === 'serialize') {
+  if (workerMode === 'serialize' || workerMode === 'graph') {
     if (annotatedNodes) {
-      for (const node of annotatedNodes) delete node.parent
+      for (const node of annotatedNodes) {
+        // A compiler graph unit has one generated source file. The receiving
+        // analyzer restores it while installing parent pointers. Original file
+        // locations for the public graph come from that unit's source map.
+        if (workerMode === 'graph' && node !== ast) {
+          // Rule entrypoint matching still needs the original and generated
+          // paths of function definitions before the reader restores locations.
+          const type = node.type
+          if (type !== 'FunctionDefinition') {
+            if (node.loc?.sourcefile === fname) node.loc.sourcefile = undefined
+            if (node._meta?.originalLocation) node._meta.originalLocation = undefined
+            if (node._meta?.originalColumnKnown === false) node._meta.originalColumnKnown = undefined
+          }
+          // Keep identities on declarations and typed member accesses. Other
+          // expressions already carry their UAST operator, node hash and all
+          // dedicated Clang semantics (including clangDeclarationId). The
+          // general-purpose dump retains the compiler record on every node.
+          if (
+            node._meta?.clang &&
+            type !== 'FunctionDefinition' &&
+            type !== 'ClassDefinition' &&
+            type !== 'VariableDeclaration' &&
+            type !== 'MemberAccess' &&
+            type !== 'AssignmentExpression' &&
+            !(type === 'Identifier' && node.parent?.type === 'MemberAccess')
+          )
+            node._meta.clang = undefined
+        }
+        if (workerMode === 'graph') node.parent = undefined
+        else delete node.parent
+      }
     } else {
       AstUtil.deleteParent(ast)
     }

@@ -9,7 +9,9 @@ import { readCompilationDatabase } from '../engine/parser/c-family/compilation-d
 import { selectBuildContexts } from '../engine/parser/c-family/build-selection'
 import type { CompilerPreparedUnit } from '../engine/parser/c-family/compiler-preprocess'
 import type { CompileEntry } from '../engine/parser/c-family/build-context'
-import { NativeExtractorSession, type NativeMode } from '../engine/parser/c-family/native-extractor'
+import { CompilerPool } from './c-family-compiler-pool'
+import { compilerSession, compilerWorkers, parallelMap } from './c-family-compiler'
+import type { NativeExtractorSession, NativeMode } from '../engine/parser/c-family/native-extractor'
 import { CompilerVersionCache } from '../engine/parser/c-family/compiler-version'
 import { DependencyDigestCache, preprocessUnit } from '../engine/parser/c-family/compiler-preprocess'
 import type { FamilyParsedUnit } from '../engine/parser/c-family/c-family-ast-builder'
@@ -40,7 +42,7 @@ export interface CFamilyRequest {
 interface CFamilyRunState {
   report: string
   manifest: any
-  save: () => void
+  save: (progress?: boolean) => void
   results: any[]
   graphs: any[]
   entryPointCount: number
@@ -67,36 +69,13 @@ function addTimingTotals(target: Record<string, number>, timings: object | undef
 }
 
 /**
- * Isolated compiler tasks never change the old global preprocessor configuration.
- * @param items Selected compilation contexts.
- * @param workers Maximum number of concurrent compiler tasks.
- * @param fn Isolated compiler task.
- * @returns {Promise<U[]>} Results in the original selection order.
- */
-async function parallelMap<T, U>(items: T[], workers: number, fn: (item: T) => Promise<U>): Promise<U[]> {
-  const results: U[] = new Array(items.length)
-  let next = 0
-  await Promise.all(
-    Array.from({ length: Math.min(workers, items.length) }, async () => {
-      for (;;) {
-        const index = next++
-        if (index >= items.length) return
-        // eslint-disable-next-line no-await-in-loop -- Each pool slot must finish its task before claiming another to enforce the worker limit.
-        results[index] = await fn(items[index])
-      }
-    })
-  )
-  return results
-}
-
-/**
  * Map generated node locations before recursively visiting their properties.
  * @param value Report object containing a generated location.
  * @param units Parsed units with compiler provenance.
  */
-function mapGeneratedLocation(value: any, units: ParsedUnitRecord[]): void {
+function mapGeneratedLocation(value: any, units: Map<string, ParsedUnitRecord>): void {
   if (!value.loc?.sourcefile || !value.loc.start?.line) return
-  const unit = units.find((u) => value.loc.sourcefile === u.moduleFile)
+  const unit = units.get(value.loc.sourcefile)
   if (!unit) return
   const start = mapOrigin(unit.prepared.sourceMap, value.loc.start.line)
   const end = mapOrigin(unit.prepared.sourceMap, value.loc.end?.line || value.loc.start.line)
@@ -115,10 +94,10 @@ function mapGeneratedLocation(value: any, units: ParsedUnitRecord[]): void {
  * @param physical SARIF physical location, when present.
  * @param units Parsed units with compiler provenance.
  */
-function mapPhysicalLocation(physical: any, units: ParsedUnitRecord[]): void {
+function mapPhysicalLocation(physical: any, units: Map<string, ParsedUnitRecord>): void {
   if (!physical?.artifactLocation?.uri || !physical.region?.startLine) return
   const { uri } = physical.artifactLocation
-  const unit = units.find((u) => uri.includes(path.basename(u.moduleFile)))
+  const unit = units.get(uri) ?? [...units.values()].find((u) => uri.includes(path.basename(u.moduleFile)))
   if (unit) {
     const start = mapOrigin(unit.prepared.sourceMap, physical.region.startLine)
     const end = mapOrigin(unit.prepared.sourceMap, physical.region.endLine || physical.region.startLine)
@@ -141,7 +120,7 @@ function mapPhysicalLocation(physical: any, units: ParsedUnitRecord[]): void {
  * @param names Runtime symbol keys and their display names.
  * @returns {any} Mapped report value.
  */
-function mapReport(value: any, units: ParsedUnitRecord[], names: Map<string, string>): any {
+function mapReport(value: any, units: Map<string, ParsedUnitRecord>, names: Map<string, string>): any {
   if (!value || typeof value !== 'object') return value
   if (Array.isArray(value)) return value.map((item) => mapReport(item, units, names))
   mapGeneratedLocation(value, units)
@@ -192,26 +171,43 @@ async function parseDomainUnits(
   index: DomainSymbolIndex,
   state: CFamilyRunState,
   backend: 'tree-sitter' | 'clang' = 'clang',
-  entrypoints?: RuleEntrypoint[]
+  entrypoints?: RuleEntrypoint[],
+  graphOnly = false,
+  pool?: CompilerPool
 ): Promise<ParsedUnitRecord[]> {
   const { manifest, save } = state
-  const parsed: ParsedUnitRecord[] = []
-  for (const unit of valid) {
-    // eslint-disable-next-line no-await-in-loop -- Preserve shared parser initialization and per-unit manifest checkpoints in selection order.
-    const parsedUnit = await parsePreparedUnit(unit, index.get(unit.context.unitId)!, backend)
-    if (parsedUnit.ast) {
-      const { ast, ...record } = parsedUnit
-      if (entrypoints) collectRuleEntrypoints(ast, entrypoints)
-      parsed.push(record)
+  const rows = await parallelMap(valid, pool ? valid.length : 1, async (unit) => {
+    const unitId = unit.context.unitId
+    const symbols = index.get(unitId)!
+    const localEntries: RuleEntrypoint[] = []
+    let record: ParsedUnitRecord
+    let ready: boolean
+    if (pool) {
+      const parsed = await pool.parse(unitId, symbols, !!entrypoints)
+      record = { ...parsed.parsed, prepared: unit }
+      ready = parsed.ready
+      localEntries.push(...parsed.entrypoints)
+    } else {
+      const { ast, ...parsed } = await parsePreparedUnit(unit, symbols, backend, graphOnly)
+      record = parsed
+      ready = !!ast
+      if (ready && entrypoints) collectRuleEntrypoints(ast, localEntries)
     }
-    const row = manifest.units.find((r: any) => r.unitId === unit.context.unitId)
-    if (parsedUnit.status === 'parsed') row.status = 'parsed'
-    else row.status = parsedUnit.status === 'partial' ? 'partial' : 'parse_failed'
-    row.diagnostics.push(...parsedUnit.diagnostics)
-    row.functionDeclarations = unit.metadata!.declarations.filter((d) => d.kind === 'FunctionDecl').length
-    save()
-  }
-  return parsed
+    const row = manifest.units.find((r: any) => r.unitId === unitId)
+    row.status = record.status === 'failed' ? 'parse_failed' : record.status
+    // parsePreparedUnit includes the compiler diagnostics already.
+    row.diagnostics = record.diagnostics
+    row.functionDeclarations =
+      pool?.indexes.get(unitId)?.functionDeclarations ??
+      unit.metadata!.declarations.filter((d) => d.kind === 'FunctionDecl').length
+    pool?.indexes.delete(unitId)
+    save(record.status !== 'failed')
+    return { record, ready, localEntries }
+  })
+  save()
+  // Preserve deterministic module and entrypoint ordering across workers.
+  for (const row of rows) entrypoints?.push(...row.localEntries)
+  return rows.filter((row) => row.ready).map((row) => row.record)
 }
 
 /**
@@ -250,6 +246,7 @@ async function executeDomainWorker(
         callgraphOnly: request.callgraphOnly,
         units: ready.map((u) => ({
           astFile: path.join(u.prepared.directory, 'uast.json'),
+          graphTransfer: !!request.callgraphOnly && request.astBackend !== 'tree-sitter',
           language: u.prepared.context.language,
           moduleFile: u.moduleFile,
           projectTextFile: path.join(u.prepared.directory, 'project.txt'),
@@ -312,6 +309,7 @@ function collectDomainResults(
   const sarif = path.join(workerReport, 'report.sarif')
   const rawResults = fs.existsSync(sarif) ? read(sarif).runs.flatMap((run: any) => run.results || []) : []
   if ((summary.findingCount || 0) !== rawResults.length) throw new Error('Worker SARIF and scan summary disagree')
+  const byModule = new Map(ready.map((unit) => [unit.moduleFile, unit]))
   const names = new Map<string, string>()
   for (const symbols of index.values()) for (const symbol of symbols.values()) names.set(symbol.key, symbol.displayName)
   for (const finding of rawResults) {
@@ -327,14 +325,14 @@ function collectDomainResults(
         unitIds: ready.map((u) => u.prepared.context.unitId),
       },
     }
-    state.results.push(mapReport(finding, ready, names))
+    state.results.push(mapReport(finding, byModule, names))
   }
   const cg = path.join(workerReport, 'callgraph.json')
   if (fs.existsSync(cg)) {
     const graph = read(cg)
     if (callgraphOnly && (!graph.nodes || !Object.keys(graph.nodes).length))
       throw new Error('Callgraph-only execution produced an empty call graph')
-    state.graphs.push({ profileId, domainId, graph: mapReport(graph, ready, names) })
+    state.graphs.push({ profileId, domainId, graph: mapReport(graph, byModule, names) })
   } else if (callgraphOnly) {
     throw new Error('Callgraph-only execution produced no call graph artifact')
   }
@@ -374,7 +372,8 @@ async function analyzeDomain(
   profileId: string,
   domainId: string,
   prepared: CompilerPreparedUnit[],
-  originalRules: any
+  originalRules: any,
+  pool?: CompilerPool
 ): Promise<void> {
   const { report, manifest, save } = state
   const selected = prepared.filter((u) => u.context.domainId === domainId)
@@ -386,12 +385,15 @@ async function analyzeDomain(
     for (const unit of valid) {
       if (!unit.libraryBodies) retainLibraryBodies(unit, modeledAPIs(originalRules))
     }
-    const index = buildSymbolIndex(valid)
+    const index = buildSymbolIndex(valid, pool?.indexes)
     const conversionStarted = Date.now()
     for (const unit of valid) addTimingTotals(state.phaseTimings.precompileUnitTotals, unit.timings)
     const entrypoints: RuleEntrypoint[] = []
     const ready = await parseDomainUnits(valid, index, state, request.astBackend,
-      hasConfiguredEntrypoint(originalRules) ? entrypoints : undefined)
+      hasConfiguredEntrypoint(originalRules) ? entrypoints : undefined,
+      !!request.callgraphOnly,
+      pool
+    )
     state.phaseTimings.uastConversionMs += Date.now() - conversionStarted
     for (const unit of ready) addTimingTotals(state.phaseTimings.uastConversionUnitTotals, unit.timings)
     if (!ready.length) throw new Error('No parsed translation units in this domain')
@@ -478,7 +480,7 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     version: 1,
     language: 'c-cpp',
     astBackend: request.astBackend || 'clang',
-    nativeExtractor: request.nativeExtractor ?? 'off',
+    nativeExtractor: request.nativeExtractor ?? (request.astBackend === 'tree-sitter' ? 'off' : 'auto'),
     status: 'running',
     sourcePath: path.resolve(request.sourcePath),
     units: [],
@@ -486,11 +488,19 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     diagnostics: [],
     started: new Date().toISOString(),
   }
-  const save = () => {
+  let lastCheckpoint = 0
+  const save = (progress = false) => {
+    // A large parallel build can complete several units in one tick. Always
+    // persist phase boundaries and failures, coalesce only in-flight updates.
+    const now = Date.now()
+    if (progress && now - lastCheckpoint < 150) return
+    lastCheckpoint = now
     const temporary = `${manifestPath}.tmp`
     fs.writeFileSync(temporary, JSON.stringify(manifest, null, 2))
     fs.renameSync(temporary, manifestPath)
   }
+  let candidate: NativeExtractorSession | undefined
+  let pool: CompilerPool | undefined
   const runStarted = Date.now()
   const state: CFamilyRunState = {
     report,
@@ -512,7 +522,8 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
   try {
     if (request.astBackend && !['tree-sitter', 'clang'].includes(request.astBackend))
       throw new Error('Unknown astBackend')
-    if (!['off', 'auto', 'required'].includes(manifest.nativeExtractor)) throw new Error('Unknown nativeExtractor mode')
+    if (request.nativeExtractor && !['off', 'auto', 'required'].includes(request.nativeExtractor))
+      throw new Error('Unknown nativeExtractor mode')
     if (manifest.nativeExtractor !== 'off' && manifest.astBackend !== 'clang') throw new Error('Native extraction requires --astBackend clang')
     if (!Number.isSafeInteger(request.workers) || request.workers < 1)
       throw new Error('workerCount must be a positive integer')
@@ -547,26 +558,42 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     const preprocessStarted = Date.now()
     const dependencyCache = new DependencyDigestCache()
     const versions = new CompilerVersionCache()
-    const mode = request.nativeExtractor ?? 'off'
-    const native = mode === 'off' ? undefined : new NativeExtractorSession(mode, request.nativeExtractorPath, [...modeledAPIs(originalRules)])
-    const nativeModels = native && new Set(native.modeled)
-    const graphModels = request.callgraphOnly && (request.astBackend ?? 'clang') === 'clang' ? modeledAPIs(originalRules) : undefined
+    const mode = manifest.nativeExtractor
+    const models = modeledAPIs(originalRules)
+    const graphModels = request.callgraphOnly && manifest.astBackend === 'clang' ? models : undefined
+    candidate = compilerSession(
+      mode === 'off' ? mode : request.nativeExtractor,
+      request.nativeExtractorPath,
+      [...models],
+      !!graphModels
+    )
+    const native = candidate
+    if (graphModels) pool = CompilerPool.create(native, request.workers, contexts.length)
     const prepared = await parallelMap(contexts, request.workers, async (context) => {
-      const unit = await preprocessUnit(context, products, undefined, dependencyCache,
+      const unit = pool
+        ? await pool.prepare(context, products)
+        : await preprocessUnit(
+            context,
+            products,
+            undefined,
+            dependencyCache,
         graphModels ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, graphModels) : undefined, versions,
-        native, nativeModels ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, nativeModels) : undefined)
+            native,
+            native ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, models) : undefined
+          )
       const row = manifest.units.find((r: any) => r.unitId === context.unitId)
       row.status = unit.status === 'prepared' ? 'prepared' : 'preprocess_failed'
       row.diagnostics = unit.diagnostics
       row.artifactHash = unit.artifactHash
       row.frontend = unit.frontend
-      save()
+      save(unit.status === 'prepared')
       return unit
     })
+    save()
     state.phaseTimings.preprocessMs = Date.now() - preprocessStarted
     for (const domainId of [...new Set(contexts.map((c) => c.domainId))]) {
       // eslint-disable-next-line no-await-in-loop -- Finish each isolated domain and its manifest checkpoint before starting the next worker.
-      await analyzeDomain(request, state, profile.profileId, domainId, prepared, originalRules)
+      await analyzeDomain(request, state, profile.profileId, domainId, prepared, originalRules, pool)
     }
     finalizeManifest(
       prepared,
@@ -579,6 +606,8 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     for (const unit of manifest.units)
       if (['pending', 'prepared', 'parsed'].includes(unit.status)) unit.status = 'analysis_failed'
   } finally {
+    await pool?.close()
+    await candidate?.close()
     const { results, graphs, entryPointCount } = state
     state.phaseTimings.totalMs = Date.now() - runStarted
     manifest.finished = new Date().toISOString()
@@ -630,12 +659,12 @@ export async function runCfamilyCLI(directory: string | null, args: string[]): P
     .requiredOption('--compileCommands <file>')
     .requiredOption('--buildProfile <file>')
     .requiredOption('--report <directory>')
-    .option('--workerCount <number>', 'Parallel compilation contexts', '1')
+    .option('--workerCount <number>', 'Parallel compilation contexts (automatic, up to 6)')
     .option('--ruleConfigFile <file>')
     .option('--checkerPackIds <ids>')
     .option('--checkerIds <ids>')
     .option('--astBackend <backend>', 'UAST frontend: tree-sitter or clang', 'clang')
-    .option('--nativeExtractor <mode>', 'Clang extraction: off, auto (retry CLI), or required', 'off')
+    .option('--nativeExtractor <mode>', 'Override automatic C/C++ helper selection: off, auto (retry CLI), or required')
     .option('--nativeExtractorPath <file>', 'Path to the version-matched native Clang extraction helper')
     .option('--dumpAllCG')
     .option('--callgraphOnly')
@@ -649,6 +678,7 @@ export async function runCfamilyCLI(directory: string | null, args: string[]): P
       throw new Error('Use the C-family checker pack')
     if (
       options.checkerIds &&
+      options.checkerIds !== 'callgraph' &&
       options.checkerIds !== 'taint_flow_c_cpp_input' &&
       options.checkerIds !== 'callgraph,taint_flow_c_cpp_input' &&
       options.checkerIds !== 'taint_flow_c_cpp_input,callgraph'
@@ -659,14 +689,14 @@ export async function runCfamilyCLI(directory: string | null, args: string[]): P
       sourcePath: options.sourcePath,
       compileCommands: options.compileCommands,
       buildProfile: options.buildProfile,
-      workers: Number(options.workerCount),
+      workers: compilerWorkers(options.workerCount),
       reportDir: options.report,
       ruleConfigFile: options.ruleConfigFile,
       astBackend: options.astBackend,
       nativeExtractor: options.nativeExtractor,
       nativeExtractorPath: options.nativeExtractorPath,
       dumpAllCG: options.dumpAllCG || options.checkerIds?.split(',').includes('callgraph') || Boolean(options.callgraphOnly),
-      callgraphOnly: Boolean(options.callgraphOnly),
+      callgraphOnly: Boolean(options.callgraphOnly) || options.checkerIds === 'callgraph',
     })
     process.exitCode = result.status === 'complete' ? 0 : 2
     console.log(JSON.stringify(result))

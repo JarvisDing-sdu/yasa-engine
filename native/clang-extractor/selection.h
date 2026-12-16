@@ -17,5 +17,5 @@ void writeSelectedTree(clang::ASTContext &context,
                        const std::string &sourceFile,
                        const llvm::json::Object &metadata,
                        const std::set<std::string> &models,
-                       llvm::raw_ostream &output);
+                       llvm::raw_ostream &output, llvm::StringRef prefixFile = {}, bool graph = false);
 }
