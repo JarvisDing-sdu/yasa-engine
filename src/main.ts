@@ -5,7 +5,7 @@ const { handleException: handleExceptionMain } = require('./engine/analyzer/comm
 ;(async function run() {
   try {
     const args = process.argv.slice(2)
-    await execute(null, args)
+    await execute(null, args, undefined, true)
   } catch (e) {
     handleExceptionMain(e, 'ERROR occurred in main.run!!', 'ERROR occurred in main.run!!')
     process.exitCode = ErrorCodeMain.unknown_error

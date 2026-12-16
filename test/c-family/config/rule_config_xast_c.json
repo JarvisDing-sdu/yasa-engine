@@ -1,0 +1,29 @@
+[
+  {
+    "checkerIds": [
+      "taint_flow_c_cpp_input"
+    ],
+    "sources": {
+      "FuncCallReturnValueTaintSource": [
+        {
+          "fsig": "taint_src",
+          "values": [
+            "0"
+          ],
+          "kind": "C_INPUT"
+        }
+      ]
+    },
+    "sinks": {
+      "FuncCallTaintSink": [
+        {
+          "fsig": "taint_sink",
+          "args": [
+            "0"
+          ],
+          "attribute": "BenchmarkSink"
+        }
+      ]
+    }
+  }
+]

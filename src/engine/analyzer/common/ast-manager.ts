@@ -94,6 +94,9 @@ class ASTManager {
     const state = this[managerState]
     if (state.observing) {
       const previous = state.nodes.get(nodehash)
+      // Re-registering the same node cannot change the live slot or its
+      // identity. Keep the ordinary write path when callers can edit the map.
+      if (previous === ast && !state.exposed) return nodehash
       if (previous !== ast && (previous !== undefined || state.mayHaveUnresolvedRefs)) {
         state.revision++
         if (previous === undefined || previous._meta?.nodehash !== nodehash) state.identityRevision++

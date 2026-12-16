@@ -4,9 +4,10 @@ import { createHash } from 'crypto'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { pipeline } from 'stream/promises'
+import { alignHeaderOffsets } from './expanded-preamble'
 import type { BuildContext, Diagnostic } from './build-context'
 import type { SourceSegment } from './source-map'
-import { decodeLineMarkers } from './source-map'
+import { decodeLineMarkers, normalizeMarkerPaths } from './source-map'
 import type { AstNode, CompilerMetadata, CompilerAstConsumer } from './compiler-declarations'
 import { declarationsFromTree, declarationsFromRoots, readCompilerDeclarations } from './compiler-declarations'
 import { CompilerAstPlan, compilerAstBatches, nativeCompilerAstBudget, preservesNativeIntegers } from './compiler-ast-batches'
@@ -57,10 +58,13 @@ export interface CompilerPreprocessTimings {
   batchedUnits?: number
   fusedUnits?: number
   fusedConversionMs?: number
+  expandedPchUnits?: number
   nativeExtractMs?: number
+  residentDriverJobs?: number
   nativeAttemptMs?: number
   fallbackMs?: number
   declarationReadMs: number
+  symbolIndexMs?: number
   totalMs: number
 }
 
@@ -279,9 +283,19 @@ async function prepareOnce(
   const compiler = context.argv[0]
   const timeout = context.timeoutMs || 120_000
   const env = { ...process.env, ...context.environment }
+  let pairedDriver: string | undefined
   const run = async (args: string[], name: string): Promise<string> => {
     fs.writeFileSync(path.join(directory, `${name}.argv.json`), JSON.stringify([compiler, ...args], null, 2))
     try {
+      if (native && pairedDriver && (name === 'dependency-snapshot' || name === 'preprocess')) {
+        const driver = pairedDriver
+        const diagnostics = await nativeStep(() => native.preprocess(driver, args, context, env))
+        if (diagnostics !== undefined) {
+          if (result.timings) result.timings.residentDriverJobs = (result.timings.residentDriverJobs || 0) + 1
+          fs.writeFileSync(path.join(directory, `${name}.stderr`), diagnostics)
+          return ''
+        }
+      }
       const invoke = () => execute(compiler, args, {
         cwd: context.directory,
         env,
@@ -301,6 +315,7 @@ async function prepareOnce(
     if (!/clang version|Apple clang/i.test(result.compilerId))
       throw new Error('Clang is required for authoritative declaration metadata')
     const nativeJob = native && await nativeStep(() => native.preflight(context, result.compilerId, compilerArguments(context, true), env))
+    pairedDriver = nativeJob?.driver
     const rawFile = path.join(directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i')
     const depFile = path.join(directory, 'dependencies.d')
     const beforeFile = path.join(directory, 'dependencies-before.d')
@@ -345,8 +360,17 @@ async function prepareOnce(
       'preprocess'
     )
     if (result.timings) result.timings.clangPreprocessMs = Date.now() - preprocessStarted
-    const nativeInput = nativeJob ? fs.readFileSync(rawFile) : undefined
-    const raw = nativeInput ? await nativeStep(() => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(nativeInput)) : fs.readFileSync(rawFile, 'utf8')
+    let nativeInput = nativeJob ? fs.readFileSync(rawFile) : undefined
+    let raw = nativeInput
+      ? await nativeStep(() => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(nativeInput))
+      : fs.readFileSync(rawFile, 'utf8')
+    const normalized = normalizeMarkerPaths(raw)
+    const input = alignHeaderOffsets(normalized)
+    if (input !== raw) {
+      raw = input
+      fs.writeFileSync(rawFile, raw)
+      if (nativeInput) nativeInput = Buffer.from(raw)
+    }
     const decoded = decodeLineMarkers(raw, context.directory)
     result.text = decoded.text
     result.sourceMap = decoded.sourceMap
@@ -366,14 +390,20 @@ async function prepareOnce(
       if (!prepareUast || astConsumer) throw new Error('Native mode requires the mixed Clang consumer')
       fs.writeFileSync(path.join(directory, 'source-map.json'), JSON.stringify(result.sourceMap))
       const extractStarted = Date.now()
-      const contract = await nativeStep(() => native.extract(context, nativeJob, env, directory, rawFile, nativeInput.length, sha(nativeInput)))
+      const contract = await nativeStep(() =>
+        native.extract(context, nativeJob, env, directory, rawFile, nativeInput.length, sha(nativeInput), nativeInput)
+      )
       if (result.timings) result.timings.nativeExtractMs = Date.now() - extractStarted
+      if (result.timings && contract.usedExpandedPch) result.timings.expandedPchUnits = 1
       result.metadata = contract.metadata
       result.nativeConstants = contract.constants
       result.nativeUnsupportedConstants = contract.unsupportedConstants
       const conversionStarted = Date.now()
       await nativeStep(() => prepareUast(result, raw, contract.tree))
-      if (result.timings) result.timings.fusedConversionMs = Date.now() - conversionStarted
+      if (result.timings) {
+        result.timings.fusedConversionMs = Date.now() - conversionStarted
+        result.timings.fusedUnits = 1
+      }
     } else {
       // Small expanded inputs usually fit the native JSON fast path. Avoid paying
       // for speculative batch planning on them. A larger-than-expected dump still
@@ -427,8 +457,20 @@ async function prepareOnce(
     fs.writeFileSync(path.join(directory, 'compiler-environment.json'), JSON.stringify(actualEnvironment, null, 2))
     result.artifactHash = sha(JSON.stringify([raw, context, actualEnvironment, result.compilerId, result.dependencies]))
     result.status = 'prepared'
-    fs.writeFileSync(path.join(directory, 'source-map.json'), JSON.stringify(result.sourceMap))
-    fs.writeFileSync(path.join(directory, 'declarations.json'), JSON.stringify(result.metadata))
+    const declarations = path.join(directory, 'declarations.json')
+    if (native && nativeJob && nativeInput) {
+      // Both paths are immutable artifacts of this one translation unit.
+      // The native contract has already checked the exact JSON and digest.
+      // Keep the public filename without duplicating every header declaration.
+      try {
+        fs.linkSync(path.join(directory, 'native', 'metadata.json'), declarations)
+      } catch {
+        fs.writeFileSync(declarations, JSON.stringify(result.metadata))
+      }
+    } else {
+      fs.writeFileSync(path.join(directory, 'source-map.json'), JSON.stringify(result.sourceMap))
+      fs.writeFileSync(declarations, JSON.stringify(result.metadata))
+    }
   } catch (error: any) {
     result.diagnostics.push({
       code: error instanceof NativeFrontendError ? 'native_extraction_failed' : error.killed ? 'timed_out' : 'preprocess_failed',

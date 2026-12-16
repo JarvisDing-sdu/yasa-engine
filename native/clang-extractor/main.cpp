@@ -14,6 +14,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include <filesystem>
@@ -28,12 +29,19 @@ namespace fs = std::filesystem;
 namespace json = llvm::json;
 namespace {
 struct Options {
-  fs::path input, output, context, map, models, driver;
+  fs::path input, output, context, map, models, driver, prefix;
+  size_t prefixBody = 0, prefixEnd = 0;
+  bool graph = false;
   std::vector<std::string> flags;
 };
 
 json::Object capabilities() {
   return json::Object{{"schemaVersion", 1},
+                      {"persistentC", true},
+                      {"persistentCpp", true},
+                      {"expandedPch", true},
+                      {"expandedCppPch", true},
+                      {"compactGraph", true},
                       {"clangVersion", clang::getClangFullVersion()},
                       {"llvmVersion", LLVM_VERSION_STRING},
                       {"driverPath", YASA_DRIVER_REALPATH},
@@ -50,6 +58,10 @@ Options arguments(int argc, char **argv) {
       ++i;
       break;
     }
+    if (name == "--compact-graph") {
+      o.graph = true;
+      continue;
+    }
     if (++i >= argc)
       throw std::runtime_error("missing value for " + name);
     fs::path v = argv[i];
@@ -61,6 +73,12 @@ Options arguments(int argc, char **argv) {
       o.context = v;
     else if (name == "--source-map")
       o.map = v;
+    else if (name == "--pch-prefix")
+      o.prefix = v;
+    else if (name == "--pch-body")
+      o.prefixBody = std::stoull(v.string());
+    else if (name == "--pch-end")
+      o.prefixEnd = std::stoull(v.string());
     else if (name == "--modeled")
       o.models = v;
     else if (name == "--driver")
@@ -123,48 +141,6 @@ json::Object digestFile(const fs::path &p) {
                       {"sha256", llvm::toHex(hash.final(), true)}};
 }
 
-// Native JSONDumper supplies ABI-aware declaration identities and exact
-// expression shapes. Drop only formatting whitespace; bytes inside strings pass
-// unchanged.
-class CompactOutput final : public llvm::raw_ostream {
-  llvm::raw_ostream &out;
-  bool inString = false, escaped = false;
-  uint64_t consumed = 0;
-  void write_impl(const char *p, size_t n) override {
-    consumed += n;
-    size_t begin = 0;
-    for (size_t i = 0; i < n; ++i) {
-      char c = p[i];
-      if (inString) {
-        if (escaped)
-          escaped = false;
-        else if (c == '\\')
-          escaped = true;
-        else if (c == '"')
-          inString = false;
-      } else if (c == '"')
-        inString = true;
-      else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-        if (i > begin)
-          out.write(p + begin, i - begin);
-        while (i + 1 < n && (p[i + 1] == ' ' || p[i + 1] == '\n' ||
-                             p[i + 1] == '\r' || p[i + 1] == '\t'))
-          ++i;
-        begin = i + 1;
-      }
-    }
-    if (begin < n)
-      out.write(p + begin, n - begin);
-  }
-  uint64_t current_pos() const override { return consumed; }
-
-public:
-  explicit CompactOutput(llvm::raw_ostream &o) : out(o) {
-    SetBufferSize(64 * 1024);
-  }
-  ~CompactOutput() override { flush(); }
-};
-
 struct Extraction {
   const Options &options;
   const json::Array &sourceMap;
@@ -172,6 +148,7 @@ struct Extraction {
   std::string source, unit, language, error, target, resourceDir, inputDigest;
   uint64_t inputSize = 0;
   bool done = false;
+  std::unique_ptr<llvm::MemoryBuffer> original;
   json::Object unsupportedConstants;
 
   void extract(clang::ASTContext &ctx, const std::string &resource) {
@@ -180,6 +157,7 @@ struct Extraction {
     auto data = sm.getBufferData(sm.getMainFileID(), &invalid);
     if (invalid)
       throw std::runtime_error("unavailable preprocessed source bytes");
+    if (original) data = original->getBuffer();
     inputSize = data.size();
     llvm::SHA256 digest;
     digest.update(data);
@@ -189,17 +167,14 @@ struct Extraction {
     if (resourceDir != fs::canonical(YASA_RESOURCE_DIR).string())
       throw std::runtime_error("compiler resource directory mismatch: " +
                                resourceDir);
-    auto collected = yasa::collectMetadata(ctx);
+    auto collected = yasa::collectMetadata(ctx, options.prefix.string(), options.graph);
     const auto tree = options.output / "tree.json";
     std::error_code ec;
     llvm::raw_fd_ostream file(tree.string(), ec);
     if (ec)
       throw std::runtime_error(ec.message());
-    {
-      CompactOutput out(file);
-      yasa::writeSelectedTree(ctx, sourceMap, source, collected.metadata,
-                              models, out);
-    }
+    yasa::writeSelectedTree(ctx, sourceMap, source, collected.metadata,
+                            models, file, options.prefix.string(), options.graph);
     file << '\n';
     file.close();
     if (file.has_error())
@@ -287,9 +262,31 @@ int run(const Options &o) {
         "explicit preprocessed language does not match build context");
   std::vector<std::string> command{o.driver.string()};
   command.insert(command.end(), flags.begin(), flags.end());
+  llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> vfs = llvm::vfs::getRealFileSystem();
+  if (!o.prefix.empty()) {
+    auto source = llvm::MemoryBuffer::getFile(o.input.string());
+    auto prefix = llvm::MemoryBuffer::getFile(o.prefix.string());
+    if (!source || !prefix) throw std::runtime_error("missing expanded PCH source");
+    state.original = std::move(*source);
+    std::string masked = state.original->getBuffer().str();
+    if (!o.prefixBody || o.prefixEnd <= o.prefixBody || o.prefixEnd > masked.size() ||
+        (*prefix)->getBufferSize() != o.prefixEnd ||
+        (*prefix)->getBuffer().substr(o.prefixBody) != llvm::StringRef(masked).slice(o.prefixBody, o.prefixEnd))
+      throw std::runtime_error("expanded header does not match the selected PCH");
+    // Retain both outer line markers and every byte offset. The PCH supplies
+    // the removed declarations; references in the suffix bind to those same Decl IDs.
+    for (size_t i = o.prefixBody; i < o.prefixEnd; ++i)
+      if (masked[i] != '\n' && masked[i] != '\r') masked[i] = ' ';
+    auto memory = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
+    memory->addFile(o.input.string(), 0, llvm::MemoryBuffer::getMemBufferCopy(masked));
+    auto overlay = llvm::makeIntrusiveRefCnt<llvm::vfs::OverlayFileSystem>(vfs);
+    overlay->pushOverlay(memory);
+    vfs = overlay;
+    command.insert(command.end(), {"-Xclang", "-include-pch", "-Xclang", o.prefix.string() + ".pch"});
+  }
   command.insert(command.end(), {"-fsyntax-only", o.input.string()});
   llvm::IntrusiveRefCntPtr<clang::FileManager> files(
-      new clang::FileManager(clang::FileSystemOptions()));
+      new clang::FileManager(clang::FileSystemOptions(), vfs));
   clang::tooling::ToolInvocation invocation(
       command, std::make_unique<Action>(state), files.get());
   if (!invocation.run() || !state.done || !state.error.empty())
@@ -302,6 +299,8 @@ int run(const Options &o) {
   manifest["inputSha256"] = state.inputDigest;
   manifest["unitId"] = state.unit;
   manifest["language"] = state.language;
+  manifest["graphTransfer"] = o.graph;
+  manifest["usedExpandedPch"] = !o.prefix.empty();
   manifest["status"] = "complete";
   manifest["complete"] = true;
   manifest["unsupportedReasons"] = json::Array{};
@@ -321,6 +320,28 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string(argv[1]) == "--capabilities") {
       llvm::outs() << llvm::formatv("{0}", json::Value(capabilities())) << '\n';
       return 0;
+    }
+    if (argc == 2 && (std::string(argv[1]) == "--serve" || std::string(argv[1]) == "--serve-c")) {
+      std::string line;
+      while (std::getline(std::cin, line)) {
+        auto record = json::parse(line);
+        if (!record) throw std::runtime_error(llvm::toString(record.takeError()));
+        auto *request = record->getAsObject();
+        if (!request || !request->getString("directory") || !request->getArray("argv"))
+          throw std::runtime_error("invalid native extraction request");
+        fs::current_path(request->getString("directory")->str());
+        std::vector<std::string> storage;
+        for (auto &v : *request->getArray("argv")) {
+          if (!v.getAsString()) throw std::runtime_error("invalid native extraction argument");
+          storage.push_back(v.getAsString()->str());
+        }
+        std::vector<char *> args;
+        for (auto &v : storage) args.push_back(v.data());
+        run(arguments(static_cast<int>(args.size()), args.data()));
+        llvm::outs() << '\0';
+        llvm::outs().flush();
+      }
+      return std::cin.bad() ? 2 : 0;
     }
     return run(arguments(argc, argv));
   } catch (const std::exception &e) {

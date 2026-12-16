@@ -1,9 +1,51 @@
 import * as fs from 'fs'
-import CppAnalyzer = require('../cpp/common/cpp-analyzer')
+import * as path from 'path'
+import CppAnalyzer = require('./cpp/cpp-analyzer')
 import type { CallInfo } from '../common/call-args'
+import { FunctionValue } from '../common/value/function'
+import { methodKey } from './c/c-callbacks'
 
 const AstUtil = require('../../../util/ast-util')
 const { lodashCloneWithTag } = require('../../../util/clone-util')
+
+// An inline getter can occur in hundreds of compilation units. Retain its
+// identity in each module, but avoid creating a symbolic stack frame solely
+// to discard a pure read. Unknown kinds, writes, default arguments, nested
+// definitions, construction, direct calls and all indirect calls stay live.
+function readOnlyExpression(node: any): boolean {
+  if (!node) return true
+  switch (node.type) {
+    case 'Literal':
+    case 'ThisExpression':
+    case 'Noop':
+    case 'Identifier':
+      return true
+    case 'ScopedStatement':
+      return Array.isArray(node.body) && node.body.every(readOnlyExpression)
+    case 'Sequence':
+      return Array.isArray(node.expressions) && node.expressions.every(readOnlyExpression)
+    case 'ReturnStatement':
+    case 'ReferenceExpression':
+    case 'DereferenceExpression':
+      return readOnlyExpression(node.argument)
+    case 'ExpressionStatement':
+    case 'CastExpression':
+      return readOnlyExpression(node.expression)
+    case 'MemberAccess':
+      return readOnlyExpression(node.object) && readOnlyExpression(node.property)
+    case 'UnaryExpression':
+      return ['~', '-', '+', '!'].includes(node.operator) && readOnlyExpression(node.argument)
+    case 'BinaryExpression':
+      return readOnlyExpression(node.left) && readOnlyExpression(node.right)
+    case 'IfStatement':
+    case 'ConditionalExpression':
+      return (
+        readOnlyExpression(node.test) && readOnlyExpression(node.consequent) && readOnlyExpression(node.alternative)
+      )
+    default:
+      return false
+  }
+}
 
 /** One instance contains exactly one selected link domain. */
 class CFamilyAnalyzer extends CppAnalyzer {
@@ -14,10 +56,26 @@ class CFamilyAnalyzer extends CppAnalyzer {
   private unitLanguage = new Map<string, string>()
 
   private compilerFunctions = new Map<string, any>()
+  private localCallbackRoots = new Map<string, FunctionValue>()
 
-  get hasCUnits(): boolean {
-    return this.options.cFamilyUnits.some((unit: any) => unit.language === 'c')
+  protected override callbackDefinitions(candidate: { name: string; file: string }): any[] {
+    const address = this.callbacks.staticAddresses.get(candidate.name)
+    if (!address) return super.callbackDefinitions(candidate)
+    const local = this.localCallbackRoots.get(candidate.name)
+    if (local) return [local]
+    const method =
+      this.graphMethods.get(candidate.file)?.get(address.symbol) ||
+      (!address.local && this.externalDefinitions.get(address.symbol))
+    return method ? [this.bindGraphRoot(method.closure, method.definition)] : []
   }
+
+  // Class scope has a single lookup slot per method name. The full-graph
+  // checker also needs a root for each distinct body behind that slot.
+  private readonly methodBodies = new Map<any, any>()
+
+  // Both languages create C module scopes. The common watcher checks
+  // observable bindings and falls back to dense joins for unsupported values.
+  readonly supportsCNamespaceJoins = true
 
   // Out-of-line bodies retain their defining module as their lexical scope.
   private readonly externalDefinitions = new Map<string, { closure: any; definition: any } | null>()
@@ -30,12 +88,19 @@ class CFamilyAnalyzer extends CppAnalyzer {
 
   resolveCallgraphMethod(call: any): { closure: any; definition: any } | undefined {
     const symbol = call?._meta?.clangSameUnitMethod
-    if (!symbol) return undefined
-    return this.graphMethods.get(call.loc?.sourcefile)?.get(symbol) || undefined
+    const direct = call?.callee?._meta?.clangDirectMethod
+    const file = call?.loc?.sourcefile
+    const local = symbol && this.graphMethods.get(file)?.get(symbol)
+    if (local) return local
+    if (!direct) return undefined
+    return this.moduleMethods.get(file)?.get(direct) || this.externalDefinitions.get(direct) || undefined
   }
 
   override processFunctionDefinition(scope: any, node: any, state: any): any {
     const closure = super.processFunctionDefinition(scope, node, state)
+    if (this.graphTransfer && scope.vtype === 'class' && node.body && closure?.ast?.fdef && node._meta?.nodehash) {
+      this.methodBodies.set(node, closure)
+    }
     const graphSymbol = node._meta?.clangSameUnitMethodDefinition
     const file = node.loc?.sourcefile
     if (graphSymbol && file && scope.vtype === 'class') {
@@ -178,22 +243,113 @@ class CFamilyAnalyzer extends CppAnalyzer {
       this.sourceCodeCache.set(unit.moduleFile, fs.readFileSync(unit.projectTextFile, 'utf8').split('\n'))
       this.unitLanguage.set(unit.moduleFile, unit.language)
       this.languageId = unit.language
-      const ast = JSON.parse(fs.readFileSync(unit.astFile, 'utf8'))
-      AstUtil.annotateAST(ast, { skipSourcefile: true })
+      this.graphTransfer = !!unit.graphTransfer
+      const json = fs.readFileSync(unit.astFile, 'utf8')
+      const ast = unit.graphTransfer ? AstUtil.readGraphAst(json, unit.moduleFile) : JSON.parse(json)
+      if (!unit.graphTransfer) AstUtil.annotateAST(ast, { skipSourcefile: true })
       this.recordProgress('unit-start', { file: unit.moduleFile })
       this.processModule(ast, unit.moduleFile)
       this.recordProgress('unit-complete', { file: unit.moduleFile })
     }
     for (const closure of Object.values<any>(this.topScope.context.funcs)) {
       const def = closure.ast?.fdef
-      if (def?.type === 'FunctionDefinition') this.compilerFunctions.set(def.id.name, closure)
+      if (def?.type === 'FunctionDefinition') {
+        this.compilerFunctions.set(def.id.name, closure)
+        this.methodBodies.delete(def)
+      }
     }
+    for (const [definition, closure] of this.methodBodies) {
+      this.topScope.context.funcs['method:' + definition._meta.nodehash] = this.bindGraphRoot(closure, definition)
+    }
+    this.methodBodies.clear()
+    // Local-class static callbacks have no receiver and cannot capture an
+    // enclosing automatic variable. Register their real bodies as graph roots
+    // before the first dispatch, independent of the module traversal order.
+    if (this.graphTransfer)
+      for (const [key, definition] of this.callbacks.localStaticMethods) {
+        if (!this.callbacks.staticAddresses.has(key)) continue
+        const parent = this.moduleScopes.get(definition.loc?.sourcefile)
+        if (!parent) continue
+        const closure = new FunctionValue('', {
+          sid: definition.id.name,
+          qid: parent.qid + '.' + definition._meta.clangLocalStaticMethod,
+          decls: {},
+          parent,
+          ast: definition,
+        })
+        closure.ast.fdef = definition
+        this.localCallbackRoots.set(key, closure)
+        this.topScope.context.funcs['method:' + definition._meta.nodehash] = closure
+      }
+  }
+
+  private bindGraphRoot(closure: any, definition: any): any {
+    const root = lodashCloneWithTag(closure)
+    root.ast = definition
+    root.ast.fdef = definition
+    root.overloaded = undefined
+    return root
+  }
+
+  // A prepared module lives in the report directory, outside the source
+  // tree. Subtracting the source path length can truncate an unrelated path
+  // and change names when the report directory changes. Unit IDs already
+  // distinguish different build configurations and same-basename files.
+  protected override moduleScopeId(file: string): string {
+    const stem = path.basename(file, path.extname(file))
+    return /^[0-9a-f]{64}$/.test(stem) ? 'units/' + stem : super.moduleScopeId(file)
+  }
+
+  override processCompileUnit(scope: any, node: any, state: any): any {
+    // CTypeIndex and CCallbackIndex have already read the complete tree. A
+    // field-only C tag describes a layout, not an object: declaring it runs
+    // neither a field initializer nor a method. Never project C++ classes.
+    if (this.languageId === 'c' && this.graphTransfer && Array.isArray(node.body)) {
+      const body = node.body.filter(
+        (item: any) =>
+          item?.type !== 'Noop' &&
+          !(
+            item?.type === 'ClassDefinition' &&
+            item._meta?.clang?.kind === 'RecordDecl' &&
+            Array.isArray(item.body) &&
+            item.body.every((field: any) => field?.type === 'VariableDeclaration' && !field.init)
+          )
+      )
+      if (body.length !== node.body.length) return super.processCompileUnit(scope, { ...node, body }, state)
+    }
+    return super.processCompileUnit(scope, node, state)
+  }
+
+  private graphTransfer = false
+
+  protected override isReadOnlyGraphLeaf(definition: any): boolean {
+    return (
+      this.graphTransfer &&
+      !definition._meta?.isConstructor &&
+      !definition._meta?.cppLambda &&
+      Array.isArray(definition.parameters) &&
+      !definition.parameters.some((p: any) => p.init) &&
+      readOnlyExpression(definition.body)
+    )
   }
 
   override executeCall(node: any, closure: any, state: any, scope: any, callInfo: any): any {
     const previous = this.languageId
     this.languageId = this.unitLanguage.get(closure?.ast?.fdef?.loc?.sourcefile) || previous
     try {
+      // An independent graph root has no actual arguments. Matching its
+      // empty argument vector against the overload set would pick foo()
+      // even for the root representing foo(int). Ordinary calls still bind
+      // via the receiver and compiler-selected declaration.
+      if (
+        this.graphTransfer &&
+        node?.type === 'FunctionDefinition' &&
+        node === closure?.ast?.fdef &&
+        !state.callstack?.length &&
+        closure.overloaded?.length > 1
+      ) {
+        closure = this.bindGraphRoot(closure, node)
+      }
       return super.executeCall(node, closure, state, scope, callInfo)
     } finally {
       this.languageId = previous
@@ -208,6 +364,12 @@ class CFamilyAnalyzer extends CppAnalyzer {
    * @returns {any} The existing symbolic value.
    */
   override processIdentifier(scope: any, node: any, state: any): any {
+    const address = this.graphTransfer && node._meta?.clangStaticMethodAddress
+    if (address) {
+      const key = methodKey(address.symbol, node.loc?.sourcefile, address.local)
+      const local = this.localCallbackRoots.get(key)
+      if (local) return local
+    }
     const method = this.directMethod(node._meta?.clangDirectMethod, node.loc?.sourcefile)
     if (method) return method
     const symbol = node?._meta?.cFamilySymbol

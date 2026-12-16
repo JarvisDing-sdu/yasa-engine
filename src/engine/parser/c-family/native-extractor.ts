@@ -3,6 +3,8 @@ import * as path from 'path'
 import { createHash } from 'crypto'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
+import { ExpandedPreambleCache } from './expanded-preamble'
+import { openClangChannel } from '../c/clang-project-stream'
 import { parsePosixCommand } from './compilation-database'
 import { nativeCompilerAstBudget, preservesNativeIntegers } from './compiler-ast-batches'
 import type { AstNode, CompilerMetadata } from './compiler-declarations'
@@ -22,6 +24,11 @@ export interface FrontendRoute {
 }
 
 interface Identity {
+  compactGraph?: boolean
+  persistentC?: boolean
+  persistentCpp?: boolean
+  expandedCppPch?: boolean
+  expandedPch?: boolean
   schemaVersion: number
   clangVersion: string
   llvmVersion: string
@@ -31,6 +38,7 @@ interface Identity {
 }
 
 interface NativeOutput {
+  usedExpandedPch?: boolean
   tree: { kind: 'TranslationUnitDecl'; inner: AstNode[] }
   metadata: CompilerMetadata
   constants: Record<string, string | boolean>
@@ -133,24 +141,67 @@ function validLocation(value: unknown, bytes: number): boolean {
   return true
 }
 
-function validTree(root: unknown, bytes: number): root is NativeOutput['tree'] {
+// PR #15 encodes a statement start as a byte offset and its end as
+// [offset, token length, optional macro flag]. Only a negotiated graph
+// transfer may contain that representation. Declaration locations stay full.
+function validRange(range: any, bytes: number, compact: boolean): boolean {
+  if (!record(range)) return false
+  const { begin, end } = range
+  if (compact && typeof begin === 'number') {
+    if (!Number.isSafeInteger(begin) || begin < 0 || begin > bytes) return false
+  } else if (!validLocation(begin, bytes)) return false
+  if (!compact || !Array.isArray(end)) return validLocation(end, bytes)
+  return (
+    (end.length === 2 || (end.length === 3 && end[2] === 1)) &&
+    Number.isSafeInteger(end[0]) &&
+    end[0] >= 0 &&
+    Number.isSafeInteger(end[1]) &&
+    end[1] >= 0 &&
+    end[0] + end[1] <= bytes
+  )
+}
+
+function validTree(root: unknown, bytes: number, compact: boolean): root is NativeOutput['tree'] {
   if (!record(root) || root.kind !== 'TranslationUnitDecl' || !Array.isArray(root.inner)) return false
-  const stack: unknown[] = [root]
+  const stack: Array<{ node: unknown; parent?: string }> = [{ node: root }]
   while (stack.length) {
-    const node = stack.pop()
+    const { node, parent } = stack.pop()!
     if (!record(node)) return false
     if (node.kind === undefined) {
-      if (Object.keys(node).length) return false
-      continue // Clang uses {} for an omitted child, e.g. an empty for-loop clause.
-    }
-    if (typeof node.kind !== 'string' || !node.kind) return false
+      if (!Object.keys(node).length) continue // An omitted child, e.g. an empty for-loop clause.
+      // Clang represents each _Generic association as a wrapper without a node kind.
+      if (
+        parent !== 'GenericSelectionExpr' ||
+        !['case', 'default'].includes(node.associationKind) ||
+        !Array.isArray(node.inner) ||
+        !node.inner.length ||
+        (node.selected !== undefined && typeof node.selected !== 'boolean') ||
+        Object.keys(node).some((k) => !['associationKind', 'selected', 'inner'].includes(k))
+      )
+        return false
+    } else if (typeof node.kind !== 'string' || !node.kind) return false
     if (node.loc !== undefined && !validLocation(node.loc, bytes)) return false
-    if (node.range !== undefined && (!record(node.range) || !validLocation(node.range.begin, bytes) ||
-        !validLocation(node.range.end, bytes))) return false
+    if (node.range !== undefined && !validRange(node.range, bytes, compact)) return false
     for (const key of ['inner', 'array_filler']) {
       if (node[key] === undefined) continue
       if (!Array.isArray(node[key])) return false
-      for (const child of node[key]) stack.push(child)
+      for (let i = 0; i < node[key].length; ++i) {
+        const child = node[key][i]
+        // Clang serializes the absent exception declaration of catch (...) as
+        // a null Decl, not the empty object emitted for a missing statement.
+        if (
+          node.kind === 'CXXCatchStmt' &&
+          key === 'inner' &&
+          i === 0 &&
+          node.inner.length === 2 &&
+          node.inner[1]?.kind === 'CompoundStmt' &&
+          record(child) &&
+          child.id === '0x0' &&
+          Object.keys(child).length === 1
+        )
+          continue
+        stack.push({ node: child, parent: node.kind })
+      }
     }
   }
   return true
@@ -199,9 +250,94 @@ export class NativeExtractorSession {
   readonly helper: string
   private probes = new Map<string, Promise<{ capabilities: Identity; effectiveTarget: string }>>()
 
-  constructor(readonly mode: Exclude<NativeMode, 'off'>, helper: string | undefined, readonly modeled: string[]) {
+  private idle = new Map<string, Array<ReturnType<typeof openClangChannel>>>()
+
+  private channels = new Set<ReturnType<typeof openClangChannel>>()
+
+  async close(): Promise<void> {
+    await Promise.all([...this.channels].map((channel) => channel.close(true)))
+    this.channels.clear()
+    this.idle.clear()
+    this.preambles.close()
+  }
+
+  // Keep frontend libraries resident. Never share a CompilerInstance, AST or
+  // preprocessor state between requests. argv[0] must preserve clang++ mode.
+  private async runInProcess(
+    executable: string,
+    command: string,
+    flags: string[],
+    args: string[],
+    context: BuildContext,
+    env: NodeJS.ProcessEnv
+  ) {
+    const key = JSON.stringify([
+      executable,
+      command,
+      flags,
+      Object.keys(env)
+        .sort()
+        .map((k) => [k, env[k]]),
+    ])
+    let idle = this.idle.get(key)
+    if (!idle) this.idle.set(key, (idle = []))
+    const channel = idle.pop() ?? openClangChannel(executable, command, env, flags)
+    this.channels.add(channel)
+    const timer = setTimeout(() => {
+      void channel.close(true)
+    }, context.timeoutMs || 120_000)
+    try {
+      const result = await channel.send(
+        args,
+        context.directory
+      )(async (stream) => {
+        for await (const data of stream) if (data.length) throw new Error('Unexpected native helper stdout')
+      })
+      idle.push(channel)
+      return result.diagnostics
+    } catch (error) {
+      await channel.close(true)
+      this.channels.delete(channel)
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  constructor(
+    readonly mode: Exclude<NativeMode, 'off'>,
+    helper: string | undefined,
+    readonly modeled: string[],
+    private readonly persistent = false,
+    private readonly preambles: Pick<ExpandedPreambleCache, 'arguments' | 'close'> = new ExpandedPreambleCache(),
+    readonly graphOnly = false
+  ) {
     this.helper = path.resolve(helper || process.env.YASA_NATIVE_CLANG_EXTRACTOR ||
       path.join(__dirname, '../../../../native/clang-extractor/build/yasa-clang-extractor'))
+  }
+
+  private drivers = new Map<string, Promise<boolean>>()
+
+  /** The same executable as the raw C fast path, only for Clang's -M and -E jobs. */
+  async preprocess(
+    driver: string,
+    args: string[],
+    context: BuildContext,
+    env: NodeJS.ProcessEnv
+  ): Promise<string | undefined> {
+    if (!this.persistent || process.platform === 'win32') return
+    const executable = path.join(path.dirname(this.helper), 'yasa-clang-driver')
+    if (!fs.existsSync(executable)) return
+    const key = JSON.stringify([executableStamp(executable).key, executableStamp(driver).key])
+    let supported = this.drivers.get(key)
+    if (!supported) {
+      supported = execute(executable, ['--compiler-path'], { env, timeout: 3000 })
+        .then(({ stdout }) => fs.realpathSync.native(stdout.trim()) === fs.realpathSync.native(driver))
+        .catch(() => false)
+      this.drivers.set(key, supported)
+    }
+    if (!(await supported)) return
+    return this.runInProcess(executable, driver, [], args, context, env)
   }
 
   private async compatible(driver: string, compilerId: string, flags: string[], context: BuildContext, env: NodeJS.ProcessEnv) {
@@ -253,24 +389,63 @@ export class NativeExtractorSession {
   }
 
   async extract(context: BuildContext, job: Awaited<ReturnType<NativeExtractorSession['preflight']>>, env: NodeJS.ProcessEnv,
-    directory: string, rawFile: string, inputBytes: number, inputSha256: string): Promise<NativeOutput> {
+    directory: string,
+    rawFile: string,
+    inputBytes: number,
+    inputSha256: string,
+    input?: Buffer
+  ): Promise<NativeOutput> {
     const { driver, flags, capabilities, effectiveTarget } = job
     const staging = fs.mkdtempSync(path.join(directory, '.native-'))
     try {
       const models = path.join(directory, 'native-models.txt')
       fs.writeFileSync(models, this.modeled.join('\n') + '\n')
-      const args = ['--input', rawFile, '--output', staging, '--context', path.join(directory, 'context.json'),
+      const supportsPch = context.language === 'cpp' ? capabilities.expandedCppPch : capabilities.expandedPch
+      const preamble =
+        this.persistent && supportsPch === true && input
+          ? await this.preambles.arguments(input, context, driver, flags, env)
+          : []
+      const compact = this.graphOnly && capabilities.compactGraph === true
+      const args = [
+        ...(compact ? ['--compact-graph'] : []),
+        ...preamble,
+        '--input',
+        rawFile,
+        '--output',
+        staging,
+        '--context',
+        path.join(directory, 'context.json'),
         '--source-map', path.join(directory, 'source-map.json'), '--driver', driver, '--modeled', models, '--', ...flags]
       fs.writeFileSync(path.join(directory, 'native.argv.json'), JSON.stringify([this.helper, ...args], null, 2))
       try {
-        const output = await execute(this.helper, args, { cwd: context.directory, env, timeout: context.timeoutMs || 120_000, killSignal: 'SIGKILL', maxBuffer: 4*1024*1024 })
-        fs.writeFileSync(path.join(directory, 'native.stderr'), output.stderr)
+        const persistent = context.language === 'cpp' ? capabilities.persistentCpp : capabilities.persistentC
+        const stderr =
+          this.persistent && persistent === true && !flags.some((flag) => /^-mllvm(?:=|$)/.test(flag))
+            ? await this.runInProcess(
+                this.helper,
+                this.helper,
+                [capabilities.persistentCpp ? '--serve' : '--serve-c'],
+                args,
+                context,
+                env
+              )
+            : (
+                await execute(this.helper, args, {
+                  cwd: context.directory,
+                  env,
+                  timeout: context.timeoutMs || 120_000,
+                  killSignal: 'SIGKILL',
+                  maxBuffer: 4 * 1024 * 1024,
+                })
+              ).stderr
+        fs.writeFileSync(path.join(directory, 'native.stderr'), stderr)
       } catch (error: any) {
         fs.writeFileSync(path.join(directory, 'native.stderr'), nativeFailure(error))
         throw new Error(`Native helper failed (${error.signal || error.code || 'error'}): ${nativeFailure(error)}`)
       }
       const manifest = readJson(path.join(staging, 'manifest.json'))
       const producer = identity(manifest)
+      if (compact !== (manifest.graphTransfer === true)) throw new Error('Unexpected native graph transfer format')
       if (producer.clangVersion !== capabilities.clangVersion || producer.llvmVersion !== capabilities.llvmVersion ||
           producer.target !== capabilities.target || producer.driverPath !== capabilities.driverPath || fs.realpathSync(producer.resourceDir) !== fs.realpathSync(capabilities.resourceDir) ||
           manifest.effectiveTarget !== effectiveTarget || manifest.inputBytes !== inputBytes || manifest.inputSha256 !== inputSha256 ||
@@ -288,13 +463,19 @@ export class NativeExtractorSession {
       })
       if (totalBytes > nativeCompilerAstBudget) throw new Error('Native contract exceeds the bounded JSON input budget')
       const [tree, metadata, constants] = artifactNames.map((name, i) => readJson(path.join(staging, name), descriptors[i]))
-      if (!validTree(tree, inputBytes) || !metadataIsValid(metadata, inputBytes))
+      if (!validTree(tree, inputBytes, compact) || !metadataIsValid(metadata, inputBytes))
         throw new Error('Invalid native AST or declaration metadata')
       if (!record(constants) || !Object.values(constants).every(v => typeof v === 'boolean' || typeof v === 'string' && /^-?\d+$/.test(v)) ||
           !record(manifest.unsupportedConstants) || !Object.values(manifest.unsupportedConstants).every(v => typeof v === 'string' && v.length))
         throw new Error('Invalid native constexpr map')
       fs.renameSync(staging, path.join(directory, 'native'))
-      return { tree, metadata, constants, unsupportedConstants: manifest.unsupportedConstants }
+      return {
+        tree,
+        metadata,
+        constants,
+        unsupportedConstants: manifest.unsupportedConstants,
+        usedExpandedPch: manifest.usedExpandedPch === true,
+      }
     } finally { fs.rmSync(staging, { recursive: true, force: true }) }
   }
 }

@@ -3,7 +3,7 @@ const {
 } = require('../../util/value-util')
 const { noteFirstBranchWrite } = require('./value/join-observer')
 const { ValueRefMap } = require('./value/value-ref-map')
-const { canSkipGlobalJoin, afterGlobalJoin } = require('./global-branch-watch')
+const { canSkipGlobalJoin, afterGlobalJoin, canSkipLiteralFields } = require('./global-branch-watch')
 const { EntityValue } = require('./value/entity-value')
 
 /** ************************************************************
@@ -364,7 +364,8 @@ function mergeLeafValues(scope: any, brs: any, br_index: any, parent: any, visit
     if (members instanceof ValueRefMap && members.getProxy() === fields && members.hasStandardPrototype()) {
       const keys = members.mergeKeys()
       const snapshot = members.prepareMergeSnapshot(keys)
-      for (let i = 0; i < keys.length; ++i) {
+      const count = snapshot && canSkipLiteralFields(members, snapshot, visited) ? 0 : keys.length
+      for (let i = 0; i < count; ++i) {
         const field = keys[i]
         if (!members.hasEnumerableMergeKey(field, snapshot, i)) continue
         const currentFields = scope.value

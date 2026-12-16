@@ -17,6 +17,9 @@ interface GraphEdge {
 // A hash can appear under several display names. Any live representative suffices
 // for a positive lookup. On a miss the line-based check also covers other hashes.
 const definitionRepresentatives = new WeakMap<Map<string, GraphNode>, Map<string, string>>()
+// Fresh graphs written through addNode store the exact AST hash. A restored
+// graph or inline definition still needs the general lookup below.
+const hashOnlyGraphs = new WeakSet<Map<string, GraphNode>>()
 
 export function graphHasFunctionDefinition(
   nodes: Map<string, GraphNode>,
@@ -25,13 +28,22 @@ export function graphHasFunctionDefinition(
 ): boolean {
   const loc = definition.loc
   if (!loc?.start?.line || !loc.end?.line) return false
+  const hash = definition._meta?.nodehash
+  // A template pattern, its instantiations and distinct macro-generated
+  // functions can occupy exactly the same lines. Clang hashes include the
+  // specialization's ABI name. A line match alone must not prune its body.
+  const compilerDefinition = !!hash && !!definition._meta?.clang?.mangledName
   function matches(node: GraphNode): boolean {
     const opts = node.opts
     const candidate = opts?.funcDefNodehash && astManager ? astManager.get(opts.funcDefNodehash) : opts?.funcDef
+    if (
+      compilerDefinition &&
+      (candidate?._meta?.nodehash !== hash || candidate._meta.clang?.mangledName !== definition._meta.clang.mangledName)
+    )
+      return false
     return candidate?.loc?.sourcefile === loc.sourcefile &&
       candidate?.loc?.start?.line === loc.start.line && candidate?.loc?.end?.line === loc.end.line
   }
-  const hash = definition._meta?.nodehash
   let representatives = definitionRepresentatives.get(nodes)
   if (!representatives) {
     representatives = new Map()
@@ -42,6 +54,7 @@ export function graphHasFunctionDefinition(
     definitionRepresentatives.set(nodes, representatives)
   }
   const representativeId = representatives.get(hash)
+  if (compilerDefinition && representativeId === undefined && hashOnlyGraphs.has(nodes) && astManager) return false
   if (representativeId !== undefined) {
     const node = nodes.get(representativeId)
     if (node && matches(node)) return true
@@ -85,6 +98,7 @@ class GraphClass {
    */
   constructor() {
     this.nodes = new Map()
+    hashOnlyGraphs.add(this.nodes)
     this.edges = new Map()
   }
 
@@ -105,6 +119,7 @@ class GraphClass {
     node_id = this.relativePathsInNodeId(node_id)
     const node: GraphNode = { id: node_id, opts }
     this.nodes.set(node_id, node)
+    if (opts?.funcDef) hashOnlyGraphs.delete(this.nodes)
     if (opts?.funcDefNodehash) definitionRepresentatives.get(this.nodes)?.set(opts.funcDefNodehash, node_id)
     return node
   }

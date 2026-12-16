@@ -8,6 +8,12 @@ import { auditSlotBindEvent } from './unit-audit'
 const mergeKeySnapshots = new WeakMap<Map<string, ValueRef>, readonly string[]>()
 const noMergeKeys: readonly string[] = Object.freeze([])
 
+// Copy-on-write siblings can share individual UUID references even after their
+// backing maps split. They remain observable until *any* sibling exposes a raw
+// reference. Keep this token separate from both the map and serialized state.
+type CloneGroup = { exposed: boolean; observer?: MergeBindingObserver }
+const cloneGroups = new WeakMap<ValueRefMap, CloneGroup>()
+
 type MergeSnapshot = {
   readonly token: object
   readonly keys: readonly string[]
@@ -74,20 +80,27 @@ export class ValueRefMap {
   #observer?: MergeBindingObserver
   #mergeSnapshot?: MergeSnapshot
 
-  get _map(): Map<string, ValueRef> {
-    // Raw refs can be changed by callers even after their original slot was rebound.
+  private exposeBindings(): void {
+    const group = cloneGroups.get(this)
+    if (group) {
+      group.exposed = true
+      if (group.observer?.active) group.observer.invalidate()
+    }
     this.#sharedRefs = true
     this.#mergeSnapshot = undefined
-    this.#observer?.invalidate()
+    if (this.#observer?.active) this.#observer.invalidate()
+  }
+
+  get _map(): Map<string, ValueRef> {
+    // Raw refs can be changed by callers even after their original slot was rebound.
+    this.exposeBindings()
     exposedMaps.add(this.#bindings)
     return this.#bindings
   }
 
   set _map(map: Map<string, ValueRef>) {
     this.#bindings = map
-    this.#sharedRefs = true
-    this.#mergeSnapshot = undefined
-    this.#observer?.invalidate()
+    this.exposeBindings()
     exposedMaps.add(map)
   }
   /** COW 标记：true 表示 _map 与其他实例共享，写前须拷贝 */
@@ -114,7 +127,13 @@ export class ValueRefMap {
   }
 
   observeMergeBindings(observer: MergeBindingObserver): boolean {
-    if (this.#sharedRefs || exposedMaps.has(this.#bindings) || !this.hasStandardPrototype()) return false
+    if (exposedMaps.has(this.#bindings) || !this.hasStandardPrototype()) return false
+    if (this.#sharedRefs) {
+      const group = cloneGroups.get(this)
+      if (!group || group.exposed) return false
+      if (group.observer?.active && group.observer !== observer) return false
+      group.observer = observer
+    }
     this.#observer = observer
     const st = this._getSymbolTable()
     for (const [key, ref] of this.#bindings) {
@@ -175,10 +194,8 @@ export class ValueRefMap {
       return
     }
     if (value instanceof ValueRef) {
-      this.#sharedRefs = true
-      this.#mergeSnapshot = undefined
+      this.exposeBindings()
       this.#bindings.set(key, value)
-      this.#observer?.invalidate()
       return
     }
     // UUID string → pure reference (no direct object available)
@@ -218,7 +235,14 @@ export class ValueRefMap {
 
   private notifyMergeBinding(key: string, uuid: string, value: any): void {
     if (!this.#observer?.active) return
-    if (!uuid || this.#sharedRefs || key === '_map' || key === '_owner' || key === 'hasOwnProperty') this.#observer.invalidate()
+    if (
+      !uuid ||
+      (this.#sharedRefs && cloneGroups.get(this)?.exposed !== false) ||
+      key === '_map' ||
+      key === '_owner' ||
+      key === 'hasOwnProperty'
+    )
+      this.#observer.invalidate()
     else this.#observer.bind(this, key, uuid, value)
   }
 
@@ -265,6 +289,19 @@ export class ValueRefMap {
       this.#mergeSnapshot = { token: {}, keys: keys.slice(), uuids, positions: [] }
     }
     return this.#mergeSnapshot.token
+  }
+
+  /** Check the live private references, including any canonical table replacements. */
+  hasStableLiteralFields(table: ValueRegistry, seen: WeakSet<object>, record?: (value: any) => boolean): boolean {
+    if (this.#sharedRefs || this._getSymbolTable() !== table) return false
+    for (const ref of this.#bindings.values()) {
+      if (!ref.uuid) return false
+      const value = table.get(ref.uuid)
+      if (!value || value.uuid !== ref.uuid || !seen.has(value)) return false
+      if (value.vtype === 'primitive' && (value as any).type === 'Literal') continue
+      if (!record || !record(value)) return false
+    }
+    return true
   }
 
   private mergeUUID(key: string, snapshot?: object, index?: number): string | undefined {
@@ -419,7 +456,12 @@ export class ValueRefMap {
     // COW：共享 _map 引用不拷贝，写时由 _ensureMapOwned 拆分为独立副本。
     // 不守 size>0：空 map 克隆时若不置 _mapShared，任一侧 set 直接写共享对象、
     // 两侧互相污染,_map 异常增长 → satisfy BFS 触达 2^32-1 抛 RangeError。
-    this.#observer?.invalidate()
+    let group = cloneGroups.get(this)
+    if (!this.#sharedRefs) {
+      group = { exposed: false, observer: this.#observer }
+      cloneGroups.set(this, group)
+    }
+    if (group) cloneGroups.set(copy, group)
     this.#mergeSnapshot = undefined
     copy.#bindings = this.#bindings
     this.#sharedRefs = true

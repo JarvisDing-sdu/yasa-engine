@@ -24,7 +24,13 @@ add_custom_command(TARGET yasa-clang-extractor POST_BUILD
   COMMAND "${CMAKE_COMMAND}" "-DDRIVER=${YASA_DRIVER}" "-DHELPER=$<TARGET_FILE:yasa-clang-extractor>"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/VerifyToolchain.cmake"
   VERBATIM)
-install(TARGETS yasa-clang-extractor RUNTIME DESTINATION bin)
+# Share the existing long-lived Clang driver for -M and -E in both languages.
+add_executable(yasa-clang-driver ../clang-project-ast/clang-driver.cpp)
+target_compile_features(yasa-clang-driver PRIVATE cxx_std_17)
+target_include_directories(yasa-clang-driver SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${CLANG_INCLUDE_DIRS})
+target_compile_definitions(yasa-clang-driver PRIVATE YASA_CLANG_EXECUTABLE="${YASA_DRIVER_REALPATH}")
+target_link_libraries(yasa-clang-driver PRIVATE clang-cpp LLVM)
+install(TARGETS yasa-clang-extractor yasa-clang-driver RUNTIME DESTINATION bin)
 
 include(CTest)
 if(BUILD_TESTING)

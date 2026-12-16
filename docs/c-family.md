@@ -1,6 +1,23 @@
 # Experimental C/C++ build-profile scanning
 
-The explicit `c-cpp` mode selects C or C++ for each translation unit from its actual compiler command. Existing `--language c` and `--language cpp` retain their separate paths. This mode is under local acceptance work and is not release-ready: a full zlib target still exhausts the analysis heap. Do not treat small-fixture scores as real-project vulnerability accuracy.
+Use `--language c-cpp` for C, C++ and mixed targets. The compile command selects each unit's language. The same Clang frontend supplies `--dumpAST`, `--dumpAllAST` and the full call graph. Legacy single-language export flags remain available for reproducing older runs.
+
+## Route B
+
+1. Select the target's compile commands and build profile. Clang expands includes, macros and conditional branches with `-E`, producing a C `unit.i` or C++ `unit.ii` with line markers.
+2. Clang builds a typed AST with the system declarations present. The native helper emits selected nodes, declaration identities and constants. The CLI fallback also uses Clang. Both paths feed `ClangUastConverter`.
+3. An AST export ends here. For analysis, the domain index resolves symbols, including internal linkage. One `CFamilyAnalyzer` runs the common callgraph checker, including indirect calls. A partial result retains the diagnostics and the edges the analyzer could establish.
+
+## Analyzer and checker layout
+
+The [worker](../src/interface/c-family-analysis-worker.ts) selects the analyzer and checker separately. Each has one C-family directory with language-specific code underneath.
+
+| Module | Unified entry | Implementation |
+| --- | --- | --- |
+| Analyzer | [CFamilyAnalyzer](../src/engine/analyzer/c-family/c-family-analyzer.ts) | Extends [CppAnalyzer](../src/engine/analyzer/c-family/cpp/cpp-analyzer.ts), which extends [CAnalyzer](../src/engine/analyzer/c-family/c/c-analyzer.ts). |
+| Taint checker | [CFamilyDefaultTaintChecker](../src/checker/taint/c-family/c-family-default-taint-checker.ts) | Extends the [C checker](../src/checker/taint/c-family/c/c-default-taint-checker.ts) directly. The [legacy C++ checker](../src/checker/taint/c-family/cpp/cpp-default-taint-checker.ts) also extends the C checker. |
+
+The legacy single-language registrations remain available for compatibility tests. Graph-only runs use the shared [call graph checker](../src/checker/callgraph/callgraph-checker.ts).
 
 ## Inputs
 
@@ -24,7 +41,7 @@ A build profile selects those IDs, each with the link domain to which the object
 }
 ```
 
-Repeat a compilation entry in separate domains when the same object belongs to independent programs. Never combine unrelated executables into one domain just because they live in one repository. All selected commands, dependencies, and raw compiler output are preserved.
+Repeat a compilation entry in separate domains when the same object belongs to independent programs. Never combine unrelated executables into one domain just because they live in one repository. The manifest records the selected inputs and frontend. Large intermediate files, including transient native output, can be released after conversion.
 
 ```sh
 node --import tsx src/main.ts --language c-cpp \
@@ -32,7 +49,7 @@ node --import tsx src/main.ts --language c-cpp \
   --compileCommands /path/to/compile_commands.json \
   --buildProfile /path/to/build-profile.json \
   --report /path/to/new-empty-report-directory \
-  --workerCount 2 --dumpAllCG
+  --workerCount 2 --callgraphOnly --dumpAllCG
 ```
 
 The compiled JavaScript entry also supports this mode. Clang and the appropriate SDK/system headers must be available to the compiler invocation. Compiler-provided contexts, including the language at the source argument's original position, determine header interpretation.
@@ -51,48 +68,48 @@ The integration repository preserves the frozen 27 buildable fixtures, independe
 
 ## Export one compiler-configured AST
 
-To inspect one C or C++ translation unit under a compile database command, use
-`--cCompileCommands` with the single-file `--dumpAST` mode:
+To inspect one translation unit, select a source file and provide its compilation database.
 
 ```sh
-node --import tsx src/main.ts --language c --dumpAST \
+node --import tsx src/main.ts --language c-cpp --dumpAST \
   --sourcePath /path/to/project/src/file.c \
-  --cCompileCommands /path/to/build/compile_commands.json \
+  --compileCommands /path/to/build/compile_commands.json \
   --report /path/to/new-ast.json
 ```
 
-Use `--language cpp` for a C++ command. The report path must not already exist;
-without `--report`, the JSON is written to stdout. This differs from the legacy
+The same command accepts a C++ file. The report path must not already exist.
+Without `--report`, the JSON is written to stdout. This differs from the legacy
 single-file exporter, which can overwrite an existing report. A source file with
 multiple distinct compilation entries is rejected and the error lists their IDs;
 pass `--cCompileEntry <ID>` to choose one explicitly. Identical entries are
 considered one command. Other C preprocessor CLI flags do not combine with this
 mode; use the build's compilation command instead.
 
-This mode runs the recorded direct `clang`, `gcc`, `cc` or C++ driver with a
-conservative allowlist of preprocessing options. Unsupported options, including
-compiler forwarding flags, are reported as errors rather than silently ignored.
-Only use a compilation database whose compiler commands you trust. The command
-uses the current process environment; a compilation database does not record the
-original build environment. No object file is produced.
+The default Clang backend uses a direct Clang compile command. It retains system
+declarations while Clang resolves names and types, then excludes system
+definitions from the exported tree. The preprocessed text keeps its compiler
+line markers. `loc` refers to that text. `_meta.originalLocation` records the
+presumed source file and start line. Original columns and end ranges are unknown.
 
-The AST contains the selected configuration only. System-header contents are
-masked, while project headers are retained. `loc` refers to preprocessed input;
-`_meta.originalLocation` records the presumed original file and **start line**
-from compiler line markers. Original columns and end ranges are not inferred.
-The root's `_meta.compilerDump` records the selected command, the masking policy,
-compiler stderr, and whether tree-sitter recorded syntax errors. A successful
-export with zero syntax errors does not establish full semantic coverage.
+The root's `_meta.compilerDump` records the selected command, backend, header
+policy, and conversion status. A successful export may have
+`partial_conversion` when some language features have only partial mappings.
+The optional `--astBackend tree-sitter` export masks system headers before
+parsing. The unified Clang backend does not mask those headers.
+
+Choose a trusted compilation database. Supply the original build environment
+when needed. Unsupported compiler options produce diagnostics. Export does
+not create object files.
 
 ## Export a compiler-configured build target
 
 The compile-database exporter also supports `--dumpAllAST`. Pass the source
-root, a compilation database for the target, and a new report directory.
+root, the target compilation database and a new output directory. Add `--buildProfile` to restrict the export to a specific build.
 
 ```sh
-node --import tsx src/main.ts --language c --dumpAllAST \
+node --import tsx src/main.ts --language c-cpp --dumpAllAST \
   --sourcePath /path/to/project \
-  --cCompileCommands /path/to/build/compile_commands.json \
+  --compileCommands /path/to/build/compile_commands.json \
   --report /path/to/new-report-directory
 ```
 
@@ -103,103 +120,71 @@ entry IDs. Select the intended build target when generating or filtering the
 compilation database.
 
 `manifest.json` records each entry, output, duration, and failure or syntax
-status. Entries run sequentially. A compiler failure is recorded and later
+status. The unified entry runs independent units concurrently, up to six by default. Use `--workerCount 1` for a serial run. Results follow the selection order. A compiler failure is recorded and later
 entries continue. The process exits with code 2 when any entry fails. ASTs with
 syntax diagnostics retain their diagnostics and have `syntax_errors` status.
 Use a new output directory for each experiment.
 
 ## Experimental Clang AST frontend
 
-The compiler-configured exporter accepts `--cAstBackend clang`. This frontend
-converts the compiler's AST JSON into YASA UAST. It requires a direct Clang
+The unified exporter defaults to `--astBackend clang`. This frontend
+converts the selected Clang AST nodes into YASA UAST. It requires a direct Clang
 compilation command and the target's working headers, generated files and macros.
 
 ```sh
-node --import tsx src/main.ts --language cpp --dumpAST \
+node --import tsx src/main.ts --language c-cpp --dumpAST \
   --sourcePath /path/to/project/src/file.cpp \
-  --cCompileCommands /path/to/build/compile_commands.json \
-  --cAstBackend clang --report /path/to/new-clang-uast.json
+  --compileCommands /path/to/build/compile_commands.json \
+  --astBackend clang --report /path/to/new-clang-uast.json
 ```
 
 Use the same flag with `--dumpAllAST` to export the selected compilation database
 entries. `manifest.json` identifies the frontend and records
 `conversionDiagnostics` for each successful export. Each partial conversion has
 `partial_conversion` status. Compiler failures remain failed entries with a
-nonzero final exit code. `--cAstBackend tree-sitter` selects the default frontend.
+nonzero final exit code. `--astBackend tree-sitter` explicitly selects the older syntax frontend.
 
 The native input includes compiler line markers. Byte offsets are interpreted
 against that exact preprocessed input, then mapped to presumed original start
 lines. Project header definitions participate in the UAST. System definitions
 are excluded from the standalone export. Original columns remain unknown.
 
-### Build a C call graph with Clang
+### Build a project call graph
 
-The single-language C analyzer uses Tree-sitter by default. Select Clang to read
-macros and include paths from the translation units in a build target's
-`compile_commands.json`. Run this command from the engine directory.
+Configure the target with Clang and select its linked objects in the build profile. Use separate fresh report directories for the two commands.
 
 ```sh
-node --import tsx src/main.ts --language c --sourcePath /path/to/project \
-  --cAstBackend clang --cCompileCommands /path/to/build/compile_commands.json \
-  --checkerIds callgraph --dumpAllCG --report /path/to/report
+node --import tsx src/main.ts --language c-cpp \
+  --sourcePath /path/to/project --compileCommands /path/to/compile_commands.json \
+  --buildProfile /path/to/profile.json --dumpAllAST --report /path/to/trees
+
+node --import tsx src/main.ts --language c-cpp \
+  --sourcePath /path/to/project --compileCommands /path/to/compile_commands.json \
+  --buildProfile /path/to/profile.json --callgraphOnly --dumpAllCG --report /path/to/graph
 ```
 
-The analyzer compiles C entries in the source path and maps active declarations
-back to the project's C source files and headers. When several translation
-units expand a declaration at the same header location, the first expansion is
-retained. Use a compilation database for a single configuration. Selecting a
-header alone requires examining the database's C translation units for active
-declarations in that header. A macro defined locally before a shared include can
-therefore select a different call target in a later translation unit at the same
-site. A function with a textual include inside its body also retains its enclosing
-file's coordinate space for those included statements. The `RAW_CLANG` log entry includes the translation
-unit count, compiler output size and converter diagnostics.
-`sourceFilesWithoutCompileCommands` lists project C source files with no
-matching compilation entry. The analyzer retains those included by a selected
-translation unit, even if preprocessing leaves them empty. `skippedSourceFiles`
-lists the remainder, excluded from the analysis file count. An empty translation
-unit selection or a failed compiler invocation returns a nonzero status.
+The graph command accepts `--checkerIds callgraph` as an alternative to `--callgraphOnly`. Both invoke the common symbolic call-graph checker. A single `CFamilyAnalyzer` instance owns each link domain. It records direct calls, function-pointer assignments, callback registrations and candidate targets. No standalone graph is built from the compiler's direct references. Public project graph commands using the historical `--language c` or `--language cpp` show the migration command.
 
-Clang defaults to `clang` on the executable search path and streams its AST JSON
-directly. To emit only project declarations, build the optional plugin with the
-headers and libraries from the same LLVM/Clang installation as the driver.
-Clang plugins use the compiler's C++ ABI.
+The public language is `c-cpp` for all three workloads. The isolated worker in `src/interface/c-family-analysis-worker.ts` uses the internal `cpp` runtime and explicitly selects `CFamilyAnalyzer`. This worker reads already converted UASTs. It takes each unit's language from its selected compile command and does not start a second source parser. Use `--callgraphOnly` or `--checkerIds callgraph` for graph-only timing. Adding just `--dumpAllCG` to a normal scan also runs the configured analysis.
 
-```sh
-LLVM_PREFIX=/path/to/llvm
-cmake -S native/clang-project-ast -B build/clang-project-ast \
-  -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$LLVM_PREFIX/lib/cmake/llvm" -DClang_DIR="$LLVM_PREFIX/lib/cmake/clang" \
-  -DCMAKE_C_COMPILER="$LLVM_PREFIX/bin/clang" -DCMAKE_CXX_COMPILER="$LLVM_PREFIX/bin/clang++"
-cmake --build build/clang-project-ast
-node --import tsx src/main.ts --language c --sourcePath /path/to/project \
-  --cAstBackend clang --cCompileCommands /path/to/build/compile_commands.json \
-  --cCompiler "$LLVM_PREFIX/bin/clang" --cClangPlugin build/clang-project-ast/yasa-project-ast.so \
-  --workerCount 4 --checkerIds callgraph --dumpAllCG --report /path/to/report
-```
+The graph includes candidates from function-pointer parameters, forwarded
+callbacks, and typed callback fields. Supported C++ patterns include local
+static methods and callbacks stored by a known constructor or a typed
+`std::queue` element. A candidate edge does not prove that the callback runs.
+The analyzer does not simulate queue order, and dynamic dispatch can remain
+partial. Check both diagnostics and target locations in `callgraph.json`.
 
-For Homebrew LLVM, set `LLVM_PREFIX=$(brew --prefix llvm)`.
+### Shared frontend acceleration
 
-For repeated CLI use, compile the engine to CommonJS once from the engine
-directory. The following invocation starts a fresh analysis with one worker.
+Build the [native helper and driver](../native/clang-extractor/README.md) against the Clang 23 installation used by the compilation database. The scanner discovers the local build or accepts `YASA_NATIVE_CLANG_EXTRACTOR`. The default `auto` selection can retry a unit with Clang's JSON AST reader. Use `--nativeExtractor required` to diagnose incompatibilities and `--nativeExtractor off` for a Clang CLI baseline. The selection applies to C and C++.
 
-```sh
-./node_modules/.bin/tsc -p tsconfig.json
-node dist/main.js --language c --sourcePath /path/to/project \
-  --cAstBackend clang --cCompileCommands /path/to/build/compile_commands.json \
-  --cCompiler "$LLVM_PREFIX/bin/clang" --cClangPlugin build/clang-project-ast/yasa-project-ast.so \
-  --workerCount 1 --checkerIds callgraph --dumpAllCG --report /path/to/report
-```
+1. A pool prepares the ordered compilation entries. A resident driver handles dependency snapshots and `-E`. Each unit retains its own flags, line map and input bytes.
+2. The native extractor starts a fresh Clang compiler instance per unit. It reuses the PR #15 writer and its per-unit token-position and type-spelling caches. For both languages the pool can share the largest previously seen compatible expanded header prefix. An inner header is eligible only when the preceding wrappers contain no code or pragmas. The cache is scoped to one run and separates language, driver, semantic flags, directory, environment and expanded bytes. Preprocessing still runs per unit.
+3. The compiler adapter converts selected nodes to UAST with declaration IDs. Symbol binding respects translation-unit-local declarations, C++ methods and overloads. A private compact transfer is available to graph-only jobs. The public AST export retains the standalone tree and original source mapping.
 
-CMake also builds `yasa-clang-driver` next to the plugin. With a matching
-compiler, `--workerCount 1` keeps one Clang process alive and creates a fresh
-compiler instance for each translation unit. A higher count lets Clang parse
-independent units concurrently. YASA consumes the results in database order.
-The `transport` field in `RAW_CLANG` records which path ran.
+Inspect `manifest.json` for exports and `analysis-manifest.json` for graph jobs. Each unit records `frontend.actual`. A partial conversion keeps its diagnostics. An exported tree or a graph with edges does not imply complete semantics.
 
-Units with identical flags and the same initial header may share a precompiled
-header during the scan. The first unit uses the full source. Clang checks the
-include guard and context-sensitive macros before YASA enables reuse.
-`precompiledHeaderUnits` reports how many units used it.
+In `phase-timings.json`, `residentDriverJobs` counts dependency and preprocessing requests served by the paired driver. `expandedPchUnits` counts units using a precompiled prefix. The per-unit totals such as `nativeExtractMs` and `fusedConversionMs` overlap across workers. Use `totalMs` for the internal elapsed time. The preparation phase includes native extraction and early conversion. `uastConversionMs` includes late binding and transfer. `callgraphBuildMs` is part of `workerWallMs`.
 
 ### Analyze a mixed C and C++ build profile
 

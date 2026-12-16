@@ -1,0 +1,136 @@
+import * as assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { after, before, describe, it } from 'mocha'
+import { countedLoopTest, foldConstant, maxTailSteps, proveTailSteps } from '../../../src/engine/analyzer/c-family/c/c-const-eval'
+import CFamilyAnalyzer = require('../../../src/engine/analyzer/c-family/c-family-analyzer')
+const Analyzer = require('../../../src/engine/analyzer/common/analyzer')
+
+describe('C expression and storage semantics', function () {
+  this.timeout(60_000)
+  let dir: string
+  let ast: any
+  const fn = (name: string) => ast.body.find((n: any) => n.type === 'FunctionDefinition' && n.id.name === name)
+  before(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-c-expression-'))
+    const file = path.join(dir, 'expressions.c')
+    const db = path.join(dir, 'compile_commands.json')
+    const out = path.join(dir, 'unit.json')
+    fs.writeFileSync(file, `
+      union Number { int left; int right; };
+      union Other { double left; int right; };
+      struct Pair { int left; int right; };
+      int shared(void) { union Number u = {.right = 7}; return u.right; }
+      int separate(struct Pair p) { return p.right; }
+      int mixed(union Other v) { return v.right; }
+      int first(int *p);
+      int array(void) { int a[4] = {2}; return first(a); }
+      int pointer(int *p) { return first(p); }
+      int side(void);
+      int order(int n) { return (side(), n); }
+      int logic(int n) { return (n && 0) || (n || 1); }
+      int effect(void) { return side() && 0; }
+      int observed(volatile int x) { return x && 0; }
+      void change(int *p);
+      void bounds(int stop) {
+        for (int j=7; j<7; ++j) side();
+        for (int j=5; j>=5; j--) side();
+        for (int j=0; j<stop; ++j) side();
+        for (int j=0; j<1; ++j) change(&j);
+        for (int j=0; j<1; ++j) j -= 2;
+        for (int j=0; j<1; ++j) stop += j;
+      }
+      int down(int i) { if(i <= 2) return i; return down(i - 2); }
+      int up(int i) { if(i > 2) return i; return up(i + 1); }
+      int divergent(int i) { if(i <= 0) return i; return divergent(i + 1); }
+      int nonTail(int i) { if(i <= 0) return i; return 1 + nonTail(i - 1); }
+    `)
+    fs.writeFileSync(db, JSON.stringify([{ file, directory: dir, arguments: ['clang', '-std=c11', '-c', file] }]))
+    const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--language', 'c-cpp',
+      '--dumpAST', '--sourcePath', file, '--compileCommands', db, '--report', out],
+    { cwd: path.resolve(__dirname, '../../..'), encoding: 'utf8' })
+    assert.equal(child.status, 0, child.stdout + child.stderr)
+    ast = JSON.parse(fs.readFileSync(out, 'utf8'))
+  })
+  after(() => { if (dir) fs.rmSync(dir, { recursive: true, force: true }) })
+
+  it('shares a homogeneous union slot without renaming declarations or unrelated fields', () => {
+    const record = ast.body.find((n: any) => n.type === 'ClassDefinition' && n.id.name === 'Number')
+    assert.deepEqual(record.body.map((field: any) => field.id.name), ['left', 'right'])
+    const [local, read] = fn('shared').body.body
+    assert.equal(local.init.properties[0].key.name, 'left')
+    assert.equal(read.argument.property.name, 'left')
+    assert.equal(read.argument.property._meta.clangFieldSpelling, 'right')
+    for (const name of ['mixed', 'separate']) assert.equal(fn(name).body.body[0].argument.property.name, 'right')
+  })
+
+  it('distinguishes an array decay from an existing pointer argument', () => {
+    const [local, ret] = fn('array').body.body
+    const arg = ret.argument.arguments[0]
+    assert.equal(arg._meta.clangArrayDecay.declaration, local.id._meta.clangDeclarationId)
+    assert.equal(arg._meta.clangArrayDecay.type, 'int *')
+    assert.equal(fn('pointer').body.body[0].argument.arguments[0]._meta.clangArrayDecay, undefined)
+  })
+
+  it('evaluates the comma operands once, in order, and returns the last value', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    const visits: string[] = []
+    analyzer.processInstruction = (_: any, expr: any) => { visits.push(expr.type); return expr }
+    const expr = fn('order').body.body[0].argument
+    assert.equal(analyzer.processBinaryExpression({}, expr, {}), expr.right)
+    assert.deepEqual(visits, ['CallExpression', 'Identifier'])
+  })
+
+  it('folds nested short-circuit identities without eliminating calls', () => {
+    const expr = fn('logic').body.body[0].argument
+    assert.equal(foldConstant(expr.left), 0)
+    assert.equal(foldConstant(expr.right), 1)
+    assert.equal(foldConstant(fn('effect').body.body[0].argument), undefined)
+    assert.equal(foldConstant(fn('observed').body.body[0].argument), undefined)
+    assert.equal(foldConstant({ type: 'Sequence', expressions: [{ type: 'CallExpression' }, expr.left] }), undefined)
+  })
+
+  it('checks ascending and descending loops and declines an escaping or unknown counter', () => {
+    const [empty, once, unknown, escape, modified, readOnly] = fn('bounds').body.body
+    assert.equal(countedLoopTest(empty, 0), 0)
+    assert.equal(countedLoopTest(once, 0), 1)
+    assert.equal(countedLoopTest(once, 1), 0)
+    assert.equal(countedLoopTest(unknown, 0), undefined)
+    assert.equal(countedLoopTest(escape, 1), undefined)
+    assert.equal(countedLoopTest(modified, 1), undefined)
+    Object.defineProperty(readOnly.body, 'runtimeState', { enumerable: true, get() { throw Error('unexpected state traversal') } })
+    assert.equal(countedLoopTest(readOnly, 1), 0)
+  })
+
+  it('bounds tail recursion in either direction and rejects unproved cases', () => {
+    const steps = (name: string, value: number) => {
+      const def = fn(name)
+      return proveTailSteps(def, def.body.body[0], { vtype: 'primitive', type: 'Literal', value })?.remaining
+    }
+    assert.equal(steps('down', 9), 4)
+    assert.equal(steps('up', 0), 3)
+    assert.equal(steps('up', 5), 0)
+    assert.equal(steps('down', 4 + maxTailSteps * 2), undefined)
+    assert.equal(steps('divergent', 3), undefined)
+    assert.equal(steps('nonTail', 3), undefined)
+  })
+
+  it('admits re-entry only for the proved C function, call site and depth', () => {
+    const def = fn('down')
+    const tail = proveTailSteps(def, def.body.body[0], { vtype: 'primitive', type: 'Literal', value: 7 })
+    assert.ok(tail)
+    const generic = Object.create(Analyzer.prototype)
+    assert.equal(generic.allowRecursiveCall(def, tail.call, 1), false)
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    analyzer.languageId = 'c'
+    analyzer.flow = { tail }
+    assert.equal(analyzer.allowRecursiveCall(def, tail.call, 1), true)
+    assert.equal(analyzer.allowRecursiveCall(def, tail.call, maxTailSteps + 1), false)
+    assert.equal(analyzer.allowRecursiveCall(fn('up'), tail.call, 1), false)
+    assert.equal(analyzer.allowRecursiveCall(def, { ...tail.call }, 1), false)
+    analyzer.languageId = 'cpp'
+    assert.equal(analyzer.allowRecursiveCall(def, tail.call, 1), false)
+  })
+})

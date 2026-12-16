@@ -129,7 +129,7 @@ function makeFullCallGraph(analyzer: any): void {
   config.loadExternalRule = true
   const backupCheckerManager = analyzer.checkerManager
   analyzer.checkerManager = newCheckerManager
-  const watchCGlobals = config.language === 'c' || analyzer.hasCUnits === true
+  const watchCGlobals = config.language === 'c' || analyzer.supportsCNamespaceJoins === true
   if (watchCGlobals) beginCNamespaceJoins(analyzer.topScope)
   try {
     interpretCallGraphFunctions(analyzer)

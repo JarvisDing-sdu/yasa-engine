@@ -186,13 +186,13 @@
   },
   {
     "checkerId": "taint_flow_c_input",
-    "checkerPath": "checker/taint/c/c-default-taint-checker.ts",
+    "checkerPath": "checker/taint/c-family/c/c-default-taint-checker.ts",
     "description": "C污点分析checker，以调用图根函数（含main）为entrypoint，main的argv/envp与ruleconfig库函数为source",
     "demoRuleConfigPath": "resource/example-rule-config/rule_config_c.json"
   },
   {
     "checkerId": "taint_flow_cpp_input",
-    "checkerPath": "checker/taint/cpp/cpp-default-taint-checker.ts",
+    "checkerPath": "checker/taint/c-family/cpp/cpp-default-taint-checker.ts",
     "description": "C++污点分析checker，source/sink与entrypoint选择同C，支持命名空间",
     "demoRuleConfigPath": "resource/example-rule-config/rule_config_cpp.json"
   },

@@ -7,16 +7,21 @@ import { readCompilerDeclarations, typePredicateWrappers } from './compiler-decl
 import { supportsIndexedAssignment } from './indexed-reference'
 import type { ConstantResolver } from './compiler-constants'
 import { decodeClangString } from './clang-string'
+import { memberTarget, stableBindingOwner, type LocalCppBindings } from './clang-cpp-bindings'
 
 type Ast = { kind?: string; id?: string; name?: string; inner?: Ast[]; [key: string]: any }
-type Context = { scopes: string[]; languageLinkage: string; inFunction?: boolean; inTemplate?: boolean; aggregateFieldDefault?: boolean; defaultStack?: string[]; localTypes?: Set<string>; fixedPointers?: Map<string, Destruction>; bindingObject?: { id: string; name: string }; cLabels?: { unindexedBody?: Ast } }
+type Context = { scopes: string[]; languageLinkage: string; inFunction?: boolean; inTemplate?: boolean; aggregateFieldDefault?: boolean; defaultStack?: string[]; localTypes?: Set<string>; fixedPointers?: Map<string, Destruction>; bindingObject?: { id: string; name: string }; cppBindings?: LocalCppBindings; cLabels?: { unindexedBody?: Ast } }
 type Destruction = {
   owner: string; trivial: boolean; method?: Ast; implicitBody: boolean; simpleMembers: boolean
   virtual: boolean; final: boolean; hasBases: boolean; plainLayout: boolean; declaresDeallocator: boolean
   polymorphic?: boolean
+  bindingFields?: string[]
+  referenceFields?: Map<number, string>
   lookupBlockers: Set<string>
 }
 type DefaultValue = { node: Ast; context: Context }
+type VirtualSlot = { signature: string; exact: boolean; dynamic: boolean }
+type VirtualTarget = { slot: VirtualSlot; owner: string; symbol: string; id: string }
 const formalParameterKinds = new Set(['TemplateTypeParmDecl', 'NonTypeTemplateParmDecl', 'TemplateTemplateParmDecl'])
 type TemplateParameter = {
   kind: string; name?: string; depth?: number; index?: number; pack: boolean; type?: string
@@ -43,6 +48,7 @@ function substitutedArgument(node: Ast): Ast | undefined {
   return replacement?.kind && !replacement.kind.endsWith('Decl') ? replacement : undefined
 }
 const canonicalType = (node: Ast) => node.type?.desugaredQualType || node.type?.qualType || ''
+const functionPointerPattern = /^(.*?)\(\s*\*\s*(?:(?:const|volatile|restrict)\s*)*\)\s*\((.*)\)$/
 const scalarValueType = (node: Ast) => canonicalType(node).replace(/\bconst\b/g, '').trim()
 // Clang prints argument lists with spaces after commas, while record names
 // are assembled from individual TemplateArguments. Preserve quoted tokens.
@@ -51,6 +57,24 @@ const ordinaryScalar = (type: string) => !/\bvolatile\b/.test(type) && (isArithm
 // Some libc++ ASTs retain only the public typedef on the receiver of operator[].
 const standardStringAliases: Readonly<Record<string, string>> = {
   string: 'char', wstring: 'wchar_t', u8string: 'char8_t', u16string: 'char16_t', u32string: 'char32_t',
+}
+function fixedVector(node?: Ast) {
+  if (!node) return
+  const type = canonicalType(node)
+  const vector = /^__attribute__\(\(__vector_size__\((\d+) \* sizeof\(([^()]+)\)\)\)\)\s+(.+)$/.exec(type)
+  const extended = /^(.+) __attribute__\(\(ext_vector_type\((\d+)\)\)\)$/.exec(type)
+  const length = Number(vector?.[1] ?? extended?.[2])
+  const element = vector?.[2] ?? extended?.[1]
+  if (
+    !element ||
+    !Number.isSafeInteger(length) ||
+    length < 1 ||
+    !isArithmetic(element) ||
+    /\bvolatile\b/.test(element) ||
+    (vector && element !== vector[3])
+  )
+    return
+  return { length, element }
 }
 function fixedStdArray(type: string) {
   const match = /^(?:const )?std::(?:__\w+::)?array<([^<>,]+),\s*([1-9]\d*)>$/.exec(type)
@@ -154,13 +178,39 @@ export class ClangUastConverter {
   private readonly body: any[] = []
   private readonly recordFields = new Map<string, Array<string | undefined>>()
   private readonly recordMembers = new Map<string, Set<string>>()
+  private readonly scalarFields = new Map<string, Set<string>>()
+  private readonly hiddenFieldNames = new Map<string, string>()
+  private readonly unionSlots = new Map<string, string>()
+  private readonly referenceFieldIds = new Set<string>()
   private readonly fixedVirtuals = new Set<string>()
-  private readonly virtualMethods = new Map<string, Set<string>>()
+  private readonly virtualMethods = new Map<string, Map<string, VirtualTarget | undefined>>()
+  private readonly virtualDefinitions: VirtualSlot[] = []
+  private readonly virtualCallbacks = new Map<string, Map<string, string>>()
+
+  private readonly callbackInitializers = new Map<string, { index: number; arity: number }>()
+
   private readonly directBases = new Map<string, string>()
   private readonly constructorSymbols = new Map<string, Map<string, string | undefined>>()
   private readonly constructorBodies = new Set<string>()
+  private readonly callbackConstructors = new Set<string>()
+
+  private readonly callbackFields = new Map<string, string>()
+
   private readonly scalarOnlyConstructors = new Set<string>()
-  private readonly methodDeclarations = new Map<string, { owner: string; symbol: string; direct: boolean; staticallyBound: boolean }>()
+  private readonly methodDeclarations = new Map<
+    string,
+    {
+      owner: string
+      symbol: string
+      direct: boolean
+      staticallyBound: boolean
+      staticMember: boolean
+      conversion?: boolean
+      callbackFamily?: string
+      virtualSlot?: VirtualSlot
+    }
+  >()
+
   private readonly recordRoots = new Map<string, string>()
   private readonly importedRecords = new Map<string, string>()
   private readonly destruction = new Map<string, Destruction>()
@@ -184,11 +234,18 @@ export class ClangUastConverter {
   private readonly stringMethods = new Map<string, string>()
   private readonly subscriptCalls: any[] = []
   private readonly referenceAssignments: any[] = []
+  private readonly identityReferences = new Set<string>()
   private readonly constantMethods = new Map<string, { type: string; value: number | boolean } | { type: string; constantId: string }>()
   private readonly constantAliases = new Map<string, string>()
   private readonly constantLiterals = new Map<string, boolean | number>()
   private readonly seenVariableDefinitions = new Set<string>()
+  // Bound proofs are keyed by Clang declaration, never by spelling. Keep
+  // the original bound expression in the tree, including its reference.
+  private readonly literalArrayBounds = new Map<string, number>()
+
   private readonly variableTemplates = new Map<string, { declaration: any; initializer: Ast; type: string }>()
+  private readonly explicitDefinitions: any[] = []
+
   private readonly templateReferences: Array<{ id: string; expression: any; read: boolean }> = []
   private bindingSequence = 0
   private readonly instantiatedPackSizes = new WeakMap<Ast, number>()
@@ -265,15 +322,28 @@ export class ClangUastConverter {
 
   private identifier(name: string, node: Ast, declarationId?: string): any {
     const located = node.loc ? { ...node, range: { begin: node.loc, end: node.loc } } : node
-    const id: any = this.attach(UAST.identifier(name), located)
-    if (declarationId) id._meta.clangDeclarationId = declarationId
+    const storage = declarationId && this.hiddenFieldNames.get(declarationId)
+    const id: any = this.attach(UAST.identifier(storage || name), located)
+    // A generated local has no token of its own. Its borrowed position can
+    // coincide with a function name in the compiler's reference index.
+    if (!declarationId && name.startsWith('<') && name.endsWith('>')) id._meta = { ...id._meta, clangSynthetic: true }
+    if (declarationId) {
+      id._meta.clangDeclarationId = declarationId
+      if (storage) id._meta.clangFieldSpelling = name
+      const field = this.callbackFields.get(declarationId)
+      if (field) {
+        id._meta.clangCallbackField = field
+        const init = this.callbackInitializers.get(declarationId)
+        if (init) id._meta.clangCallbackInitializer = init
+      }
+    }
     return id
   }
 
   private type(spelling = ''): any {
     const text = spelling.trim()
     let result: any
-    const functionPointer = /^(.*?)\(\s*\*\s*\)\s*\((.*)\)$/.exec(text)
+    const functionPointer = functionPointerPattern.exec(text)
     const array = /^(.*?)((?:\[\d*\])+)$/.exec(text)
     const pointer = /^(.*?)\*\s*(?:(?:const|volatile|restrict)\s*)*$/.exec(text)
     if (functionPointer) {
@@ -322,6 +392,22 @@ export class ClangUastConverter {
     for (const node of nodes) {
       if (node.kind === 'UsingShadowDecl') this.indexImportedRecord(node, context.scopes)
       else if (!node.isImplicit && this.includesDeclaration(node)) retained.push(this.visit(node, context))
+      else if (
+        node.kind === 'CXXMethodDecl' &&
+        node.isImplicit &&
+        node.isUsed &&
+        node.name === 'operator=' &&
+        node.explicitlyDefaulted === 'default' &&
+        node.inner?.some((child) => child.kind === 'CompoundStmt') &&
+        this.includesDeclaration(node)
+      ) {
+        // This is the body materialized by Clang for a used copy/move
+        // assignment. Its base and member assignments may call user code.
+        // Skip implicit prototypes and deleted or unevaluated operators.
+        const definition = this.visit(node, context)
+        definition._meta.clangImplicitAssignment = true
+        retained.push(definition)
+      }
     }
     return this.flatten(retained)
   }
@@ -342,6 +428,52 @@ export class ClangUastConverter {
     return UAST.isExpression(result) && !UAST.isStatement(result) ? this.attach(UAST.expressionStatement(result), node!) : result
   }
 
+  /** Clang JSON omits the implicit destructor calls at the end of a block.
+   * Register cleanup only after a successful initialization. Nest finalizers
+   * in reverse declaration order so a return or throw also exits the scopes. */
+  private compound(node: Ast, children: Ast[], context: Context): any {
+    const body = this.flatten(children.map(child => this.statement(child, context)))
+    if (!context.cppBindings || !this.destruction.size) return this.attach(UAST.scopedStatement(body), node)
+    let cleanups: Map<string, { declaration: Ast; record: Destruction }> | undefined
+    for (const child of children) {
+      if (child.kind !== 'DeclStmt') continue
+      for (const decl of child.inner || []) {
+        if (decl.kind !== 'VarDecl' || !decl.id || !decl.name || decl.storageClass || decl.isImplicit ||
+            decl.tls || decl.nrvo || decl.inner?.length !== 1 ||
+            !['InitListExpr', 'CXXConstructExpr'].includes(decl.inner[0].kind || '')) continue
+        const type = canonicalType(decl).replace(/^const /, '')
+        if (ordinaryScalar(type) || /[&\]]$/.test(type)) continue
+        const record = this.destructionRecord(type, context)
+        if (!record?.method?.id || !record.method.name || record.trivial || record.implicitBody ||
+            record.hasBases || !record.simpleMembers || !/\bnoexcept(?:\(true\))?$/.test(canonicalType(record.method))) continue
+        cleanups ??= new Map()
+        cleanups.set(decl.id, { declaration: decl, record })
+      }
+    }
+    if (cleanups) {
+      for (let i = body.length - 1; i >= 0; i--) {
+        const item = body[i]
+        const cleanup = item.type === 'VariableDeclaration' && cleanups.get(item.id?._meta?.clangDeclarationId)
+        if (!cleanup) continue
+        const { declaration, record } = cleanup
+        const method = record.method!
+        const end = { range: { begin: node.range?.end, end: node.range?.end } }
+        const receiver = this.identifier(declaration.name!, end, declaration.id)
+        const member = this.attach(UAST.memberAccess(receiver, this.identifier(method.name!, end, method.id), false), end)
+        member._meta.clangDestructorOwner = record.owner
+        member._meta.clangDestructorSymbol = method.mangledName
+        const call = this.attach(UAST.callExpression(member, []), end)
+        call._meta.clangAutomaticDestructor = declaration.id
+        const finalizer = this.attach(UAST.expressionStatement(call), end)
+        const rest = body.splice(i + 1)
+        body.push(rest.length
+          ? this.attach(UAST.tryStatement(this.attach(UAST.scopedStatement(rest), declaration), [], finalizer), declaration)
+          : finalizer)
+      }
+    }
+    return this.attach(UAST.scopedStatement(body), node)
+  }
+
   /** Clang can defer a whole paren-list even when the destination is already a scalar. */
   private directInitializer(node: Ast | undefined, declaration: Ast, context: Context): any {
     if (node?.kind !== 'ParenListExpr') return this.expression(node, context)
@@ -357,6 +489,9 @@ export class ClangUastConverter {
           return this.attach(UAST.literal(null, 'null'), arg)
         }
         const enumValue = arg.referencedDecl?.kind === 'EnumConstantDecl'
+        // Newer Clang omits desugaredQualType on a field whose enum belongs to this class.
+        if (enumValue && declaration.kind === 'FieldDecl' && source === [...context.scopes, target].join('::'))
+          return this.expression(arg, context)
         if (source === target && (pointer || isArithmetic(target) || enumValue)) return this.expression(arg, context)
         if (isArithmetic(target) && isArithmetic(source) && !/\bvolatile\b/.test(source)) {
           return this.attach(UAST.castExpression(this.expression(arg, context), this.type(target)), node)
@@ -369,6 +504,32 @@ export class ClangUastConverter {
   private variable(node: Ast, context: Context): any {
     const values = (node.inner || []).filter(child => !child.kind?.endsWith('Attr'))
     const initializer = node.isBitfield && !node.hasInClassInitializer ? undefined : values.at(-1)
+    if (context.cppBindings && this.virtualMethods.size && node.kind === 'VarDecl' && node.id && !node.storageClass && initializer) {
+      const locals = context.cppBindings
+      const declared = canonicalType(node)
+      let exact: string | undefined
+      // A local value has its declared dynamic type. A reference to that same
+      // object keeps the type across a non-virtual base conversion. Never infer
+      // it from a reference parameter, a pointer, or an arbitrary factory.
+      if (declared.endsWith(' &')) {
+        const input = beforeUpcast(initializer)
+        if (input.kind === 'DeclRefExpr') exact = locals.exactReceivers?.get(input.referencedDecl?.id)
+      } else if (initializer.kind === 'CXXConstructExpr' || initializer.kind === 'InitListExpr') {
+        const type = declared.replace(/^const /, '')
+        if (this.virtualMethods.get(type)?.size && !context.localTypes?.has(type) && !context.localTypes?.has('*')) exact = type
+      }
+      if (exact) (locals.exactReceivers ??= new Map()).set(node.id, exact)
+    }
+    if (
+      node.kind === 'VarDecl' &&
+      node.id &&
+      initializer &&
+      /^const (?:unsigned )?(?:int|long|long long)$/.test(canonicalType(node)) &&
+      scalarValueType(node) === canonicalType(initializer)
+    ) {
+      const value = this.enumConstant(initializer)
+      if (value !== undefined && value >= 0n && value <= 0xffffn) this.literalArrayBounds.set(node.id, Number(value))
+    }
     if (node.isBitfield && !node.name) {
       const padding: any = this.attach(UAST.noop(), node)
       padding._meta.bitfield = { unnamed: true, width: this.expression(values[0], context), type: this.type(node.type?.qualType) }
@@ -385,8 +546,30 @@ export class ClangUastConverter {
     const decl = UAST.variableDeclaration(this.identifier(node.name || this.unnamedParameters.get(node.id || '') || '_', node, node.id),
       initializer ? this.directInitializer(initializer, node, context) : null, false, this.type(node.type?.desugaredQualType || node.type?.qualType))
     const result: any = this.attach(decl, node)
-    if (node.kind === 'ParmVarDecl') result._meta.isParameter = true
+    if (node.kind === 'ParmVarDecl') {
+      result._meta.isParameter = true
+      // Only non-const scalar lvalue references require the caller's storage.
+      // A const reference may bind to a materialized conversion temporary.
+      const type = canonicalType(node)
+      if (type.endsWith('&')) {
+        const referred = type.slice(0, -1).trim()
+        if (ordinaryScalar(referred) && (!isArithmetic(referred) || !/\bconst\b/.test(referred)))
+          result._meta.clangWritableReference = true
+      }
+    }
     if (/&&?$/.test(node.type?.qualType || '')) result._meta.reference = node.type.qualType.endsWith('&&') ? 'rvalue' : 'lvalue'
+    // An lvalue reference to a local scalar shares storage. Keep the declaration
+    // for source navigation, and identify the storage on subsequent reads/writes.
+    if (context.cppBindings && node.kind === 'VarDecl' && node.id && !node.storageClass &&
+        result._meta.reference === 'lvalue' && initializer?.kind === 'DeclRefExpr' &&
+        ordinaryScalar(canonicalType(initializer)) &&
+        canonicalType(node).slice(0, -1).trim() === canonicalType(initializer) &&
+        !initializer.referencedDecl?.type?.qualType?.endsWith('&') &&
+        stableBindingOwner(context.cppBindings, initializer, [node])) {
+      const aliases = context.cppBindings.aliases ??= new Map()
+      aliases.set(node.id, { owner: initializer })
+      result._meta.clangReferenceTarget = initializer.referencedDecl.id
+    }
     if (node.storageClass) result._meta.storage = [node.storageClass]
     if (node.isBitfield) result._meta.bitfield = { width: this.expression(values[0], context) }
     if (context.scopes.length && !context.inFunction && node.kind === 'VarDecl') {
@@ -434,7 +617,13 @@ export class ClangUastConverter {
     const fields = this.subscriptOwnerFields.get(node.id) || this.subscriptOwnerFields.get(node.previousDecl)
     if (!fields) return
     if (body.inner?.length !== 1 || body.inner[0].kind !== 'ReturnStmt') return
-    const subscript = body.inner[0].inner?.[0]
+    let subscript = body.inner[0].inner?.[0]
+    // Returning a const reference can add a qualification conversion around
+    // the element. Do not strip conversions that materialize a new value.
+    while (subscript?.valueCategory === 'lvalue' && subscript.inner?.length === 1 &&
+        (subscript.kind === 'ParenExpr' || subscript.kind === 'ImplicitCastExpr' && subscript.castKind === 'NoOp')) {
+      subscript = subscript.inner[0]
+    }
     if (subscript?.valueCategory !== 'lvalue') return
     const indirect = subscript.kind === 'CXXOperatorCallExpr'
     if (indirect ? subscript.inner?.length !== 3 : subscript.kind !== 'ArraySubscriptExpr') return
@@ -514,10 +703,24 @@ export class ClangUastConverter {
       return prototype
     }
     if (node.kind === 'CXXConstructorDecl' && node.mangledName) this.constructorBodies.add(node.mangledName)
+    if (cpp && node.kind === 'FunctionDecl' && node.id && !node.variadic &&
+        parameters.length === 1 && body.kind === 'CompoundStmt' && body.inner?.length === 1) {
+      const statement = body.inner[0]
+      const value = statement?.inner?.[0]
+      const parameter = canonicalType(parameters[0])
+      const returned = canonicalType(node).split('(')[0].trim()
+      if (parameter.endsWith('&') && parameter === returned && ordinaryScalar(parameter.slice(0, -1).trim()) &&
+          statement?.kind === 'ReturnStmt' && value?.kind === 'DeclRefExpr' &&
+          parameters[0].id && value.referencedDecl?.id === parameters[0].id) {
+        this.identityReferences.add(node.id)
+        if (node.previousDecl) this.identityReferences.add(node.previousDecl)
+      }
+    }
     if (node.name === 'operator[]') this.indexAccessor(node, body)
     const functionContext: Context = { ...context, inFunction: true }
     if (cpp) {
       functionContext.localTypes = new Set(context.localTypes)
+      functionContext.cppBindings = { body }
       functionContext.fixedPointers = new Map()
       this.indexFunctionBody(body, functionContext.localTypes)
     } else {
@@ -539,7 +742,14 @@ export class ClangUastConverter {
           : this.directInitializer(input, initializer.anyInit || {}, { ...context, inFunction: true })
         if (initializer.anyInit?.name) {
           return this.attach(UAST.expressionStatement(UAST.assignmentExpression(
-            UAST.memberAccess(UAST.thisExpression(), this.identifier(initializer.anyInit.name, initializer), false), value, '=', false,
+                UAST.memberAccess(
+                  UAST.thisExpression(),
+                  this.identifier(initializer.anyInit.name, initializer, initializer.anyInit.id),
+                  false
+                ),
+                value,
+                '=',
+                false
           )), initializer.inner?.[0] || node)
         }
         const owner = context.scopes.join('::')
@@ -611,16 +821,25 @@ export class ClangUastConverter {
     result._meta.languageLinkage = context.languageLinkage
     if (node.kind === 'CXXConstructorDecl') result._meta.isConstructor = true
     if (node.kind === 'CXXDestructorDecl') result._meta.isDestructor = true
+    const localMethod = (node.id && this.methodDeclarations.get(node.id)) || methodDeclaration
     const fixedVirtual = this.fixedVirtuals.has(node.id!) || this.fixedVirtuals.has(node.previousDecl)
     if (node.virtual || fixedVirtual || children.some(child => child.kind === 'OverrideAttr')) {
       result._meta.clangVirtual = { dispatch: fixedVirtual ? 'final' : 'dynamic', symbol: node.mangledName }
-      if (node.virtual && !fixedVirtual) this.unsupported.set('cpp_virtual_dispatch', (this.unsupported.get('cpp_virtual_dispatch') || 0) + 1)
+      if (node.virtual && !fixedVirtual) {
+        if (localMethod?.virtualSlot && !this.physicalSource) this.virtualDefinitions.push(localMethod.virtualSlot)
+        else this.unsupported.set('cpp_virtual_dispatch', (this.unsupported.get('cpp_virtual_dispatch') || 0) + 1)
+      }
     }
-    const localMethod = (node.id && this.methodDeclarations.get(node.id)) || methodDeclaration
-    if (node.kind === 'CXXMethodDecl' && localMethod?.staticallyBound) {
+    if ((node.kind === 'CXXMethodDecl' || node.kind === 'CXXConversionDecl') &&
+        (localMethod?.staticallyBound || localMethod?.virtualSlot)) {
       result._meta.clangSameUnitMethodDefinition = localMethod.symbol
+      if (localMethod.staticallyBound && !localMethod.direct) result._meta.clangMethodLocal = true
     }
-    if (node.kind === 'CXXMethodDecl' && methodDeclaration?.direct) {
+    // A static member decays to an ordinary function pointer, including in
+    // a local class. Its spelling alone does not distinguish two such classes.
+    if (localMethod?.callbackFamily) result._meta.clangVirtualCallback = localMethod.callbackFamily
+    if (localMethod?.staticMember && context.inFunction) result._meta.clangLocalStaticMethod = localMethod.symbol
+    if ((node.kind === 'CXXMethodDecl' || node.kind === 'CXXConversionDecl') && methodDeclaration?.direct) {
       result._meta.clangDirectMethodDefinition = methodDeclaration.symbol
     }
     return result
@@ -656,11 +875,59 @@ export class ClangUastConverter {
     return attached
   }
 
+  // Clang can intern the same dependent array type in several templates.
+  // Its pretty-printed bound can then be the parameter of an earlier header
+  // (also affected by which PCH was loaded). Use written parameters only for
+  // an exact array pattern. Keep defaults, expressions and complex types intact.
+  private nameArrayPattern(node: Ast, args: string[]): void {
+    if (!node.name || !args.some((s) => /\[[a-zA-Z_]\w*\]$/.test(s))) return
+    const offset = this.offset(node.loc)
+    if (offset === undefined) return
+    const nameEnd = offset + Buffer.byteLength(node.name)
+    if (this.bytes.subarray(offset, nameEnd).toString() !== node.name) return
+    const head = this.bytes.subarray(nameEnd, nameEnd + 4096).toString()
+    const written = /^\s*<([^<>{}();]+)>/.exec(head)?.[1].split(',')
+    if (!written || written.length > args.length) return
+    const params = (node.inner || []).filter((child) => formalParameterKinds.has(child.kind || ''))
+    for (const [index, item] of written.entries()) {
+      const array = /^([a-zA-Z_]\w*(?: \w+)*)((?:\[[a-zA-Z_]\w*\])+)$/.exec(
+        item
+          .trim()
+          .replace(/\s+/g, ' ')
+          .replace(/\s*([[\]])\s*/g, '$1')
+      )
+      const type = /^(.+?)((?:\[[a-zA-Z_]\w*\])+)$/.exec(args[index])
+      if (!array || !type) continue
+      const param = /^type-parameter-(\d+)-(\d+)$/.exec(type[1])
+      if (
+        array[1] !== type[1] &&
+        !(
+          param &&
+          params.some(
+            (p) =>
+              p.kind === 'TemplateTypeParmDecl' &&
+              p.name === array[1] &&
+              p.depth === Number(param[1]) &&
+              p.index === Number(param[2])
+          )
+        )
+      )
+        continue
+      const bounds = array[2].slice(1, -1).split('][')
+      if (
+        bounds.length === type[2].split('][').length &&
+        bounds.every((bound) => params.some((p) => p.kind === 'NonTypeTemplateParmDecl' && p.name === bound))
+      )
+        args[index] = array[0]
+    }
+  }
+
   private record(node: Ast, context: Context): any {
     const rootId = this.recordRoots.get(node.previousDecl) || node.previousDecl || node.id
     if (node.id && rootId) this.recordRoots.set(node.id, rootId)
     if (!node.completeDefinition) return this.attach(UAST.noop(), node)
     const arguments_ = (node.inner || []).filter(child => child.kind === 'TemplateArgument').map(child => child.type?.qualType ?? child.value ?? '?')
+    if (node.kind === 'ClassTemplatePartialSpecializationDecl') this.nameArrayPattern(node, arguments_)
     const name = (node.name || 'anonymous_record') + (arguments_.length ? '<' + arguments_.join(',') + '>' : '')
     // In Clang's semantic InitListExpr direct base subobjects precede the fields.
     // Anonymous aggregates occupy one slot; unnamed bitfields do not.
@@ -674,19 +941,54 @@ export class ClangUastConverter {
     result._meta.kind = node.tagUsed || 'class'
     result._meta.qualifiedName = qualifiedName
     if (this.options.language === 'c') {
+      // Same-type scalar members occupy the same bytes. Use the first field
+      // as the storage key on reads/writes, keeping every declaration intact.
+      // Bit fields and representation changes require a layout-aware model.
+      if (node.tagUsed === 'union') {
+        const fields = (node.inner || []).filter(child => child.kind === 'FieldDecl')
+        const type = fields.length ? canonicalType(fields[0]) : ''
+        if (fields.length > 1 && ordinaryScalar(type) && fields.every(field =>
+          field.id && field.name && !field.isBitfield && canonicalType(field) === type)) {
+          for (const field of fields) this.unionSlots.set(field.id!, fields[0].name!)
+          result._meta.clangUnionStorage = fields[0].name
+        }
+      }
       result.body.push(...this.declarations(node.inner || [], { ...context, scopes }))
       return result
     }
     for (const member of node.inner || []) {
-      if (member.kind === 'CXXMethodDecl' && member.id && member.mangledName) {
+      // The initializer and this->field must meet at the same declaration.
+      // Keep the owner to separate fields with the same spelling in other classes.
+      if (
+        member.kind === 'FieldDecl' &&
+        member.name &&
+        member.id &&
+        node.name &&
+        !context.inFunction &&
+        !context.inTemplate &&
+        functionPointerPattern.test(canonicalType(member))
+      )
+        this.callbackFields.set(member.id, qualifiedName + '.' + member.name)
+      // A complete-class context can use an enumerator declared later in the
+      // class. Bind by Clang declaration ID, including implicit successors.
+      if (member.kind === 'EnumDecl') this.enumEntries(member)
+      if ((member.kind === 'CXXMethodDecl' || member.kind === 'CXXConversionDecl') && member.id && member.mangledName) {
         // An implicit override need not have a virtual flag or an OverrideAttr in the JSON.
         // With polymorphic bases, keep dynamic dispatch unless this is a static member.
-        const mayInheritVirtual = node.bases?.length &&
-          (context.inTemplate || !node.definitionData || node.definitionData.isPolymorphic)
+        const mayInheritVirtual =
+          member.yasaVirtual ??
+          (node.bases?.length && (context.inTemplate || !node.definitionData || node.definitionData.isPolymorphic))
         const staticallyBound = !context.inFunction && (member.storageClass === 'static' ||
           !mayInheritVirtual && !member.virtual && !member.inner?.some(child => child.kind === 'OverrideAttr'))
         const direct = staticallyBound && !scopes.includes('anonymous_namespace') && !member.mangledName.includes('GLOBAL__N_')
-        this.methodDeclarations.set(member.id, { owner: scopes.join('::'), symbol: member.mangledName, direct, staticallyBound })
+        this.methodDeclarations.set(member.id, {
+          owner: scopes.join('::'),
+          symbol: member.mangledName,
+          direct,
+          staticallyBound,
+          staticMember: member.storageClass === 'static',
+          conversion: member.kind === 'CXXConversionDecl',
+        })
       }
     }
     const finalClass = node.inner?.some(child => child.kind === 'FinalAttr') === true
@@ -706,6 +1008,26 @@ export class ClangUastConverter {
         return isArithmetic(type) || /[*&]$/.test(type)
       })
       const children = node.inner || []
+      const data = children.filter(child => child.kind === 'FieldDecl')
+      // A reference data member is initialized with a location once. A later
+      // assignment through that member changes the referent, not the binding.
+      let referenceFields: Map<number, string> | undefined
+      if (!node.bases?.length && node.tagUsed !== 'union' && node.definitionData.isAggregate &&
+          !context.inTemplate && data.every(field => field.name && !field.isBitfield)) {
+        for (const [index, field] of data.entries()) {
+          const type = canonicalType(field)
+          if (!field.id || field.hasInClassInitializer || !type.endsWith('&') || type.endsWith('&&')) continue
+          const scalar = type.slice(0, -1).trim()
+          if (!ordinaryScalar(scalar) || /\bconst\b/.test(scalar) && !scalar.endsWith('*')) continue
+          referenceFields ??= new Map()
+          referenceFields.set(index, field.id)
+          this.referenceFieldIds.add(field.id)
+        }
+      }
+      const bindingFields = !node.bases?.length && node.tagUsed !== 'union' && node.definitionData.isAggregate &&
+        node.definitionData.copyCtor?.trivial && node.definitionData.dtor.trivial &&
+        data.every(field => field.id && field.name && !field.isBitfield && !field.mutable && ordinaryScalar(canonicalType(field)))
+        ? data.map(field => field.id!) : undefined
       const blockers = children.filter(c => c.name && /(?:Decl|Template)$/.test(c.kind || '')).map(c => c.name!)
       if (children.some(c => c.kind === 'UsingDirectiveDecl' || c.kind === 'UsingDecl')) blockers.push('*')
       const owner = scopes.join('::')
@@ -713,7 +1035,7 @@ export class ClangUastConverter {
         polymorphic: node.definitionData.isPolymorphic ? true : node.bases?.length ? undefined : false,
         implicitBody: !!candidate?.isImplicit || candidate?.explicitlyDefaulted === 'default',
         virtual: !!candidate?.virtual, final: finalClass || !!candidate?.inner?.some(c => c.kind === 'FinalAttr'),
-        hasBases: !!node.bases?.length, lookupBlockers: new Set(blockers),
+        hasBases: !!node.bases?.length, lookupBlockers: new Set(blockers), bindingFields, referenceFields,
         plainLayout: !children.some(c => c.kind === 'FieldDecl' || c.kind?.endsWith('Attr') && c.kind !== 'FinalAttr'),
         declaresDeallocator: children.some(c => c.name === 'operator delete' || c.kind === 'UsingDecl') })
     }
@@ -734,15 +1056,30 @@ export class ClangUastConverter {
       const baseType = (base.type?.desugaredQualType || base.type?.qualType || '').replace(/^(?:struct|class)\s+/, '')
       const candidates = [...context.scopes.map((_, i) => context.scopes.slice(0, context.scopes.length - i).join('::') + '::' + baseType), baseType]
       const known = candidates.find(name => this.recordMembers.has(name))
-      const hidesMember = known && declaredMembers.some(child => child.name && this.recordMembers.get(known)!.has(child.name) &&
-        !(child.kind === 'CXXMethodDecl' && this.virtualMethods.get(known)?.has(child.name + '|' + child.type?.qualType)))
-      if (node.bases.length === 1 && !base.isVirtual && known && !hidesMember && !context.inFunction) {
+      const hidden = known ? declaredMembers.filter(child => child.name && this.recordMembers.get(known)!.has(child.name) &&
+            !(
+              child.kind === 'CXXMethodDecl' &&
+              this.virtualMethods.get(known)?.has(`${child.name}|${child.type?.qualType}`)
+            )
+        ) : []
+      const distinctFields = known && !context.inTemplate && hidden.every(child =>
+        child.kind === 'FieldDecl' && child.id && !child.isBitfield && ordinaryScalar(canonicalType(child)) &&
+        this.scalarFields.get(known)?.has(child.name!))
+      if (node.bases.length === 1 && !base.isVirtual && known && (!hidden.length || distinctFields) && !context.inFunction) {
+        // Base::x and Derived::x occupy independent slots. Keep the base key
+        // intact for code compiled against Base, and qualify only the new slot.
+        for (const field of hidden) {
+          const storage = '<field:' + qualifiedName + '::' + field.name + '>'
+          this.hiddenFieldNames.set(field.id!, storage)
+          const index = fields.indexOf(field.name)
+          if (index >= 0) fields[index] = storage
+        }
         this.directBases.set(scopes.join('::'), known)
         result.supers = [this.identifier(known, node)]
         result._meta.clangInheritance = 'single_nonvirtual'
       } else {
         result._meta.clangInheritanceGap = node.bases.length > 1 ? 'multiple_bases' : base.isVirtual ? 'virtual_base' :
-          !known ? 'unresolved_base' : hidesMember ? 'hidden_member' : 'local_class'
+          !known ? 'unresolved_base' : hidden.length ? 'hidden_member' : 'local_class'
         this.unsupported.set('cpp_baseclass_semantics', (this.unsupported.get('cpp_baseclass_semantics') || 0) + 1)
       }
     }
@@ -760,6 +1097,12 @@ export class ClangUastConverter {
           const signature = ctor.type.qualType
           const unsupported = symbols.has(signature) || ctor.explicitlyDefaulted || ctor.explicitlyDeleted
           symbols.set(signature, unsupported ? undefined : ctor.mangledName)
+          if (
+            !unsupported &&
+            ctor.mangledName &&
+            ctor.inner?.some((p) => p.kind === 'ParmVarDecl' && functionPointerPattern.test(canonicalType(p)))
+          )
+            this.callbackConstructors.add(ctor.mangledName)
           if (scalarFieldsOnly && ctor.mangledName && ctor.inner?.some(child => child.kind === 'CompoundStmt') &&
               ctor.inner.every(child => child.kind === 'CompoundStmt' && !child.inner?.length ||
                 child.kind === 'ParmVarDecl' && ordinaryScalar(canonicalType(child)) ||
@@ -770,15 +1113,65 @@ export class ClangUastConverter {
         }
       }
       this.constructorSymbols.set(scopes.join('::'), symbols)
+      if (!hasConstructorTemplate && symbols.size === 1 && this.callbackConstructors.size) {
+        const ctor = node.inner?.find((c) => c.kind === 'CXXConstructorDecl' && !c.isImplicit)
+        if (
+          ctor &&
+          ctor.mangledName &&
+          this.callbackConstructors.has(ctor.mangledName) &&
+          ctor.inner?.some((c) => c.kind === 'CompoundStmt' && !c.inner?.length)
+        ) {
+          const params = ctor.inner.filter((p) => p.kind === 'ParmVarDecl')
+          for (const init of ctor.inner) {
+            if (init.kind !== 'CXXCtorInitializer' || !this.callbackFields.has(init.anyInit?.id)) continue
+            let value = init.inner?.[0]
+            while (value?.kind === 'ImplicitCastExpr' || value?.kind === 'ParenExpr') value = value.inner?.[0]
+            const ref = value?.kind === 'DeclRefExpr' && value.referencedDecl
+            const index = ref?.kind === 'ParmVarDecl' ? params.findIndex((p) => p.id === ref.id) : -1
+            if (index >= 0 && functionPointerPattern.test(canonicalType(params[index])))
+              this.callbackInitializers.set(init.anyInit.id, { index, arity: params.length })
+          }
+        }
+      }
     }
     if (!context.inFunction && (!node.bases?.length || result._meta.clangInheritance)) {
       const members = new Set<string>(declaredMembers.map(child => child.name!))
       for (const base of result.supers) for (const member of this.recordMembers.get(base.name) || []) members.add(member)
-      const virtuals = new Set<string>(this.virtualMethods.get(this.directBases.get(scopes.join('::')) || ''))
-      for (const child of node.inner || []) {
-        if (child.kind === 'CXXMethodDecl' && child.virtual) virtuals.add(child.name + '|' + child.type?.qualType)
+      const base = this.directBases.get(qualifiedName) || ''
+      const scalarFields = new Set(this.scalarFields.get(base))
+      for (const member of declaredMembers) {
+        if (member.kind === 'FieldDecl' && !member.isBitfield && ordinaryScalar(canonicalType(member)))
+          scalarFields.add(member.name!)
       }
-      this.virtualMethods.set(scopes.join('::'), virtuals)
+      if (scalarFields.size) this.scalarFields.set(qualifiedName, scalarFields)
+      const virtuals = new Map(this.virtualMethods.get(base))
+      const slots = new Map(this.virtualCallbacks.get(base))
+      for (const child of node.inner || []) {
+        if (child.kind !== 'CXXMethodDecl') continue
+        const signature = `${child.name}|${child.type?.qualType}`
+        const method = child.id && this.methodDeclarations.get(child.id)
+        if (child.virtual || virtuals.has(signature)) {
+          const slot = virtuals.get(signature)?.slot || { signature, exact: false, dynamic: false }
+          if (method && child.id && !method.staticMember && !context.inTemplate) {
+            method.virtualSlot = slot
+            virtuals.set(signature, { slot, id: child.id, owner: qualifiedName, symbol: method.symbol })
+          } else virtuals.set(signature, undefined)
+        }
+        // The virtual target stays dynamic. In a known single-inheritance
+        // chain, overrides share the registered function-pointer arguments.
+        if (
+          method &&
+          !method.staticMember &&
+          virtuals.has(signature) &&
+          child.inner?.some((p) => p.kind === 'ParmVarDecl' && functionPointerPattern.test(canonicalType(p)))
+        ) {
+          const family = slots.get(signature) || method.symbol
+          slots.set(signature, family)
+          method.callbackFamily = family
+        }
+      }
+      if (slots.size) this.virtualCallbacks.set(qualifiedName, slots)
+      if (virtuals.size) this.virtualMethods.set(qualifiedName, virtuals)
       const fields = (node.inner || []).filter(child => child.kind === 'FieldDecl' || child.kind === 'IndirectFieldDecl')
       // A fieldless, baseless class can have a nontrivial implicit constructor
       // solely because it is polymorphic. Its empty body has no source-level
@@ -823,14 +1216,55 @@ export class ClangUastConverter {
     }
     if (!node.bases?.length) {
       const fields = new Set<string>(declaredMembers.filter(child => child.kind === 'FieldDecl' && child.id).map(child => child.id!))
-      for (const child of declaredMembers) {
-        if (child.kind === 'CXXMethodDecl' && child.name === 'operator[]' && child.id &&
-            !child.virtual && !/\bvolatile\b/.test(child.type?.qualType || '') &&
-            /&\s*\(/.test(child.type?.qualType || '')) this.subscriptOwnerFields.set(child.id, fields)
+      // Each instantiated member template has its own declaration ID. Index only
+      // lvalue-reference results. indexAccessor still verifies the entire body.
+      for (const member of node.inner || []) {
+        if (member.name !== 'operator[]') continue
+        const methods = member.kind === 'FunctionTemplateDecl' ? member.inner || [] : [member]
+        for (const method of methods) {
+          if (method.kind !== 'CXXMethodDecl' || !method.id || method.isImplicit || method.virtual) continue
+          const type = method.type?.qualType || ''
+          const returnsReference = type.includes('->') ? /->.*[^&]&\s*$/.test(type) : /[^&]&\s*\(/.test(type)
+          if (returnsReference && !/\bvolatile\b/.test(type)) this.subscriptOwnerFields.set(method.id, fields)
+        }
       }
     }
     result.body.push(...this.declarations(node.inner || [], { ...context, scopes }))
     return result
+  }
+
+  /** Resolve a simple signed C loop before runtime scopes are attached to
+   * the UAST. Preserve the loop and its body even when the first test fails. */
+  private describeCounter(parts: Ast[]): { id: string; initial: number; bound: number; step?: number } | undefined {
+    const [init, , test, update, body] = parts
+    const index = init?.inner?.[0]
+    if (init?.kind !== 'DeclStmt' || init.inner?.length !== 1 || index?.kind !== 'VarDecl' ||
+        !index.id || index.storageClass || index.tls || canonicalType(index) !== 'int' ||
+        index.inner?.length !== 1 || test?.kind !== 'BinaryOperator' ||
+        !['<', '<=', '>', '>=', '==', '!='].includes(test.opcode)) return
+    const [read, limit] = test.inner || []
+    if (read?.castKind !== 'LValueToRValue' || read.inner?.[0]?.referencedDecl?.id !== index.id ||
+        !limit || canonicalType(limit) !== 'int' || canonicalType(index.inner[0]) !== 'int') return
+    const initial = this.enumConstant(index.inner[0])
+    const bound = this.enumConstant(limit)
+    if (initial === undefined || bound === undefined || initial < -32767n || initial > 32767n ||
+        bound < -32767n || bound > 32767n) return
+    const start = { id: index.id, initial: Number(initial), bound: Number(bound) }
+    if (update?.kind !== 'UnaryOperator' || !['++', '--'].includes(update.opcode) ||
+        update.inner?.[0]?.referencedDecl?.id !== index.id) return start
+    // Only trust later tests when the step is the sole possible writer.
+    // Bail out on address-taking, inline assembly, labels or large bodies.
+    const pending = [body]
+    let budget = 2048
+    while (pending.length) {
+      const item = pending.pop()!
+      if (!item || --budget < 0 || item.kind === 'LabelStmt' || item.kind?.endsWith('AsmStmt')) return start
+      if (item.kind === 'ImplicitCastExpr' && item.castKind === 'LValueToRValue' &&
+          item.inner?.[0]?.referencedDecl?.id === index.id) continue
+      if (item.referencedDecl?.id === index.id) return start
+      for (const child of item.inner || []) pending.push(child)
+    }
+    return { ...start, step: update.opcode === '++' ? 1 : -1 }
   }
 
   private enumConstant(node: Ast | undefined): bigint | undefined {
@@ -873,13 +1307,21 @@ export class ClangUastConverter {
     return value >= (unsigned ? 0n : -limit) && value < limit ? value : undefined
   }
 
-  private enumeration(node: Ast, context: Context): any {
+  private enumEntries(node: Ast) {
     let next: bigint | undefined = 0n
-    const declarations = (node.inner || []).filter(child => child.kind === 'EnumConstantDecl').map(child => {
+    return (node.inner || [])
+      .filter((child) => child.kind === 'EnumConstantDecl')
+      .map((child) => {
       const expression = child.inner?.[0]
       const value = expression ? this.enumConstant(expression) : next
       next = value === undefined ? undefined : value + 1n
       if (child.id && value !== undefined) this.enumValues.set(child.id, value.toString())
+        return { child, value, expression }
+      })
+  }
+
+  private enumeration(node: Ast, context: Context): any {
+    const declarations = this.enumEntries(node).map(({ child, value, expression }) => {
       const numeric = Number(value)
       let literal: any
       if (value === undefined) {
@@ -893,6 +1335,69 @@ export class ClangUastConverter {
     })
     const result: any = this.attach(UAST.classDefinition(this.identifier(node.name || 'anonymous_enum', node, node.id), declarations, []), node)
     result._meta.kind = 'enum'
+    return result
+  }
+
+  private vectorExpression(node: Ast, context: Context): any {
+    const shuffle = node.kind === 'ShuffleVectorExpr'
+    const children = node.inner || []
+    const sources = children.slice(0, shuffle ? 2 : 1)
+    const from = fixedVector(sources[0])
+    const other = fixedVector(sources[1])
+    const to = fixedVector(node)
+    // Even if a mask is dynamic or has unspecified lanes, keep operand side effects
+    // in the graph. Do not turn an undefined lane (-1) into a read from lane zero.
+    const partial = () =>
+      this.attach(
+        UAST.sequence([...children.map((child) => this.expression(child, context)), this.unsupportedNode(node)]),
+        node
+      )
+    if (
+      !from ||
+      !to ||
+      to.length > this.implicitArrayBudget ||
+      (shuffle
+        ? !other ||
+          from.length !== other.length ||
+          from.element !== other.element ||
+          from.element !== to.element ||
+          children.length !== to.length + 2
+        : children.length !== 1 || from.length !== to.length)
+    )
+      return partial()
+    const lanes = shuffle
+      ? children
+          .slice(2)
+          .map((mask) => (mask.kind === 'ConstantExpr' && /^\d+$/.test(String(mask.value)) ? Number(mask.value) : NaN))
+      : Array.from({ length: to.length }, (_, index) => index)
+    if (lanes.some((index) => !Number.isSafeInteger(index) || index >= from.length * sources.length)) return partial()
+    this.implicitArrayBudget -= to.length
+    // Each source expression is evaluated once, even if the same lane occurs twice.
+    const slot = (i: number) => this.identifier('<vector.source.' + i + '>', sources[i])
+    const saved = sources.map((input, i) =>
+      this.attach(
+        UAST.variableDeclaration(slot(i), this.expression(input, context), false, this.type(canonicalType(input))),
+        input
+      )
+    )
+    const properties = lanes.map((lane, i) => {
+      const read = this.attach(
+        UAST.memberAccess(slot(Math.floor(lane / from.length)), UAST.literal(lane % from.length, 'number'), true),
+        shuffle ? children[i + 2] : node
+      )
+      const value = shuffle ? read : this.attach(UAST.castExpression(read, this.type(to.element)), node)
+      return UAST.objectProperty(UAST.literal(i, 'number'), value)
+    })
+    const array = this.attach(UAST.objectExpression(properties), node)
+    array._meta.isArray = true
+    const result = this.attach(UAST.sequence([...saved, array]), node)
+    result._meta.clangVector = {
+      operation: shuffle ? 'shuffle' : 'convert',
+      sourceElementType: from.element,
+      sourceLength: from.length,
+      elementType: to.element,
+      lanes,
+    }
     return result
   }
 
@@ -1021,12 +1526,21 @@ export class ClangUastConverter {
     }
     if (fixed) this.unsupported.set('std_array_initializer_layout', (this.unsupported.get('std_array_initializer_layout') || 0) + 1)
     const array = /\[(\d+)\]/.exec(spelling)
-    const fields = node.field?.name ? [node.field.name] : this.recordFields.get(recordFieldKey(spelling.replace(/^(?:(?:const|volatile|restrict)\s+)*/, '').replace(/^(?:struct|class|union)\s+/, '')))
+    const recordName = recordFieldKey(spelling.replace(/^(?:(?:const|volatile|restrict)\s+)*/, '').replace(/^(?:struct|class|union)\s+/, ''))
+    const fields = node.field?.name ? [this.unionSlots.get(node.field.id) || node.field.name] : this.recordFields.get(recordName)
+    const references = this.referenceFieldIds.size && !array && !node.field
+      ? this.destructionRecord(recordName, context)?.referenceFields : undefined
     const values = node.array_filler ? node.array_filler.slice(1) : node.inner || []
     const properties = values.map((child: Ast, index: number) => {
       const field = fields?.[index]
-      const value = this.aggregateElement(child, context)
+      let value = this.aggregateElement(child, context)
+      const reference = references?.get(index)
+      if (reference && child.valueCategory === 'lvalue') {
+        value = this.attach(UAST.referenceExpression(value), child)
+        value._meta.clangReferenceField = reference
+      }
       const property = UAST.objectProperty(field ? this.identifier(field, child) : UAST.literal(index, 'number'), value)
+      if (node.field?.name && node.field.name !== field) property.key._meta.clangFieldSpelling = node.field.name
       if (!field && child.kind === 'CXXDefaultInitExpr' && child.inner?.length === 1 && value._meta?.clangAggregateFieldDefault)
         this.pendingDefaultFieldNames.push({ key: this.fieldInitializerKey(child.inner[0]), property })
       return property
@@ -1137,6 +1651,42 @@ export class ClangUastConverter {
     return children.length ? this.attach(UAST.scopedStatement([...children.map(child => this.statement(child, context)), result]), node) : result
   }
 
+  /** A named lvalue is safe to project repeatedly. Do not duplicate calls,
+   * conversions, tuple getters, or a user-defined copy constructor. */
+  private bindLocalAggregate(node: Ast, source: Ast, bindings: Ast[], owner: any, context: Context): 'alias' | 'copy' | undefined {
+    const locals = context.cppBindings
+    const type = canonicalType(node)
+    if (!locals || !node.id || node.storageClass || !bindings.length || /&&$|\bvolatile\b/.test(type)) return
+    const objectType = type.replace(/\s*&$/, '').replace(/^const /, '')
+    const fields = this.destructionRecord(objectType, context)?.bindingFields
+    if (!fields || fields.length !== bindings.length) return
+    const projections: Ast[] = []
+    for (const [index, binding] of bindings.entries()) {
+      const field = binding.inner?.[0]
+      if (field?.kind !== 'MemberExpr' || !field.name || field.referencedMemberDecl !== fields[index] ||
+          field.inner?.[0]?.referencedDecl?.id !== node.id) return
+      projections.push(field)
+    }
+    if (type.endsWith('&')) {
+      if (!stableBindingOwner(locals, source, bindings)) return
+      locals.aliases ??= new Map()
+      bindings.forEach((binding, i) => locals.aliases!.set(binding.id!, { owner: source, field: projections[i] }))
+      return 'alias'
+    }
+    if (source.kind === 'InitListExpr') return 'copy'
+    if (source.kind !== 'CXXConstructExpr' || source.inner?.length !== 1) return
+    const input = source.inner[0]
+    const original = input.kind === 'ImplicitCastExpr' && input.castKind === 'NoOp' ? input.inner?.[0] : input
+    if (original?.kind !== 'DeclRefExpr' || !['VarDecl', 'ParmVarDecl'].includes(original.referencedDecl?.kind) ||
+        canonicalType(original).replace(/^const /, '') !== objectType) return
+    // Copy the values into a distinct hidden object, preserving pointer values.
+    const properties = projections.map(field => UAST.objectProperty(this.identifier(field.name!, field),
+      this.expression({ ...field, inner: [original] }, context)))
+    owner.init = this.attach(UAST.objectExpression(properties), source)
+    owner.init._meta.initializerList = true
+    return 'copy'
+  }
+
   private structuredBinding(node: Ast, context: Context, rangeElement = false): any[] {
     const members = node.inner || []
     const source = members.find(child => child.kind !== 'BindingDecl' && !child.kind?.endsWith('Attr'))
@@ -1144,6 +1694,8 @@ export class ClangUastConverter {
     const name = '<binding.object.' + ++this.bindingSequence + '>'
     const owner = this.variable({ ...node, name, inner: rangeElement || !source ? [] : [source] }, context)
     owner._meta.clangStructuredBinding = bindings.map(child => child.name)
+    const mode = source && !rangeElement ? this.bindLocalAggregate(node, source, bindings, owner, context) : undefined
+    if (mode) owner._meta.clangBindingMode = mode
     const nested = { ...context, bindingObject: { id: node.id!, name } }
     let missing = false
     // Only an owned, const, trivially destroyed object with direct const scalar
@@ -1160,10 +1712,12 @@ export class ClangUastConverter {
       if (!projection) missing = true
       // Tuple-like bindings contain Clang's implicit holding variable. Evaluate
       // its initializer (including ADL/member get) once, in binding order.
-      return this.variable({ ...binding, type: first?.type || binding.type, inner: projection ? [projection] : [] }, nested)
+      const declaration = this.variable({ ...binding, type: first?.type || binding.type, inner: projection && mode !== 'alias' ? [projection] : [] }, nested)
+      if (mode === 'alias') declaration._meta.clangBindingField = projection!.referencedMemberDecl
+      return declaration
     })
     if (missing || !bindings.length) this.unsupported.set('structured_binding_pattern', (this.unsupported.get('structured_binding_pattern') || 0) + 1)
-    if (!missing && !snapshot) this.unsupported.set('structured_binding_reference_semantics', (this.unsupported.get('structured_binding_reference_semantics') || 0) + 1)
+    if (!missing && !snapshot && !mode) this.unsupported.set('structured_binding_reference_semantics', (this.unsupported.get('structured_binding_reference_semantics') || 0) + 1)
     return [owner, ...declarations]
   }
 
@@ -1370,7 +1924,31 @@ export class ClangUastConverter {
     }
     const variable = this.variable({ ...binding, inner: [] }, context)
     variable.init = null
-    const result = this.attach(UAST.rangeStatement(null, variable, this.expression(range.inner?.at(-1), context), this.statement(children[7], context)), node)
+    const source = range.inner?.at(-1)
+    // Built-in arrays have a numeric extent even when some elements have no
+    // explicit initializer. Iterate that extent instead of enumerating object
+    // keys. A class iterator may return a proxy, so keep that case separate.
+    if (source && binding.id && context.cppBindings && variable._meta.reference === 'lvalue' &&
+        binding.inner?.[0]?.kind === 'UnaryOperator' && binding.inner[0].opcode === '*') {
+      const array = /^(.+)\[(\d+)\]$/.exec(canonicalType(source))
+      if (array && Number.isSafeInteger(Number(array[2])) && ordinaryScalar(array[1]) &&
+          canonicalType(binding).slice(0, -1).trim() === array[1] &&
+          stableBindingOwner(context.cppBindings, source, [binding])) {
+        const index = '<range.index.' + ++this.bindingSequence + '>'
+        const key = () => this.identifier(index, binding)
+        const initial = this.attach(UAST.variableDeclaration(key(), UAST.literal(0, 'number'), false, this.type('size_t')), binding)
+        const test = this.attach(UAST.binaryExpression('<', key(), UAST.literal(Number(array[2]), 'number')), source)
+        const next = this.attach(UAST.unaryExpression('++', key(), false), binding)
+        const aliases = context.cppBindings.aliases ??= new Map()
+        aliases.set(binding.id, { owner: source, index })
+        variable.init = this.attach(UAST.memberAccess(this.expression(source, context), key(), true), binding)
+        const body = this.attach(UAST.scopedStatement([variable, this.statement(children[7], context)]), children[7])
+        const loop = this.attach(UAST.forStatement(initial, test, next, body), node)
+        loop._meta.clangArrayRange = { binding: binding.id, extent: Number(array[2]) }
+        return children[0]?.kind ? this.attach(UAST.scopedStatement([this.statement(children[0], context), loop]), node) : loop
+      }
+    }
+    const result = this.attach(UAST.rangeStatement(null, variable, this.expression(source, context), this.statement(children[7], context)), node)
     return children[0]?.kind ? this.attach(UAST.scopedStatement([this.statement(children[0], context), result]), node) : result
   }
 
@@ -1400,25 +1978,64 @@ export class ClangUastConverter {
     if (captures.length) {
       result._meta.clangCaptureInitializers = captures.map(child => this.expression(child, context))
       const fields = record?.inner?.filter(child => child.kind === 'FieldDecl') || []
-      const simpleReferences = /^\[\s*(?:&|&\s*\w+(?:\s*,\s*&\s*\w+)*)\s*\]/.test(this.text(node)) &&
-        fields.length === captures.length && fields.every(field => /&$/.test(field.type?.qualType || '')) &&
-        captures.every(capture => capture.kind === 'DeclRefExpr')
       const bindings = result._meta.clangCaptureInitializers
-      const references = captures.map((capture, index) => {
-        let value = bindings[index]._meta?.clangArrayCopy ? capture.inner![0].inner![0] : capture
-        while (value.kind === 'ImplicitCastExpr' && value.inner?.length === 1) value = value.inner[0]
-        return value.kind === 'DeclRefExpr' ? value.referencedDecl : undefined
+      // A single closure can contain references and copies. Clang's fields and
+      // initializers are in capture order, including implicit captures by default.
+      // For [saved = input], Clang's initializer references input, while the
+      // field location names saved. Only accept simple, verified value copies.
+      const spelling = this.text(node)
+      const ordinaryList = /^\[\s*(?:[=&]|&?\s*[a-zA-Z_]\w*)(?:\s*,\s*&?\s*[a-zA-Z_]\w*)*\s*\]/.test(spelling)
+      const explicit = !ordinaryList && !template ? /^\[([^\[\]]+)\]/.exec(spelling)?.[1].split(',') : undefined
+      const snapshots: Array<{ name: string; value: any; pointer?: boolean }> = []
+      const references: string[] = []
+      const parameterReferences: string[] = []
+      let capturesThis = false
+      const supported = (ordinaryList || explicit?.length === fields.length) && fields.length === captures.length && fields.every((field, index) => {
+        const value = bindings[index]
+        const arrayCopy = value._meta?.clangArrayCopy
+        const capture = captures[index]
+        const type = canonicalType(field)
+        if (capture.kind === 'CXXThisExpr' && type.endsWith('*') && type === canonicalType(capture)) {
+          capturesThis = true
+          return true
+        }
+        let source = arrayCopy ? capture.inner?.[0]?.inner?.[0] : capture
+        while (source?.kind === 'ImplicitCastExpr' && source.inner?.length === 1) source = source.inner[0]
+        let name = source?.kind === 'DeclRefExpr' && source.referencedDecl?.name
+        if (!source || !name || name === 'this') return false
+        if (explicit) {
+          const entry = /^\s*([a-zA-Z_]\w*)\s*(?:=\s*([a-zA-Z_]\w*))?\s*$/.exec(explicit[index])
+          if (!entry || (entry[2] || entry[1]) !== name || type.endsWith('&') || arrayCopy ||
+              this.text(field) !== entry[1] || /\bvolatile\b/.test(canonicalType(source))) return false
+          name = entry[1]
+        }
+        if (type.endsWith('&') && capture.kind === 'DeclRefExpr') {
+          references.push(name)
+          if (source?.referencedDecl?.kind === 'ParmVarDecl' && canonicalType(source.referencedDecl).endsWith('&'))
+            parameterReferences.push(name)
+          return true
+        }
+        if (arrayCopy && isArithmetic(arrayCopy.elementType || '') && type === canonicalType(capture)) {
+          snapshots.push({ name, value })
+          return true
+        }
+        const plain = scalarValueType(field)
+        if (isArithmetic(type)) snapshots.push({ name, value })
+        else if (!/\bvolatile\b/.test(type) && (ordinaryScalar(plain) || functionPointerPattern.test(type))) {
+          // Copy the pointer binding, not the pointed-to storage.
+          snapshots.push({ name, value, pointer: true })
+        } else return false
+        return true
       })
-      const simpleValues = /^\[\s*(?:=|[a-zA-Z_]\w*(?:\s*,\s*[a-zA-Z_]\w*)*)\s*\]/.test(this.text(node)) &&
-        fields.length === captures.length && fields.every((field, index) => isArithmetic(canonicalType(field)) ||
-          isArithmetic(bindings[index]._meta?.clangArrayCopy?.elementType || '') && canonicalType(field) === canonicalType(captures[index])) &&
-        references.every(reference => reference?.name && reference.name !== 'this')
-      if (simpleReferences) result._meta.cppLambda.captureSemantics = 'lexical_reference'
-      else if (simpleValues) {
-        result._meta.cppLambda.captureSemantics = bindings.some((value: any) => value._meta?.clangArrayCopy) ? 'array_snapshot' : 'scalar_snapshot'
-        result._meta.cppLambda.captures = references.map((reference, index) => ({ name: reference!.name,
-          value: result._meta.clangCaptureInitializers[index] }))
-      } else this.unsupported.set('lambda_capture_semantics', (this.unsupported.get('lambda_capture_semantics') || 0) + 1)
+      if (!supported) this.unsupported.set('lambda_capture_semantics', (this.unsupported.get('lambda_capture_semantics') || 0) + 1)
+      else if (!snapshots.length && !capturesThis) result._meta.cppLambda.captureSemantics = 'lexical_reference'
+      else {
+        result._meta.cppLambda.captureSemantics = snapshots.some(item => item.value._meta?.clangArrayCopy) ? 'array_snapshot' : 'scalar_snapshot'
+        result._meta.cppLambda.captures = snapshots
+        if (capturesThis) result._meta.cppLambda.capturesThis = true
+        if (references.length) result._meta.cppLambda.lexicalReferences = references
+      }
+      if (supported && parameterReferences.length) result._meta.cppLambda.referenceParameters = parameterReferences
     }
     return this.attach(result, node)
   }
@@ -1440,14 +2057,66 @@ export class ClangUastConverter {
     const info = { array: !!node.isArray, placement: !!node.isPlacement, operator: allocation?.name,
       declarationId: allocation?.id, signature: allocation?.type?.qualType, initStyle: node.initStyle || 'default',
       failureCleanup: node.operatorDeleteDecl?.name }
-    const ordinarySize = /^void \*\((unsigned (?:int|long|long long)|(?:std::)?size_t)\)$/.test(info.signature || '')
+    // Clang 23 spells the builtin allocation size parameter __size_t.
+    const ordinarySize = /^void \*\((unsigned (?:int|long|long long)|(?:(?:std::)?size_t|__size_t))\)$/.test(
+      info.signature || ''
+    )
     const legacyOrdering = /^(?:gnu|c)\+\+(?:98|03|0x|11|1y|14)$/.test(this.options.languageVersion || '')
     // Before C++17 constructor arguments could run before allocation. Literal-only
     // arguments have the same values either way. Default arguments can call user code.
     const orderIndependent = plainCtor && (init.inner || []).every(child => passiveScalarOperand(child, false))
+    // The reserved global placement overload returns its address unchanged.
+    // Its operand is not a constructor argument. Model a storage write rather
+    // than introducing a second object or an invocation of operator=.
+    if (
+      mapped &&
+      !node.isArray &&
+      node.isPlacement &&
+      placement.length === 1 &&
+      init?.kind === 'CXXConstructExpr' &&
+      !init.zeroing &&
+      allocation?.kind === 'FunctionDecl' &&
+      allocation.name === 'operator new' &&
+      /^void \*\([^,]+, void \*\) noexcept$/.test(info.signature || '')
+    ) {
+      const owner = this.destructionRecord(element, context)
+      const symbol = owner && this.constructorSymbols.get(owner.owner)?.get(init.ctorType?.qualType)
+      if (symbol) {
+        const slot = () => this.attach(UAST.identifier('<new.placement>'), node)
+        const cast = this.attach(
+          UAST.castExpression(this.expression(placement[0], context), this.type(node.type?.qualType)),
+          node
+        )
+        const save = this.attach(UAST.variableDeclaration(slot(), cast, false, this.type(node.type?.qualType)), node)
+        const value = this.expression(init, context)
+        value._meta.clangConstructorSymbol = symbol
+        const destination = this.attach(UAST.dereferenceExpression(slot()), node)
+        // As in the BinaryOperator visitor, pointer lvalues extend the shared LVal schema.
+        const store = this.attach(UAST.assignmentExpression(slot(), value, '=', false), node)
+        store.left = destination
+        store._meta.clangPlacementInitialization = true
+        const result = this.attach(
+          UAST.sequence([save, this.attach(UAST.expressionStatement(store), node), slot()]),
+          node
+        )
+        result._meta.clangAllocation = {
+          ...info,
+          lowering: 'placement_constructor',
+          operandRoles: ['placement', 'initializer'],
+        }
+        // Retain a gap for hidden aliasing, cleanup and ambiguous evaluation
+        // order. Only a simple, nonthrowing field initialization is complete.
+        const simple =
+          this.scalarOnlyConstructors.has(symbol) &&
+          (init.inner || []).every((child) => passiveScalarOperand(child, !legacyOrdering))
+        if (!simple)
+          this.unsupported.set('cpp_allocation_semantics', (this.unsupported.get('cpp_allocation_semantics') || 0) + 1)
+        return result
+      }
+    }
     if (mapped && hasInit && (!legacyOrdering || orderIndependent) && !node.isPlacement && allocation?.kind === 'FunctionDecl' && ordinarySize &&
         allocation.name === (node.isArray ? 'operator new[]' : 'operator new')) {
-      const initialized = this.initializedScalarAllocation(node, init, element, context)
+      const initialized = this.initializedAllocation(node, init, element, context)
       if (initialized) {
         initialized._meta.clangAllocation = { ...info, lowering: 'initialized_storage',
           operandRoles: node.isArray ? ['bound', 'initializer'] : ['initializer'] }
@@ -1487,15 +2156,33 @@ export class ClangUastConverter {
       // For an uninitialized scalar array the ordinary global allocator takes exactly
       // the byte count, without a destructor cookie. Keep signed/dynamic bounds partial
       // when Clang may need to handle a negative bound or multiplication overflow.
-      const sizeParameter = /^void \*\((unsigned (?:int|long|long long)|(?:std::)?size_t)\)$/.exec(info.signature || '')?.[1]
+      const sizeParameter = /^void \*\((unsigned (?:int|long|long long)|(?:(?:std::)?size_t|__size_t))\)$/.exec(
+        info.signature || ''
+      )?.[1]
       const sizeType = bound ? canonicalType(bound) : ''
-      if (sizeParameter && /^(?:unsigned (?:int|long|long long))$/.test(sizeType) &&
-          (sizeParameter === sizeType || /^(?:std::)?size_t$/.test(sizeParameter))) {
+      // Depending on the language standard, Clang can retain the signed
+      // expression instead of emitting an implicit conversion to size_t.
+      // Only a proven small nonnegative count is usable in that case.
+      const sizeOperand =
+        /^unsigned (?:int|long|long long)$/.test(sizeType) &&
+        (sizeParameter === sizeType || /^(?:(?:std::)?size_t|__size_t)$/.test(sizeParameter || ''))
+      if (bound && sizeParameter) {
         const input = bound.kind === 'ImplicitCastExpr' && bound.castKind === 'IntegralCast' ? bound.inner?.[0] : bound
-        const count = input?.kind === 'IntegerLiteral' && /^\d+$/.test(String(input.value)) ? Number(input.value) : undefined
-        const smallConstant = count !== undefined && count <= 1024
+        const loaded =
+          input?.kind === 'ImplicitCastExpr' && input.castKind === 'LValueToRValue' ? input.inner?.[0] : undefined
+        let count: number | undefined
+        if (input?.kind === 'IntegerLiteral' && /^\d+$/.test(String(input.value))) {
+          count = Number(input.value)
+        } else if (input?.kind === 'DeclRefExpr' && input.referencedDecl?.kind === 'EnumConstantDecl') {
+          count = Number(this.enumValues.get(input.referencedDecl.id))
+        } else if (loaded?.kind === 'DeclRefExpr' && loaded.referencedDecl?.kind === 'VarDecl') {
+          count = this.literalArrayBounds.get(loaded.referencedDecl.id)
+        }
         const byteElements = /^(?:(?:signed|unsigned) )?char$/.test(element)
-        if (smallConstant || byteElements && input && canonicalType(input) === sizeType) {
+        // Byte arrays need no multiplication. A nonnegative literal that fits
+        // even a 16-bit size_t is safe on every target for which Clang accepted it.
+        const smallConstant = count !== undefined && count >= 0 && count <= (byteElements ? 0xffff : 1024)
+        if (smallConstant || (byteElements && sizeOperand && input && canonicalType(input) === sizeType)) {
           let bytes = this.expression(bound, context)
           if (!byteElements) {
             const size = this.attach(UAST.callExpression(this.identifier('sizeof', node), []), node)
@@ -1539,7 +2226,7 @@ export class ClangUastConverter {
     return this.attach(result, node)
   }
 
-  private initializedScalarAllocation(node: Ast, init: Ast, element: string, context: Context): any {
+  private initializedAllocation(node: Ast, init: Ast, element: string, context: Context): any {
     const scalar = (type: string) => !/\bvolatile\b/.test(type) && (isArithmetic(type) || type.endsWith('*'))
     const validValue = (value: Ast) => value.kind === 'ImplicitValueInitExpr' || value.kind === 'CXXScalarValueInitExpr' ||
       this.simpleFieldInitializer(value, false)
@@ -1561,6 +2248,41 @@ export class ClangUastConverter {
       ))
       value = this.attach(UAST.objectExpression(properties), init)
       value._meta.isArray = true
+    } else if (init.kind === 'CXXConstructExpr' && !init.inner?.length) {
+      // Only elide an empty implicit constructor. A user constructor can
+      // observe zeroing, call another function, or require failure cleanup.
+      const record = this.destructionRecord(element, context)
+      const signature = init.ctorType?.qualType
+      if (!record?.trivial || record.polymorphic || !/^void \(\)(?: noexcept(?:\(true\))?)?$/.test(signature || ''))
+        return
+      const zeros = init.zeroing ? this.zeroFields.get(record.owner) : undefined
+      const defaults = this.implicitMemberDefaults.get(record.owner)
+      if (zeros && zeros.every((field) => ordinaryScalar(field.type))) {
+        value = this.attach(
+          UAST.objectExpression(
+            zeros.map((field) => UAST.objectProperty(this.identifier(field.name, init), this.zeroScalar(field.type)))
+          ),
+          init
+        )
+      } else if (
+        defaults &&
+        defaults.signature === signature &&
+        defaults.fields.every((field) => ordinaryScalar(field.type) && passiveScalarOperand(field.value.node, false))
+      ) {
+        // Every field is overwritten by a side-effect-free initializer that
+        // cannot read this, so no intermediate zero is observable.
+        value = this.attach(
+          UAST.objectExpression(
+            defaults.fields.map((field) =>
+              UAST.objectProperty(
+                this.identifier(field.name, init),
+                this.expression(field.value.node, { ...field.value.context, inFunction: true })
+              )
+            )
+          ),
+          init
+        )
+      } else return
     } else {
       const parts = init.kind === 'InitListExpr' ? init.inner || [] : [init]
       element = canonicalType(init) || element
@@ -1580,6 +2302,27 @@ export class ClangUastConverter {
       value._meta.clangHeapReference = true
     }
     return this.attach(UAST.sequence([...instructions, value]), node)
+  }
+
+  /** An anonymous namespace implicitly exposes names to its enclosing scope.
+   * Clang can spell a construction as "Slot" even when the declaration is
+   * inside that namespace. Resolve only a unique, visible constructor. */
+  private callbackConstructor(type: string, signature: string, context: Context): string | undefined {
+    const owner = type.replace(/(^|::)\(anonymous namespace\)(?=::)/g, '$1anonymous_namespace')
+    const first = owner.split('::')[0]
+    if (context.localTypes?.has(first) || context.localTypes?.has('*')) return
+    const scopes = [...context.scopes]
+    while (true) {
+      const named = this.constructorSymbols.get([...scopes, owner].join('::'))
+      const hidden = this.constructorSymbols.get([...scopes, 'anonymous_namespace', owner].join('::'))
+      if (named || hidden) {
+        if (named && hidden) return
+        const symbol = (named || hidden)?.get(signature)
+        return symbol && this.callbackConstructors.has(symbol) ? symbol : undefined
+      }
+      if (!scopes.length) return
+      scopes.pop()
+    }
   }
 
   /** Resolve unqualified record names through class scope only when no member or base hides the name. */
@@ -1626,7 +2369,14 @@ export class ClangUastConverter {
     const op = node.operatorDeleteDecl
     const info = { array: !!node.isArray, global: !!node.isGlobal, pointerType, operator: op?.name,
       declarationId: op?.id, signature: op?.type?.qualType }
-    const record = this.destructionRecord(element, context)
+    // Clang may already qualify the pointer in `delete this`. The enclosing
+    // class owns this expression, even in a namespace with shadowing names.
+    const enclosing = context.scopes.join('::')
+    const record =
+      input?.kind === 'CXXThisExpr' &&
+      element.replace(/(^|::)\(anonymous namespace\)(?=::)/g, '$1anonymous_namespace') === enclosing
+        ? this.destruction.get(enclosing)
+        : this.destructionRecord(element, context)
     let chain = this.destructionChain(record)
     const virtual = !!record?.virtual || !!chain?.some(r => r.virtual)
     const trivial = isArithmetic(element) || element.endsWith('*') || record?.trivial
@@ -1653,7 +2403,10 @@ export class ClangUastConverter {
     const calls = chain && modeled ? chain.filter(r => !r.trivial && !r.implicitBody) : []
     const signature = op?.type?.qualType || ''
     const unsized = /^void \(void \*\)(?: noexcept)?$/.test(signature)
-    const sized = /^void \(void \*, (?:unsigned (?:int|long|long long)|(?:std::)?size_t)\)(?: noexcept)?$/.test(signature)
+    const sized =
+      /^void \(void \*, (?:unsigned (?:int|long|long long)|(?:(?:std::)?size_t|__size_t))\)(?: noexcept)?$/.test(
+        signature
+      )
     // Array cookies, destroying delete and aligned/class-specific deallocators need their own ABI lowering.
     const ordinary = (!node.isArray || isArithmetic(element) || element.endsWith('*')) && op?.kind === 'FunctionDecl' && (unsized || (!node.isArray && sized)) && op.id
     if (!ordinary || !(trivial || !node.isArray && modeled)) {
@@ -1740,8 +2493,10 @@ export class ClangUastConverter {
     } else {
       const final = receiver.range?.end
       const end = this.offset(final)
-      if (end === undefined || !final.tokLen || end + final.tokLen >= memberStart) return undefined
-      const between = this.bytes.toString('utf8', end + final.tokLen, memberStart).trim()
+      if (Array.isArray(final) && final[2]) return undefined
+      const length = Array.isArray(final) ? final[1] : final?.tokLen
+      if (end === undefined || !length || end + length >= memberStart) return undefined
+      const between = this.bytes.toString('utf8', end + length, memberStart).trim()
       const accessor = node.isArrow ? '->' : '.'
       if (!between.startsWith(accessor)) return undefined
       qualifier = between.slice(accessor.length).trim()
@@ -1756,7 +2511,18 @@ export class ClangUastConverter {
       if (node.kind === 'CXXDefaultArgExpr' && !node.inner?.length) {
         arguments_.push(this.attach(UAST.noop(), node))
         this.pendingDefaults.push({ arguments: arguments_, index, key, context, parameterIndex: index + parameterOffset })
-      } else arguments_.push(this.expression(node, context))
+      } else {
+        const argument = this.expression(node, context)
+        // Clang's implicit qualification cast may disappear during lowering.
+        // Keep the qualification of the immediate pointee at an address
+        // argument: const T * is read-only, const T ** can write a pointer.
+        if (argument?.type === 'ReferenceExpression' || argument?.type === 'CastExpression') {
+          const type = canonicalType(node)
+          if (/^(?:const\s+[^*]+|.*\bconst\s*)\*\s*(?:restrict\s*)?$/.test(type))
+            argument._meta.clangReadOnlyPointee = true
+        }
+        arguments_.push(argument)
+      }
     }
     return arguments_
   }
@@ -1870,6 +2636,9 @@ export class ClangUastConverter {
         return selected?.inner?.length ? this.expression(selected.inner.at(-1), context) : this.unsupportedNode(node)
       }
       case 'InitListExpr': return this.initializer(node, context)
+      case 'ShuffleVectorExpr':
+      case 'ConvertVectorExpr':
+        return this.vectorExpression(node, context)
       case 'ArrayInitLoopExpr': return this.arrayCopy(node, context)
       case 'CXXDefaultArgExpr': return children[0] ? this.expression(children[0], context) : this.unsupportedNode(node)
       case 'CXXStdInitializerListExpr': {
@@ -2081,16 +2850,39 @@ export class ClangUastConverter {
       case 'VarDecl':
       case 'ParmVarDecl':
       case 'FieldDecl': return this.variable(node, context)
-      case 'CompoundStmt': return this.attach(UAST.scopedStatement(this.flatten(children.map(child => this.statement(child, context)))), node)
+      case 'CompoundStmt': return this.compound(node, children, context)
       case 'DeclStmt': return this.attach(UAST.sequence(children.map(child => this.visit(child, context))), node)
       case 'ReturnStmt': return this.attach(UAST.returnStatement(children[0] ? this.expression(children[0], context) : null), node)
       case 'DeclRefExpr': {
+        const alias = context.cppBindings?.aliases?.get(node.referencedDecl?.id)
+        if (alias) {
+          const owner = alias.owner.referencedDecl
+          const storage = this.identifier(owner.name, node, owner.id)
+          let access = storage
+          if (alias.index)
+            access = this.attach(UAST.memberAccess(storage, this.identifier(alias.index, node), true), node)
+          else if (alias.field)
+            access = this.attach(UAST.memberAccess(storage, this.identifier(alias.field.name!, node, alias.field.referencedMemberDecl), false), node)
+          access._meta.clangBindingId = node.referencedDecl.id
+          return access
+        }
         if (node.referencedDecl?.kind === 'VarTemplateSpecializationDecl') return this.templateReference(node, false)
         if (context.bindingObject && node.referencedDecl?.kind === 'DecompositionDecl' && node.referencedDecl.id === context.bindingObject.id)
           return this.identifier(context.bindingObject.name, node, context.bindingObject.id)
         const value = this.enumValues.get(node.referencedDecl?.id)
         if (value !== undefined) return this.attach(UAST.literal(Number.isSafeInteger(Number(value)) ? Number(value) : value, 'number'), node)
-        return this.identifier(node.referencedDecl?.name || node.name || this.unnamedParameters.get(node.referencedDecl?.id) || '_', node, node.referencedDecl?.id)
+        const ref = this.identifier(
+          node.referencedDecl?.name || node.name || this.unnamedParameters.get(node.referencedDecl?.id) || '_',
+          node,
+          node.referencedDecl?.id
+        )
+        if (node.referencedDecl?.kind === 'CXXMethodDecl') {
+          const method = this.methodDeclarations.get(node.referencedDecl.id)
+          if (method?.virtualSlot) method.virtualSlot.dynamic = true
+          if (method?.staticMember)
+            ref._meta.clangStaticMethodAddress = { symbol: method.symbol, local: !method.direct }
+        }
+        return ref
       }
       case 'CXXThisExpr': return this.attach(UAST.thisExpression(), node)
       case 'IntegerLiteral': {
@@ -2144,6 +2936,13 @@ export class ClangUastConverter {
         return operand ? this.visit(operand, context) : this.unsupportedNode(node)
       }
       case 'ImplicitCastExpr': {
+        if (this.options.language === 'c' && node.castKind === 'ArrayToPointerDecay' &&
+            children[0]?.kind === 'DeclRefExpr' && children[0].referencedDecl?.kind === 'VarDecl' &&
+            /\[\d+\]$/.test(canonicalType(children[0]))) {
+          const array = this.expression(children[0], context)
+          array._meta.clangArrayDecay = { declaration: children[0].referencedDecl.id, type: canonicalType(node) }
+          return array
+        }
         if (node.castKind === 'LValueToRValue' && children.length === 1 && children[0].referencedDecl?.kind === 'VarTemplateSpecializationDecl')
           return this.templateReference(children[0], true)
         if (node.castKind === 'IntegralToBoolean' && children.length === 1) {
@@ -2200,6 +2999,20 @@ export class ClangUastConverter {
           return result
         }
         if (node.opcode === '->*' || node.opcode === '.*') {
+          const target = memberTarget(children[1], context.cppBindings)
+          const method = target?.id && target.kind === 'CXXMethodDecl' ? this.methodDeclarations.get(target.id) : undefined
+          if (target?.name && (target.kind === 'FieldDecl' || method?.staticallyBound)) {
+            const property = this.identifier(target.name, children[1], target.id)
+            const access = this.attach(UAST.memberAccess(left, property, false), node)
+            access._meta.cppMemberPointer = node.opcode
+            access._meta.clangMemberPointerTarget = { id: target.id, kind: target.kind, name: target.name }
+            if (node.opcode === '->*') access._meta.pointer = true
+            if (method?.direct) {
+              access._meta.clangDirectMethod = method.symbol
+              access._meta.clangQualifiedMethod = { owner: method.owner, symbol: method.symbol }
+            }
+            return access
+          }
           const member: any = this.attach(UAST.memberAccess(left, right, true), node)
           member._meta.cppMemberPointer = node.opcode
           this.unsupported.set('member_pointer_resolution', (this.unsupported.get('member_pointer_resolution') || 0) + 1)
@@ -2207,6 +3020,24 @@ export class ClangUastConverter {
         }
         if (node.opcode === '=' || node.kind === 'CompoundAssignOperator') {
           const referenceCall = left.type === 'CallExpression' && children[0]?.valueCategory === 'lvalue'
+          if (referenceCall && node.opcode === '=' && children[0].kind === 'CallExpr' &&
+              this.identityReferences.has(left.callee?._meta?.clangDeclarationId)) {
+            const input = children[0].inner?.[1]
+            if (input?.kind === 'DeclRefExpr' && input.referencedDecl?.kind === 'VarDecl' &&
+                left.arguments.length === 1 && left.arguments[0].type === 'Identifier' &&
+                ordinaryScalar(canonicalType(input))) {
+              // C++17 evaluates the RHS first. Keep the real call for the call
+              // graph and write through the returned lvalue, never its value.
+              const name = '<reference.rhs.' + ++this.bindingSequence + '>'
+              const save = this.attach(UAST.variableDeclaration(this.identifier(name, node), right, false,
+                this.type(canonicalType(children[1]))), children[1])
+              const write = this.attach(UAST.assignmentExpression(this.expression(input, context),
+                this.identifier(name, node), '=', false), node)
+              const result = this.attach(UAST.sequence([save, this.attach(UAST.expressionStatement(left), children[0]), write]), node)
+              result._meta.clangReturnedReference = { argument: 0, declaration: input.referencedDecl.id }
+              return result
+            }
+          }
           const dependentTarget = left.type === 'CallExpression' && children[0]?.kind === 'CXXOperatorCallExpr' &&
             children[0]?.type?.qualType === '<dependent type>'
           if (!UAST.isLVal(left) && left.type !== 'DereferenceExpression' && !referenceCall && !dependentTarget) {
@@ -2280,14 +3111,18 @@ export class ClangUastConverter {
           return result
         }
         const target = this.expression(callee, context)
-        const ref = this.calleeReference(callee)
+        const ref = target._meta?.clangMemberPointerTarget || this.calleeReference(callee)
         const id = target.type === 'MemberAccess' ? target.property?._meta?.clangDeclarationId : target._meta?.clangDeclarationId
         const method = id && id === ref.id && this.methodDeclarations.get(id)
         if (method?.direct && (target.type === 'Identifier' || target.type === 'MemberAccess')) {
           target._meta.clangDirectMethod = method.symbol
+          if (method.conversion && target.type === 'MemberAccess')
+            target._meta.clangQualifiedMethod = { owner: method.owner, symbol: method.symbol }
         }
         const call = this.attach(UAST.callExpression(target, this.arguments(children.slice(1), context, ref.id || '')), node)
         if (method?.staticallyBound) call._meta.clangSameUnitMethod = method.symbol
+        if (target._meta?.clangExactVirtual) call._meta.clangSameUnitMethod = target._meta.clangQualifiedMethod.symbol
+        if (method?.callbackFamily) call._meta.clangVirtualCallback = method.callbackFamily
         const builtin = node.kind === 'CXXMemberCallExpr' && this.stringMethods.get(id)
         if (builtin) call._meta.clangCppBuiltin = builtin
         return call
@@ -2307,14 +3142,16 @@ export class ClangUastConverter {
         const call = this.attach(UAST.callExpression(callee, args), location)
         const operatorMethod = reference.id ? this.methodDeclarations.get(reference.id) : undefined
         if (operatorMethod?.staticallyBound) call._meta.clangSameUnitMethod = operatorMethod.symbol
-        if (callee.name === 'operator=' && reference.kind === 'CXXMethodDecl' && reference.id && args.length === 2) {
-          const method = this.methodDeclarations.get(reference.id)
-          if (method?.direct) {
-            const [receiver, value] = args
-            call.callee = { ...UAST.memberAccess(receiver, callee, false), loc: call.loc,
-              _meta: { clangDirectMethod: method.symbol } }
-            call.arguments = [value]
-          }
+        // Clang includes the implicit object argument of a non-static operator.
+        // In UAST it is the receiver, separate from the declared parameters.
+        if (operatorMethod?.direct && !operatorMethod.staticMember && reference.kind === 'CXXMethodDecl' &&
+            ((callee.name === 'operator=' && args.length === 2) || (callee.name === 'operator()' && args.length))) {
+          const [receiver, ...parameters] = args
+          call.callee = { ...UAST.memberAccess(receiver, callee, false), loc: call.loc,
+            _meta: { clangDirectMethod: operatorMethod.symbol } }
+          if (callee.name === 'operator()')
+            call.callee._meta.clangQualifiedMethod = { owner: operatorMethod.owner, symbol: operatorMethod.symbol }
+          call.arguments = parameters
         }
         if (callee.name === 'operator[]' && reference.kind === 'CXXMethodDecl' && call.arguments.length === 2) {
           this.subscriptCalls.push(call)
@@ -2335,8 +3172,30 @@ export class ClangUastConverter {
       case 'MemberExpr': {
         const result: any = this.attach(UAST.memberAccess(this.expression(children[0], context), this.identifier(node.name || '_', { ...node, range: { begin: node.range?.end, end: node.range?.end } }, node.referencedMemberDecl), false), node)
         if (node.isArrow) result._meta.pointer = true
+        const unionSlot = this.unionSlots.get(node.referencedMemberDecl)
+        if (unionSlot && result.property.name !== unionSlot) {
+          result.property._meta.clangFieldSpelling = result.property.name
+          result.property.name = unionSlot
+        }
+        if (this.referenceFieldIds.has(node.referencedMemberDecl)) {
+          const access = this.attach(UAST.dereferenceExpression(result), node)
+          access._meta.clangReferenceField = node.referencedMemberDecl
+          return access
+        }
         const qualified = this.qualifiedMethod(node)
         if (qualified) result._meta.clangQualifiedMethod = qualified
+        const slot = this.methodDeclarations.get(node.referencedMemberDecl)?.virtualSlot
+        if (slot && !qualified) {
+          const receiver = children[0]
+          const exact = !node.isArrow && receiver?.kind === 'DeclRefExpr' &&
+            context.cppBindings?.exactReceivers?.get(receiver.referencedDecl?.id)
+          const target = exact && this.virtualMethods.get(exact)?.get(slot.signature)
+          if (target && target.slot === slot) {
+            slot.exact = true
+            result._meta.clangQualifiedMethod = { owner: target.owner, symbol: target.symbol }
+            result._meta.clangExactVirtual = { receiver: exact, selected: target.id, declared: node.referencedMemberDecl }
+          } else slot.dynamic = true
+        }
         return result
       }
       case 'ArraySubscriptExpr': return this.attach(UAST.memberAccess(this.expression(children[0], context), this.expression(children[1], context), true), node)
@@ -2347,7 +3206,19 @@ export class ClangUastConverter {
       case 'CXXTemporaryObjectExpr': {
         if (node.kind === 'CXXUnresolvedConstructExpr') this.unsupported.set('dependent_construction', (this.unsupported.get('dependent_construction') || 0) + 1)
         const arguments_ = children.flatMap(child => child.kind === 'ParenListExpr' ? child.inner || [] : [child])
-        return this.attach(UAST.newExpression(this.identifier(node.type?.qualType || '_', node), this.arguments(arguments_, context, (node.type?.desugaredQualType || node.type?.qualType) + '|' + node.ctorType?.qualType)), node)
+        const type = canonicalType(node)
+        const result = this.attach(
+          UAST.newExpression(
+            this.identifier(node.type?.qualType || '_', node),
+            this.arguments(arguments_, context, `${type}|${node.ctorType?.qualType}`)
+          ),
+          node
+        )
+        if (arguments_.length && node.ctorType?.qualType && this.callbackConstructors.size) {
+          const symbol = this.callbackConstructor(type, node.ctorType.qualType, context)
+          if (symbol) result._meta.clangCallbackConstructor = symbol
+        }
+        return result
       }
       case 'LambdaExpr': return this.lambda(node, context)
       case 'IfStmt': {
@@ -2382,6 +3253,9 @@ export class ClangUastConverter {
       case 'CXXTryStmt': return this.attach(UAST.tryStatement(this.statement(children[0], context), children.slice(1).map(child => this.visit(child, context))), node)
       case 'CXXCatchStmt': {
         const parameter = children[0]?.kind ? this.variable(children[0], context) : null
+        // The UAST consumer binds an exception only to a catch parameter.
+        // A declaration with no initializer would otherwise be an uninitialized local.
+        if (parameter) parameter._meta.isCatchParam = true
         const clause: any = this.attach(UAST.catchClause(parameter ? [parameter] : [], this.statement(children.at(-1), context)), node)
         if (!parameter) clause._meta.cppCatchAll = true
         return clause
@@ -2401,7 +3275,10 @@ export class ClangUastConverter {
       case 'ForStmt': {
         const condition = children[2]?.kind ? this.expression(children[2], context) : null
         const test = children[1]?.kind ? UAST.sequence([...this.flatten([this.visit(children[1], context)]), condition]) : condition
-        return this.attach(UAST.forStatement(children[0]?.kind ? this.visit(children[0], context) : null, test, children[3]?.kind ? this.expression(children[3], context) : null, this.statement(children[4], context)), node)
+        const loop = this.attach(UAST.forStatement(children[0]?.kind ? this.visit(children[0], context) : null, test, children[3]?.kind ? this.expression(children[3], context) : null, this.statement(children[4], context)), node)
+        const counter = this.options.language === 'c' && this.describeCounter(children)
+        if (counter) loop._meta.clangIntCounter = counter
+        return loop
       }
       case 'BreakStmt': return this.attach(UAST.breakStatement(), node)
       case 'ContinueStmt': return this.attach(UAST.continueStatement(), node)
@@ -2440,6 +3317,22 @@ export class ClangUastConverter {
       case 'UsingShadowDecl':
         this.indexImportedRecord(node, context.inFunction ? undefined : context.scopes)
         return this.attach(UAST.noop(), node)
+      case 'ExplicitInstantiationDecl': {
+        // Clang 23 emits this directive separately from the specialization.
+        // Its children describe written types/arguments and are unevaluated.
+        const definition = node.templateSpecializationKind === 'explicit_instantiation_definition'
+        const declaration = node.templateSpecializationKind === 'explicit_instantiation_declaration'
+        if ((!definition && !declaration) || !node.specializationDeclId || (node.isExternTemplate && definition))
+          return this.unsupportedNode(node)
+        const directive = this.attach(UAST.noop(), node)
+        directive._meta.clangExplicitInstantiation = {
+          kind: definition ? 'definition' : 'declaration',
+          specializationDeclId: node.specializationDeclId,
+          spelling: this.text(node),
+        }
+        if (definition) this.explicitDefinitions.push(directive)
+        return directive
+      }
       case 'UsingDirectiveDecl':
       case 'TemplateArgument': return this.attach(UAST.noop(), node)
       case 'TemplateTemplateParmDecl':
@@ -2558,6 +3451,37 @@ export class ClangUastConverter {
   }
 
   finish(): any {
+    // Keep the diagnostic for mixed or unobserved slots. One provable call
+    // does not justify treating every invocation of the method as nonvirtual.
+    for (const slot of this.virtualDefinitions.splice(0)) {
+      if (!slot.exact || slot.dynamic)
+        this.unsupported.set('cpp_virtual_dispatch', (this.unsupported.get('cpp_virtual_dispatch') || 0) + 1)
+    }
+    if (this.explicitDefinitions.length) {
+      // Out-of-line definitions and nested classes can follow the directive.
+      // Never count a missing body as a successful definition.
+      const emitted = new Set<string>()
+      const pending = [...this.body]
+      while (pending.length) {
+        const item = pending.pop()
+        if (!item) continue
+        if (item.type === 'ClassDefinition' && Array.isArray(item.body)) pending.push(...item.body)
+        if (
+          (item.type === 'ClassDefinition' ||
+            item.type === 'FunctionDefinition' ||
+            item.type === 'VariableDeclaration') &&
+          item._meta?.clang?.id
+        )
+          emitted.add(item._meta.clang.id)
+      }
+      for (const directive of this.explicitDefinitions) {
+        const instance = directive._meta.clangExplicitInstantiation
+        if (emitted.has(instance.specializationDeclId)) continue
+        const kind = 'explicit_instantiation_body'
+        this.unsupported.set(kind, (this.unsupported.get(kind) || 0) + 1)
+        instance.missingDefinition = true
+      }
+    }
     for (const [id, { declaration, initializer, type }] of this.variableTemplates) {
       const value = this.templateConstantValue(id, initializer, type)
       if (value === undefined) {

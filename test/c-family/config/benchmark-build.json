@@ -1,0 +1,5 @@
+{
+  "completeness/preprocessor/": ["-DENABLE_FEATURE", "-DFEATURE"],
+  "c_semantics/preprocessor/macro_unknown_feature_T.c": ["-DFEATURE"],
+  "c_semantics/preprocessor/macro_unknown_feature_F.c": ["-DFEATURE"]
+}

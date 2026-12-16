@@ -1,6 +1,6 @@
 # Optional native Clang extractor
 
-The C-family scanner can read a compact projection of Clang’s C++ AST. The scanner continues to use its compilation database, selected build profile, dependency snapshots and preprocessed source map. The helper consumes the exact generated `.i` or `.ii` bytes in one LibTooling invocation.
+The C-family scanner can read a compact projection of Clang’s C and C++ ASTs. The scanner continues to use its compilation database, selected build profile, dependency snapshots and preprocessed source map. The helper consumes the exact generated `.i` or `.ii` bytes in one LibTooling invocation.
 
 ## Build
 
@@ -30,6 +30,12 @@ cmake --build native/clang-extractor/build --parallel 2
 ```
 
 A versioned Ubuntu installation typically uses `/usr/lib/llvm-23`; a release archive can use another prefix when it includes all the development components. `CMAKE`, `BUILD_DIR` and `BUILD_JOBS` override the build executable, directory and concurrency. For a multi-toolchain host, prefer an explicit `LLVM_PREFIX`. After linking, CMake executes both the chosen driver and the helper to verify the canonical driver path, Clang version string, default target and canonical resource path. Runtime handshake checks these again for the actual selected compiler. Python 3 enables the CTest comparison against the installed driver. The default local executable is `native/clang-extractor/build/yasa-clang-extractor`. Product packages should carry the shared libraries and resources appropriate for the chosen driver or specify a supported local installation.
+
+## Shared build-profile path
+
+The public entry point for C, C++ and mixed targets is `--language c-cpp`. The [build-profile guide](../../docs/c-family.md) provides commands for standalone UAST export and full call graphs. A paired installation provides both `yasa-clang-driver` and `yasa-clang-extractor`. The resident driver processes dependency and preprocessing jobs. The extractor creates a separate compiler instance for each expanded translation unit. The pool can share a precompiled prefix when the language, compiler context, offset and expanded header bytes match. Prefix reuse is scoped to the current job. A failed PCH build leaves the ordinary full-unit input available.
+
+Graph jobs negotiate `compactGraph` before requesting `--compact-graph`. The helper confirms the transfer in `manifest.json` with `graphTransfer`. In this mode a statement range can encode its start as a byte offset and its end as `[offset, tokenLength]` with an optional third value of `1` for a macro. The consumer checks bounds, the marker and the negotiated mode. Local variables are bound inside their function or method. The linker index still receives static storage and external references. The graph is produced by the standard YASA checker after conversion. The standalone UAST export does not enable the private graph format.
 
 ## Selection and fallback
 

@@ -1,7 +1,9 @@
 #include "selection.h"
+#include "../clang-project-ast/c-project-dumper.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/DeclTemplate.h"
+#include "clang/AST/ExprCXX.h"
 #include "clang/AST/JSONNodeDumper.h"
 #include "clang/Basic/SourceManager.h"
 #include <algorithm>
@@ -21,6 +23,7 @@ struct Segment {
 
 class Selection {
   SourceManager &sm;
+  llvm::StringRef prefixFile;
   std::vector<Segment> segments;
   std::vector<std::pair<unsigned, unsigned>> wrappers;
 
@@ -56,16 +59,31 @@ class Selection {
     using Obj = llvm::json::Object;
     std::map<std::string, const Obj *> byId, byLink;
     auto link = [&](const Obj &d) {
-      return d.getString("mangledName")
-          .value_or(d.getString("name").value())
-          .str();
+      if (auto mangled = d.getString("mangledName"))
+        return mangled->str();
+      if (d.getString("languageLinkage") == "C")
+        return text(d, "name");
+      // Keep unmangled C++ overloads distinct from C declarations and each
+      // other, matching the redeclaration key in library-bodies.ts.
+      auto *first = &d;
+      while (auto previous = first->getString("previousDecl")) {
+        auto it = byId.find(previous->str());
+        if (it == byId.end())
+          return "decl:" + previous->str();
+        first = it->second;
+      }
+      return "decl:" + text(*first, "id");
     };
     for (auto &v : *decls) {
       const auto &d = *v.getAsObject();
       if (text(d, "kind") != "FunctionDecl")
         continue;
       byId[text(d, "id")] = &d;
-      if (d.getBoolean("hasBody").value_or(false))
+    }
+    for (auto &v : *decls) {
+      const auto &d = *v.getAsObject();
+      if (text(d, "kind") == "FunctionDecl" &&
+          d.getBoolean("hasBody").value_or(false))
         byLink[link(d)] = &d;
     }
     std::vector<const Obj *> pending;
@@ -127,8 +145,8 @@ class Selection {
 public:
   Selection(ASTContext &c, const llvm::json::Array &map,
             const std::string &source, const llvm::json::Object &meta,
-            const std::set<std::string> &models)
-      : sm(c.getSourceManager()) {
+            const std::set<std::string> &models, llvm::StringRef prefix)
+      : sm(c.getSourceManager()), prefixFile(prefix) {
     for (auto &v : map) {
       if (!v.getAsObject())
         throw std::runtime_error("invalid source map segment");
@@ -157,8 +175,10 @@ public:
     if (l.isInvalid())
       return false;
     auto decomp = sm.getDecomposedExpansionLoc(l);
-    if (decomp.first != sm.getMainFileID())
-      return false;
+    if (decomp.first != sm.getMainFileID()) {
+      auto file = sm.getFileEntryRefForID(decomp.first);
+      if (prefixFile.empty() || !file || file->getName() != prefixFile) return false;
+    }
     if (auto *s = origin(decomp.second); s && s->project)
       return true;
     auto it =
@@ -174,30 +194,6 @@ struct Node {
   Mode mode;
   std::vector<Node> inner;
 };
-
-// Reproduce JSONDumper's template specialization traversal. Noncanonical
-// references and explicit specializations are bare references; they are not
-// declarations with locations that the converter could select.
-template <class T>
-void appendSpecializations(const T *templ, std::vector<const Decl *> &children,
-                           bool explicitInstances) {
-  children.push_back(templ->getTemplatedDecl());
-  if (!templ->isCanonicalDecl())
-    return;
-  for (const auto *spec : templ->specializations())
-    for (const auto *redeclaration : spec->redecls()) {
-      const auto *d =
-          llvm::dyn_cast<std::remove_pointer_t<decltype(spec)>>(redeclaration);
-      if (!d)
-        continue;
-      const auto k = d->getTemplateSpecializationKind();
-      if (k == TSK_ExplicitSpecialization ||
-          (!explicitInstances && (k == TSK_ExplicitInstantiationDeclaration ||
-                                  k == TSK_ExplicitInstantiationDefinition)))
-        continue;
-      children.push_back(d);
-    }
-}
 
 bool isStdBasicStringSummaryMethod(const CXXMethodDecl *m) {
   const auto *id = m->getIdentifier();
@@ -220,18 +216,44 @@ bool isStdBasicStringSummaryMethod(const CXXMethodDecl *m) {
          (namespaces[0] == "__1" || namespaces[0] == "__cxx11");
 }
 
+// System declarations outside the selected wrapper closure are only observed
+// by ClangUastConverter::indexLibraryDeclarations. A constant method summary
+// requires a single return of a literal, substitution or variable reference.
+// Keep all possible matches, leaving the actual type/value decision to TS.
+bool candidateConstantMethod(const CXXMethodDecl *method) {
+  if (!method->isConstexpr() ||
+      (method->getKind() != Decl::CXXMethod && method->getKind() != Decl::CXXConversion) ||
+      !method->doesThisDeclarationHaveABody())
+    return false;
+  const auto *body = llvm::dyn_cast_or_null<CompoundStmt>(method->getBody());
+  if (!body || body->size() != 1)
+    return false;
+  const auto *ret = llvm::dyn_cast<ReturnStmt>(*body->body_begin());
+  const auto *expr = ret ? ret->getRetValue() : nullptr;
+  return expr && llvm::isa<IntegerLiteral, CXXBoolLiteralExpr,
+                            SubstNonTypeTemplateParmExpr, ImplicitCastExpr>(expr);
+}
+
+bool candidateConstantVariable(const VarDecl *v) {
+  if (!v->isConstexpr() || !v->hasInit())
+    return false;
+  return llvm::isa<DeclRefExpr, TypeTraitExpr, CXXBoolLiteralExpr,
+                   IntegerLiteral, SubstNonTypeTemplateParmExpr,
+                   ImplicitCastExpr>(v->getInit());
+}
+
 std::optional<Node> select(const Decl *d, const Selection &s) {
   if (s.owned(d) || llvm::isa<UsingShadowDecl>(d))
     return Node{d, Mode::full, {}};
   if (auto *m = llvm::dyn_cast<CXXMethodDecl>(d)) {
-    if (m->isConstexpr())
+    if (candidateConstantMethod(m))
       return Node{d, Mode::full, {}};
     if (m->getOverloadedOperator() == OO_Subscript ||
         isStdBasicStringSummaryMethod(m))
       return Node{d, Mode::shell, {}};
   }
   if (auto *v = llvm::dyn_cast<VarDecl>(d);
-      v && v->isConstexpr() && v->hasInit())
+      v && candidateConstantVariable(v))
     return Node{d, Mode::full, {}};
   std::vector<const Decl *> children;
   if (auto *t = llvm::dyn_cast<ClassTemplateDecl>(d))
@@ -247,12 +269,12 @@ std::optional<Node> select(const Decl *d, const Selection &s) {
   for (const auto *c : children)
     if (auto k = select(c, s))
       n.inner.push_back(std::move(*k));
-  if (n.inner.empty() && !llvm::isa<ClassTemplateSpecializationDecl>(d))
+  if (n.inner.empty())
     return std::nullopt;
   return n;
 }
 
-void emit(JSONDumper &dumper, const Node &n) {
+void emit(CProjectDumper &dumper, const Node &n) {
   if (n.mode == Mode::full) {
     dumper.Visit(n.decl);
     return;
@@ -273,15 +295,26 @@ void emit(JSONDumper &dumper, const Node &n) {
 void writeSelectedTree(ASTContext &ctx, const llvm::json::Array &map,
                        const std::string &src, const llvm::json::Object &meta,
                        const std::set<std::string> &models,
-                       llvm::raw_ostream &out) {
-  Selection s(ctx, map, src, meta, models);
+                       llvm::raw_ostream &out, llvm::StringRef prefixFile, bool graph) {
+  Selection s(ctx, map, src, meta, models, prefixFile);
   std::vector<Node> roots;
   auto *tu = ctx.getTranslationUnitDecl();
-  for (const auto *d : tu->decls())
+  for (const auto *d : tu->decls()) {
+    // C prototypes would become Noop and be removed by projectCGraphUnit.
+    // Their declaration metadata is still required for linkage. C++ defaults,
+    // overloads, definitions and all ordinary AST exports keep the full tree.
+    if (graph && !ctx.getLangOpts().CPlusPlus && d->getKind() == Decl::Function &&
+        !cast<FunctionDecl>(d)->doesThisDeclarationHaveABody()) continue;
     if (auto n = select(d, s))
       roots.push_back(std::move(*n));
-  JSONDumper dumper(out, ctx.getSourceManager(), ctx, ctx.getPrintingPolicy(),
-                    &ctx.getCommentCommandTraits());
+  }
+  // Cache type spellings and token offsets within one ASTContext only.
+  // Keep the C++ selection tree (including declaration shells, template
+  // arguments and specializations) intact even for deserialized declarations.
+  ProjectCache cache;
+  cache.compactRanges = graph;
+  CProjectDumper dumper(out, ctx, cache);
+  dumper.setDeserialize(!prefixFile.empty());
   dumper.doGetNodeDelegate().AddChild([&] {
     dumper.doGetNodeDelegate().Visit(tu);
     for (auto &r : roots)
