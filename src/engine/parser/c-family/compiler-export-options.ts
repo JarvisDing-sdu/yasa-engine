@@ -11,7 +11,10 @@ export function safeArguments(args: string[]): string[] {
     }
     if (/^-(?:D|U|I).+/.test(arg) || /^-(?:isystem|iquote|idirafter|include|imacros).+/.test(arg) ||
         /^(?:--sysroot|--target|--std|-std)=.+/.test(arg) || /^-fvisibility=(?:default|hidden|protected|internal)$/.test(arg) ||
+        /^-ffp-contract=(?:off|on|fast)$/.test(arg) ||
+        /^-fcomment-block-commands=[A-Za-z][A-Za-z0-9_]*(?:,[A-Za-z][A-Za-z0-9_]*)*$/.test(arg) ||
         /^-fdiagnostics-color(?:=(?:always|auto|never))?$/.test(arg) ||
+        arg === '-fstack-clash-protection' || arg === '-fcf-protection=full' ||
         /^-f(?:no-)?stack-protector(?:-all|-strong|-explicit)?$/.test(arg) ||
         /^-f(?:no-)?(?:fast-math|math-errno|merge-all-constants|vectorize|slp-vectorize|visibility-inlines-hidden|strict-aliasing|unwind-tables|semantic-interposition|exceptions|cxx-exceptions|rtti)$/.test(arg) ||
         /^-f(?:no-)?(?:color-diagnostics|diagnostics-show-option)$/.test(arg) ||
