@@ -4,8 +4,31 @@ import * as os from 'os'
 import * as path from 'path'
 import { createHash } from 'crypto'
 import { spawnSync } from 'child_process'
+import { safeArguments } from '../../../src/engine/parser/c-family/compiler-export-options'
 
 const engine = path.resolve(__dirname, '../../..')
+
+describe('compiler export options', () => {
+  it('preserves supported contraction, comment and hardening options in order', () => {
+    const flags = [
+      '-ffp-contract=off', '-ffp-contract=on', '-ffp-contract=fast',
+      '-fcomment-block-commands=threadsafety', '-fcomment-block-commands=math,steps_2',
+      '-fstack-clash-protection', '-fcf-protection=full',
+    ]
+    assert.deepStrictEqual(safeArguments([...flags]), flags)
+  })
+
+  it('rejects malformed or unsupported variations instead of accepting whole flag families', () => {
+    for (const flag of [
+      '-ffp-contract=', '-ffp-contract=fastest', '-ffp-contract=on,off',
+      '-fcomment-block-commands=', '-fcomment-block-commands=a,', '-fcomment-block-commands=a,,b',
+      '-fcomment-block-commands=2a', '-fcomment-block-commands=a,b c',
+      '-fstack-clash-protectionextra', '-fcf-protection=fullextra', '-fcf-protection',
+    ]) {
+      assert.throws(() => safeArguments([flag]), /Unsupported compiler option/, flag)
+    }
+  })
+})
 
 describe('compiler-configured dumpAST', function () {
   this.timeout(300_000)

@@ -308,6 +308,12 @@ void writeSelectedTree(ASTContext &ctx, const llvm::json::Array &map,
     if (auto n = select(d, s))
       roots.push_back(std::move(*n));
   }
+  // Clang emits no "inner" key when a declaration has no children. Keep
+  // an explicit empty list at the root of a successful project selection.
+  if (roots.empty()) {
+    out << R"({"kind":"TranslationUnitDecl","inner":[]})";
+    return;
+  }
   // Cache type spellings and token offsets within one ASTContext only.
   // Keep the C++ selection tree (including declaration shells, template
   // arguments and specializations) intact even for deserialized declarations.

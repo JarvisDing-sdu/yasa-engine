@@ -101,12 +101,35 @@ int OUT(int a) { return local(identity(a)) + safe<5> + flag<5> + plain<255>; }
     return name, local["mangledName"]
 
 
+def check_empty_selection(exe, driver, root, language, pp_language, std):
+    """An inactive branch leaves no project declarations after preprocessing."""
+    project = root / ("empty-" + language)
+    project.mkdir()
+    source = project / ("inactive." + language)
+    source.write_text("#if ENABLED\nint selected(void) { return 1; }\n#endif\n")
+    raw = subprocess.check_output([driver, "-E", std, "-DENABLED=0", source], text=True)
+    unit = project / ("unit.i" if language == "c" else "unit.ii")
+    unit.write_text(raw)
+    (project / "map.json").write_text(json.dumps(source_map(raw, project)))
+    (project / "context.json").write_text(json.dumps({
+        "sourceFile": str(source), "unitId": project.name, "language": language,
+    }))
+    target = project / "native"
+    subprocess.run([exe, "--input", unit, "--output", target, "--driver", driver, "--context",
+                    project / "context.json", "--source-map", project / "map.json", "--",
+                    "-x", pp_language, std], check=True)
+    tree = json.loads((target / "tree.json").read_bytes())
+    assert tree["kind"] == "TranslationUnitDecl" and tree.get("inner") == [], tree
+
+
 def main():
     exe, driver = map(lambda x: Path(x).resolve(), sys.argv[1:3])
     capabilities = json.loads(subprocess.check_output([exe, "--capabilities"]))
     assert capabilities["driverPath"] == str(driver.resolve()), capabilities
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        check_empty_selection(exe, driver, root, "c", "cpp-output", "-std=c11")
+        check_empty_selection(exe, driver, root, "cpp", "c++-cpp-output", "-std=c++17")
         headers = root / "include"
         headers.mkdir()
         (headers / "sentinel.hpp").write_text('''struct Startup { Startup(); };
