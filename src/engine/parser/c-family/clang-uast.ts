@@ -230,6 +230,9 @@ export class ClangUastConverter {
   private readonly subscriptOwnerFields = new Map<string, Set<string>>()
   private readonly subscriptFields = new Map<string, string>()
   private readonly forwardedArrayFields = new Map<string, { field: string; subscript: string }>()
+  // Array deleters may replace T* with a user-defined pointer whose subscript
+  // has arbitrary semantics. Only trust a proven raw-pointer field by decl ID.
+  private readonly rawArrayOwners = new Set<string>()
   private readonly systemSubscripts = new Set<string>()
   private readonly stringMethods = new Map<string, string>()
   private readonly subscriptCalls: any[] = []
@@ -611,6 +614,14 @@ export class ClangUastConverter {
     return { ...body, inner: top }
   }
 
+  private ownedArrayElement(receiver: Ast, element: string): boolean {
+    if (!ordinaryScalar(element)) return false
+    const type = canonicalType(receiver).replace(/^const /, '')
+    const match = /^std::(?:__\w+::)?unique_ptr<(.+?)\[\](, .+)?>$/.exec(type)
+    if (!match || match[1].trim() !== element) return false
+    return !match[2] || (receiver.kind === 'MemberExpr' && this.rawArrayOwners.has(receiver.referencedMemberDecl))
+  }
+
   /** Recognize a direct reference to this->field[index], including a pointer view of void storage. */
   private indexAccessor(node: Ast, body: Ast): void {
     if (!node.id) return
@@ -650,7 +661,8 @@ export class ClangUastConverter {
       const array = fixedStdArray(canonicalType(field))
       const callee = this.calleeReference(subscript.inner?.[0])
       const type = canonicalType(subscript)
-      if (!array || (type !== array.element && type !== 'const ' + array.element) || !callee.id || callee.kind !== 'CXXMethodDecl') return
+      if (!callee.id || callee.kind !== 'CXXMethodDecl') return
+      if (array ? type !== array.element && type !== 'const ' + array.element : !this.ownedArrayElement(field, type)) return
       const forwarded = { field: field.name, subscript: callee.id }
       this.forwardedArrayFields.set(node.id, forwarded)
       if (node.previousDecl) this.forwardedArrayFields.set(node.previousDecl, forwarded)
@@ -935,6 +947,20 @@ export class ClangUastConverter {
       .filter(child => child.kind === 'FieldDecl' && (child.name || !child.isBitfield)).map(child => child.name)]
     const scopes = [...context.scopes, name]
     const qualifiedName = scopes.join('::')
+    // For a complete nested deleter with no bases or pointer alias, the
+    // standard's unique_ptr<T[], D>::pointer falls back to T*. Unknown
+    // external or dependent deleters remain unresolved.
+    for (const field of node.inner || []) {
+      if (field.kind !== 'FieldDecl' || !field.id) continue
+      const owner = /^std::(?:__\w+::)?unique_ptr<.+?\[\], (.+)>$/.exec(canonicalType(field))
+      if (!owner) continue
+      const deleter = node.inner?.find(d => d.kind === 'CXXRecordDecl' && d.completeDefinition &&
+        d.name && qualifiedName + '::' + d.name === owner[1])
+      if (deleter && !deleter.bases?.length && deleter.inner &&
+          !deleter.inner.some(d => d.name === 'pointer' || d.kind?.startsWith('Using'))) {
+        this.rawArrayOwners.add(field.id)
+      }
+    }
     this.recordFields.set(recordFieldKey(qualifiedName), fields)
     this.recordFields.set(recordFieldKey(name), fields)
     const result: any = this.attach(UAST.classDefinition(this.identifier(name, node, node.id), [], []), node)
@@ -3159,6 +3185,8 @@ export class ClangUastConverter {
           const fixed = fixedStdArray(receiver)
           if (fixed && node.valueCategory === 'lvalue' && [fixed.element, 'const ' + fixed.element].includes(canonicalType(node)))
             call._meta.clangContainerCandidate = 'array'
+          if (node.valueCategory === 'lvalue' && this.ownedArrayElement(children[1], canonicalType(node)))
+            call._meta.clangContainerCandidate = 'unique_ptr'
           const container = /^std::(?:__\w+::)?(vector|basic_string)<([^<>,]+)>$/.exec(receiver)
           const alias = !container && /^std::(?:__\w+::)?(string|wstring|u8string|u16string|u32string)$/.exec(receiver)
           const element = container?.[2].trim() || (alias ? standardStringAliases[alias[1]] : undefined)

@@ -1424,6 +1424,48 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_delete_semantics, 5)
   })
 
+  it('binds array ownership and forwarding operators only with a proven unshifted raw index', () => {
+    const ast = dumpCpp('owned-subscript', `#include <memory>
+      template<class T> struct Buffer {
+        struct Cleanup { void operator()(T* p) const { delete[] p; } };
+        std::unique_ptr<T[], Cleanup> data;
+        T& operator[](int i) const { return data[i]; }
+      };
+      struct Offset {
+        std::unique_ptr<int[]> data;
+        int& operator[](int i) { return data[i + 1]; }
+      };
+      struct Indirect {
+        struct Handle {
+          int *p;
+          Handle(std::nullptr_t = nullptr) : p(nullptr) {}
+          bool operator!=(Handle b) const {return p != b.p;}
+          bool operator==(Handle b) const {return p == b.p;}
+          explicit operator bool() const {return p != nullptr;}
+          int& operator[](std::size_t i) const {return p[i+1];}
+        };
+        struct Cleanup { using pointer = Handle; void operator()(Handle) const; };
+        std::unique_ptr<int[], Cleanup> data;
+        int& operator[](int i) { return data[i]; }
+      };
+      int index(); int input();
+      int use(Buffer<int>& b, Offset& o, Indirect& proxy, std::unique_ptr<int[]>& a) {
+        b[index()] += input(); o[1] = 2; proxy[2] = 3; a[0] = 4;
+        return b[1] + a[1];
+      }`)
+    const use = walk(ast, 'FunctionDefinition').find(fn => fn.id?.name === 'use')
+    const writes = walk(use, 'AssignmentExpression')
+    assert.deepStrictEqual(writes.map(a => a.left._meta.clangIndexedReference),
+      ['data', undefined, undefined, '<std::unique_ptr.elements>'])
+    assert.strictEqual(writes[3].left._meta.clangStdSubscript, 'unique_ptr')
+    const calls = walk(use, 'CallExpression')
+    for (const name of ['index', 'input']) assert.strictEqual(calls.filter(c => c.callee.name === name).length, 1)
+    const sum = walk(use, 'ReturnStatement')[0].argument
+    assert.strictEqual(sum.left._meta.clangIndexedReference, 'data')
+    assert.strictEqual(sum.right._meta.clangIndexedReference, '<std::unique_ptr.elements>')
+    assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 2)
+  })
+
   it('binds a scalar std::array and a forwarding subscript to the same initialized elements', () => {
     const ast = dumpCpp('fixed-array-subscript', `#include <array>
       template<class T,unsigned N> struct Box {std::array<T,N> data; T& operator[](int i){return data[i];}};

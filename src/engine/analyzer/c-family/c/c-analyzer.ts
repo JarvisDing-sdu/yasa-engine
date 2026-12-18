@@ -16,7 +16,7 @@ const { executeViaEntryPointExecutor } =
 const { handleException } = require('../../common/exception-handler')
 const { applyCLibraryModel } = require('./builtins/c-builtins')
 const StateUtil = require('../../../util/state-util')
-import { stringContent, supportsIndexedAssignment } from '../../../parser/c-family/indexed-reference'
+import { stringContent, supportsIndexedAssignment, usesReceiverElements } from '../../../parser/c-family/indexed-reference'
 import { foldConstant, countedLoopTest, proveTailSteps, maxTailSteps, type TailSteps } from './c-const-eval'
 const { CTypeIndex } = require('./c-types')
 const { CCallbackIndex } = require('./c-callbacks')
@@ -294,18 +294,27 @@ class CAnalyzer extends Analyzer {
     return args
   }
 
+  // Keep explicit array initializers and subsequent reads/writes in one store.
+  // Only unwrap an actual array value, never an arbitrary constructor argument.
+  private indexedElements(owner: any): any {
+    const type = owner?.ast?.node?._meta?.clang?.type
+    const array = owner?.arguments?.[0]
+    return type && /^std::(?:__\w+::)?unique_ptr<.+\[\](?:, .+)?>$/.test(type) &&
+      array?.ast?.node?._meta?.isArray ? array : owner
+  }
+
   saveVarInScope(scope: any, node: any, value: any, state: any, oldValue: any = null): any {
     const write = this.indexedWrite
     if (write && write.call === node && write.receiver && write.index) {
-      if (node._meta.clangStdSubscript === 'array')
-        return this.saveVarInScopeRec(write.receiver, write.index, value, state)
+      if (usesReceiverElements(node))
+        return this.saveVarInScopeRec(this.indexedElements(write.receiver), write.index, value, state)
       const field = { type: 'Identifier', name: node._meta.clangIndexedReference, loc: node.loc }
       let storage = this.getMemberValueNoCreate(write.receiver, field, state)
       if (!storage || ['undefine', 'uninitialized', 'symbol'].includes(storage.vtype)) {
         storage = new ObjectValue(write.receiver.qid, { sid: field.name, parent: write.receiver })
         this.saveVarInCurrentScope(write.receiver, field, storage, state)
       }
-      return this.saveVarInScopeRec(storage, write.index, value, state)
+      return this.saveVarInScopeRec(this.indexedElements(storage), write.index, value, state)
     }
     return super.saveVarInScope(scope, node, value, state, oldValue)
   }
@@ -753,7 +762,7 @@ class CAnalyzer extends Analyzer {
         write.receiver = receiver
         write.index = index
       }
-      const storage = node._meta.clangStdSubscript === 'array' ? receiver :
+      const storage = usesReceiverElements(node) ? this.indexedElements(receiver) :
         this.getMemberValueNoCreate(receiver, { type: 'Identifier', name: node._meta.clangIndexedReference }, state)
       // A summarized string supplies the default character until that index is explicitly written.
       if (node._meta.clangStdSubscript === 'basic_string' && Object.prototype.hasOwnProperty.call(receiver.value || {}, stringContent.name) &&
@@ -1831,6 +1840,19 @@ class CAnalyzer extends Analyzer {
    * @returns 调用返回值
    */
   override executeCall(node: any, fclos: any, state: any, scope: any, callInfo: any): any {
+    // Aggregate initialization may leave operator[] without a runtime closure.
+    // For a proven nonvirtual field[index] accessor, read the same slot used
+    // by saveVarInScope. Never evaluate the receiver or index twice.
+    const field = node._meta?.clangIndexedReference
+    if (field && node.callee?._meta?.clangDirectMethod && fclos?.vtype === 'symbol' && !config.makeAllCG) {
+      const receiver = callInfo.callArgs?.receiver
+      const index = callInfo.callArgs?.args?.[0]?.value
+      if (receiver?.vtype === 'object' && index?.type === 'Literal' && Number.isSafeInteger(index.value)) {
+        const storage = this.getMemberValueNoCreate(receiver, { type: 'Identifier', name: field }, state)
+        if (storage?.vtype === 'object' || storage?.vtype === 'array')
+          return this.getMemberValue(this.indexedElements(storage), index, state)
+      }
+    }
     // 被调函数的 return 只结束被调函数
     const callerFlow = this.flow
     this.flow = liveFlow()

@@ -478,6 +478,35 @@ int main(void){${body}}`, false)
     assert.deepStrictEqual(actual.sort((a: number, b: number) => a - b), expected, name)
   }
 
+  it('shares indexed storage between an owning array and its forwarding accessor', () => {
+    checkValueFlow('owned-index', `
+      #include <memory>
+      struct Storage {
+        std::unique_ptr<char*[]> data;
+        char*& operator[](int i) const { return data[i]; }
+      };
+      int main() {
+        Storage a{std::unique_ptr<char*[]>(new char*[2]{})};
+        Storage b{std::unique_ptr<char*[]>(new char*[2]{})};
+        char *initial = mark_value();
+        Storage initialized{std::unique_ptr<char*[]>(new char*[2]{nullptr, initial})};
+        observe_value(initialized[0]); // clear
+        observe_value(initialized.data[1]); // marked
+        observe_value(initialized[1]); // marked
+        int i = 0;
+        a[i++] = mark_value();
+        observe_value(a.data[0]); // marked
+        observe_value(a[0]); // marked
+        observe_value(a[1]); // clear
+        observe_value(a.data[1]); // clear
+        observe_value(b[0]); // clear
+        a.data[i] = mark_value();
+        observe_value(a[1]); // marked
+        a.data[0] = nullptr;
+        observe_value(a[0]); // clear
+      }`)
+  })
+
   it('writes through a templated subscript once and isolates const reads of adjacent slots', () => {
     checkValueFlow('template-slot', `
       template<class T> struct View {
