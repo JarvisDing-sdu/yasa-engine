@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metadata.h"
 #include "llvm/Support/JSON.h"
 #include <set>
 #include <string>
@@ -15,7 +16,7 @@ namespace yasa {
 void writeSelectedTree(clang::ASTContext &context,
                        const llvm::json::Array &sourceMap,
                        const std::string &sourceFile,
-                       const llvm::json::Object &metadata,
+                       llvm::json::Object &metadata,
                        const std::set<std::string> &models,
-                       llvm::raw_ostream &output, llvm::StringRef prefixFile = {}, bool graph = false);
+                       llvm::raw_ostream &output, llvm::StringRef prefixFile, MetadataUse use);
 }

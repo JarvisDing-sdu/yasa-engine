@@ -160,6 +160,7 @@ interface ControlFlow {
   uncertainWrites?: Set<string>
   optionalWrites?: Set<string>
   pointerStores?: Map<string, { value: any; escaped: boolean }>
+  arrayExtents?: Map<string, any>
   pending: Set<string>
   /** 标签 → 各条 goto 跳转时的变量快照，在标签处与顺序到达的路径合并 */
   labelStates: Map<string, ScopeSnapshot[]>
@@ -196,6 +197,14 @@ function containsLabel(node: any, labels: Set<string>): boolean {
   if (!node || labels.size === 0) return false
   if (node.type === 'LabeledStatement') return labels.has(node.label?.name) || containsLabel(node.body, labels)
   if (node.type === 'ScopedStatement') return (node.body || []).some((s: any) => containsLabel(s, labels))
+  if (node.type === 'SwitchStatement' && node._meta?.clang?.kind === 'SwitchStmt')
+    return node.cases.some((c: any) => c._meta?.cCaseOwner === undefined && containsLabel(c.body, labels))
+  if (node.type === 'ForStatement' && node._meta?.clang?.kind === 'ForStmt' && !node.init && node.test?.type !== 'Sequence')
+    return containsLabel(node.body, labels)
+  if (node._meta?.clangContainsCase) {
+    if (node.type === 'IfStatement') return containsLabel(node.consequent, labels) || containsLabel(node.alternative, labels)
+    if (node.type === 'WhileStatement') return containsLabel(node.body, labels)
+  }
   return false
 }
 
@@ -287,7 +296,7 @@ class CAnalyzer extends Analyzer {
     if (fclos?.ast?.fdef?._meta?.cppLambda?.capturesThis && fclos.parent?._this) fclos._this = fclos.parent._this
     const args = super.buildCallArgs(node, argvalues, fclos)
     const write = this.indexedWrite
-    if (write && write.call === node) {
+    if (write && write.call === node && !node._meta?.clangStoragePath) {
       write.receiver = args.receiver
       write.index = argvalues[0]
     }
@@ -303,17 +312,97 @@ class CAnalyzer extends Analyzer {
       array?.ast?.node?._meta?.isArray ? array : owner
   }
 
+  /** Follow only the member path proved by the converter. Never run the
+   * receiver or its index again when writing through an operator[] result. */
+  private indexedStorage(receiver: any, node: any, state: any, create: boolean): any {
+    const owner = node._meta.clangIndexedOwner
+    const leaf = node._meta.clangIndexedReference
+    for (const name of owner ? [owner, leaf] : [leaf]) {
+      const field = { type: 'Identifier', name, loc: node.loc }
+      let storage = this.getMemberValueNoCreate(receiver, field, state)
+      if (!storage || ['undefine', 'uninitialized', 'symbol'].includes(storage.vtype)) {
+        if (!create) return
+        storage = new ObjectValue(receiver.qid, { sid: name, parent: receiver })
+        this.saveVarInCurrentScope(receiver, field, storage, state)
+      }
+      receiver = storage
+    }
+    return receiver
+  }
+
+  /** Work with the evaluator's operands, never re-run an index expression.
+   * Preserve symbolic, labelled and target-dependent arithmetic as-is. */
+  private cellIndex(expr: any, value: any): any {
+    // A negative key such as -1 is a unary expression, even when its
+    // operand is a literal. Keep it equal to the converted signed value.
+    if (expr?._meta?.clang?.kind === 'UnaryOperator' && expr._meta.clang.type === 'int' &&
+        expr.operator === '-' && expr.argument?.type === 'Literal' && value?.operator === '-' &&
+        value.argument?.type === 'Literal' && value.argument.value === expr.argument.value &&
+        Number.isSafeInteger(value.argument.value) && !value.taint?.isTaintedRec && !value.argument.taint?.isTaintedRec) {
+      const n = -value.argument.value
+      return new PrimitiveValue(value.qid, '<index_' + n + '>', n, 'number', 'Literal', expr.loc)
+    }
+    if (expr?._meta?.clang?.kind !== 'BinaryOperator' || expr._meta.clang.type !== 'int' ||
+        value?.type !== 'BinaryExpression' || !['+', '-', '*'].includes(value.operator) ||
+        value.taint?.isTaintedRec || ![value.left, value.right].every(v => v?.type === 'Literal' &&
+          Number.isSafeInteger(v.value) && Math.abs(v.value) <= 32767 && !v.taint?.isTaintedRec)) return value
+    const number = foldConstant(value)
+    if (number === undefined || !Number.isSafeInteger(number) || number < 0 || number > 32767) return value
+    return new PrimitiveValue(value.qid, '<index_' + number + '>', number, 'number', 'Literal', expr.loc)
+  }
+
+  /** Follow the same storage as direct field and field[row].field[column]
+   * access. The path refers to arguments already evaluated by the call. */
+  private storageCell(node: any, args: any, state: any): any {
+    const path: (string | number)[] = node._meta.clangStoragePath
+    const write = this.indexedWrite?.call === node ? this.indexedWrite : undefined
+    const lookup = (part: number | string) => {
+      if (typeof part === 'string') return { type: 'Identifier', name: part, loc: node.loc }
+      const arg = args?.args?.[part]?.value
+      const projection = node._meta.clangIndexProjection
+      if (projection && arg) return this.getMemberValueNoCreate(arg, { type: 'Identifier', name: projection.field }, state)
+      return this.cellIndex(node.arguments[part], arg)
+    }
+    let storage = args?.receiver
+    for (const part of path.slice(0, -1)) {
+      if (!storage) return new UndefinedValue()
+      const key = lookup(part)
+      if (!key) return new UndefinedValue()
+      let element = this.getMemberValueNoCreate(storage, key, state)
+      if (!element || ['undefine', 'uninitialized', 'symbol'].includes(element.vtype)) {
+        if (!write) return new UndefinedValue()
+        element = new ObjectValue(storage.qid, { sid: String(key.name ?? key.value), parent: storage })
+        this.saveVarInScopeRec(storage, key, element, state)
+      }
+      storage = element
+    }
+    const index = lookup(path[path.length - 1])
+    if (!index || !storage) return new UndefinedValue()
+    if (write) {
+      write.receiver = storage
+      write.index = index
+    }
+    return this.readIndexedCell(storage, index, state)
+  }
+
+  // Looking up a missing concrete cell must not copy labels from a different
+  // key. Keep the general read when an aggregate or a symbolic update applies.
+  private readIndexedCell(storage: any, index: any, state: any): any {
+    if (!storage || !index) return new UndefinedValue()
+    if ((storage.vtype === 'object' || storage.vtype === 'array') && index.type === 'Literal' &&
+        (Number.isSafeInteger(index.value) || typeof index.value === 'string') &&
+        !storage.updates?.size && !storage.taint?.hasTags() &&
+        !Object.prototype.hasOwnProperty.call(storage.value || {}, index.value)) return new UndefinedValue()
+    return this.getMemberValueNoCreate(storage, index, state) ?? new UndefinedValue()
+  }
+
   saveVarInScope(scope: any, node: any, value: any, state: any, oldValue: any = null): any {
     const write = this.indexedWrite
     if (write && write.call === node && write.receiver && write.index) {
+      if (node._meta?.clangStoragePath) return this.saveVarInScopeRec(write.receiver, write.index, value, state)
       if (usesReceiverElements(node))
         return this.saveVarInScopeRec(this.indexedElements(write.receiver), write.index, value, state)
-      const field = { type: 'Identifier', name: node._meta.clangIndexedReference, loc: node.loc }
-      let storage = this.getMemberValueNoCreate(write.receiver, field, state)
-      if (!storage || ['undefine', 'uninitialized', 'symbol'].includes(storage.vtype)) {
-        storage = new ObjectValue(write.receiver.qid, { sid: field.name, parent: write.receiver })
-        this.saveVarInCurrentScope(write.receiver, field, storage, state)
-      }
+      const storage = this.indexedStorage(write.receiver, node, state, true)
       return this.saveVarInScopeRec(this.indexedElements(storage), write.index, value, state)
     }
     return super.saveVarInScope(scope, node, value, state, oldValue)
@@ -731,14 +820,35 @@ class CAnalyzer extends Analyzer {
 
   override processCastExpression(scope: any, node: any, state: any): any {
     const value = super.processCastExpression(scope, node, state)
+    const bits = node._meta?.clangSignedIndexBits
+    if ((bits === 8 || bits === 16 || bits === 32) && value?.type === 'Literal' &&
+        Number.isSafeInteger(value.value)) {
+      const signed = Number(BigInt.asIntN(bits, BigInt(value.value)))
+      if (signed === value.value) return value
+      const converted = new PrimitiveValue(scope.qid, '<signed_index>', signed, 'number', 'Literal', node.loc)
+      if (value.taint?.isTainted) converted.taint?.copyFrom(value.taint)
+      return converted
+    }
     if (node._meta?.clangIntegralToBoolean && value?.type === 'Literal' &&
         typeof value.value === 'number' && Number.isSafeInteger(value.value) && !value.taint?.isTaintedRec)
       return new PrimitiveValue(scope.qid, '<integral_to_bool>', value.value !== 0, 'boolean', 'Literal', node.loc)
     return value
   }
 
+  override processExpressionStatement(scope: any, node: any, state: any): any {
+    const value = super.processExpressionStatement(scope, node, state)
+    const bound = node._meta?.clangArrayBound
+    if (bound) {
+      // The storage is per invocation. Re-evaluating n at sizeof(a) after
+      // n was reassigned would not recover the size at the declaration.
+      const extents = this.flow.arrayExtents ??= new Map()
+      extents.set(bound.declarationId + '/' + bound.dimension, lodashCloneWithTag(value))
+    }
+    return value
+  }
+
   /**
-   * sizeof/alignof/offsetof 是编译期常量：大小不受缓冲区内容影响，不能沿 arg→ret 传播污点。
+   * 一般的 sizeof 和 alignof 不求值。Clang 标出的变长数组需要计算长度或执行操作数。
    * @param scope - 当前 scope
    * @param node - CallExpression
    * @param state - 状态
@@ -756,7 +866,13 @@ class CAnalyzer extends Analyzer {
     }
     if (node._meta?.clangStdSubscript) {
       const receiver = this.processInstruction(scope, callee.object, state)
-      const index = this.processInstruction(scope, node.arguments[0], state)
+      const argument = this.processInstruction(scope, node.arguments[0], state)
+      const associative = node._meta.clangStdSubscript === 'map' || node._meta.clangStdSubscript === 'unordered_map'
+      // The argument (including a temporary string construction) was evaluated
+      // once. Use a disjoint key space even for names such as "constructor".
+      const key = node._meta.clangStringKey
+      const index = !associative ? argument : key === undefined ? this.cellIndex(node.arguments[0], argument) :
+        new PrimitiveValue(scope.qid, '<map-key>', '<key:' + key + '>', 'string', 'Literal', node.loc)
       const write = this.indexedWrite
       if (write && write.call === node) {
         write.receiver = receiver
@@ -764,13 +880,34 @@ class CAnalyzer extends Analyzer {
       }
       const storage = usesReceiverElements(node) ? this.indexedElements(receiver) :
         this.getMemberValueNoCreate(receiver, { type: 'Identifier', name: node._meta.clangIndexedReference }, state)
+      if (associative || node._meta.clangStdSubscript === 'vector') return this.readIndexedCell(storage, index, state)
       // A summarized string supplies the default character until that index is explicitly written.
       if (node._meta.clangStdSubscript === 'basic_string' && Object.prototype.hasOwnProperty.call(receiver.value || {}, stringContent.name) &&
           !Object.prototype.hasOwnProperty.call(storage?.value || {}, index?.value))
         return this.getMemberValueNoCreate(receiver, stringContent, state)
       return storage ? this.getMemberValue(storage, index, state) : new UndefinedValue()
     }
-    if (callee?.type === 'Identifier' && COMPILE_TIME_OPERATORS.has(callee.name)) {
+    if (node._meta?.clangVlaSize || node._meta?.clangSavedBounds) {
+      // A type operand exposes its written bounds. An expression operand
+      // still runs, but its array elements are not part of the size.
+      const values: any[] = []
+      if (node._meta.clangVlaSize) {
+        for (const arg of node.arguments) {
+          const value = this.processInstruction(scope, arg, state)
+          if (node._meta.clangVlaSize === 'type') values.push(value)
+        }
+      }
+      for (const bound of node._meta.clangSavedBounds || [])
+        values.push(this.flow.arrayExtents?.get(bound.declarationId + '/' + bound.dimension))
+      const bytes = new PrimitiveValue(scope.qid, '<sizeof>', null, 'number', 'Literal', node.loc)
+      if (values.some(value => value?.taint?.isTaintedRec)) {
+        bytes.taint?.mergeFrom(values)
+        for (const value of values) if (value?.taint?.hasTags()) bytes.taint?.mergeTracesFrom(value.taint)
+      }
+      return this.propagateNumeric(bytes, values)
+    }
+    if (callee?.type === 'Identifier' && (COMPILE_TIME_OPERATORS.has(callee.name) ||
+        (callee.name === '__alignof' && node._meta?.clang?.kind === 'UnaryExprOrTypeTraitExpr'))) {
       return new PrimitiveValue(scope.qid, `<${callee.name}>`, null, 'number', 'Literal', node.loc)
     }
     const result = super.processCallExpression(scope, node, state)
@@ -1059,7 +1196,8 @@ class CAnalyzer extends Analyzer {
         node = { ...node, left: freeze(node.left), right }
       }
     }
-    if (node?.left?._meta?.clangIndexedReference && supportsIndexedAssignment(node.operator)) {
+    if ((node?.left?._meta?.clangIndexedReference || node?.left?._meta?.clangStoragePath) &&
+        supportsIndexedAssignment(node.operator)) {
       // Capture the receiver and index from the actual invocation. Never re-evaluate either at write-back.
       const previous = this.indexedWrite
       this.indexedWrite = { call: node.left }
@@ -1243,11 +1381,23 @@ class CAnalyzer extends Analyzer {
 
   /**
    * @param scope - 当前 scope
-   * @param node - ReturnStatement
+   * @param node - YieldExpression
    * @param state - 状态
    * @returns 返回值
    */
+  override processYieldExpression(scope: any, node: any, state: any): any {
+    if (!node._meta?.clangSuspension) return super.processYieldExpression(scope, node, state)
+    // Retain effects of the written operand. Neither the yielded payload nor
+    // the awaitable is the enclosing function's ordinary return value.
+    if (node.argument) this.processInstruction(scope, node.argument, state)
+    return new UndefinedValue()
+  }
+
   override processReturnStatement(scope: any, node: any, state: any): any {
+    if (node._meta?.clangCoroutineReturn && node.argument) {
+      this.processInstruction(scope, node.argument, state)
+      node = { ...node, argument: null }
+    }
     const ret = super.processReturnStatement(scope, node, state)
     this.abrupt('return')
     return ret
@@ -1371,6 +1521,7 @@ class CAnalyzer extends Analyzer {
     const { flow } = this
     const label = node?.label?.name
     const resuming = flow.dead && flow.pending.has(label)
+    if (label) flow.pending.delete(label)
     if (resuming) {
       flow.dead = false
       flow.reasons = new Set()
@@ -1446,6 +1597,10 @@ class CAnalyzer extends Analyzer {
    * @returns 语句结果
    */
   override processIfStatement(scope: any, node: any, state: any): any {
+    if (node._meta?.clangContainsCase && this.flow.dead) {
+      const arm = containsLabel(node.consequent, this.flow.pending) ? node.consequent : node.alternative
+      return this.processInstruction(scope, arm, state)
+    }
     const constant = foldConstant(node?.test)
     if (constant !== undefined) {
       const taken = constant ? node.consequent : node.alternative
@@ -1589,25 +1744,34 @@ class CAnalyzer extends Analyzer {
       return undefined
     }
     const selected = literalInteger(node.discriminant)
-    const clauses = node.cases || []
+    const all = node.cases || []
+    const clauses = all.filter((c: any) => !c._meta?.clangSwitchPrefix)
     const dispatchBody = (c: any) => {
-      const owner = clauses[c._meta?.cCaseOwner]
+      const owner = all[c._meta?.cCaseOwner]
       return owner ? { type: 'CSwitchEntry', body: owner.body, label: c.body._meta.goto, loc: c.loc } : c.body
     }
-    if (selected !== undefined && clauses.every((c: any) => !c.test || literalInteger(c.test) !== undefined) &&
-        clauses.every((c: any) => !c._meta?.clangCaseRange || c._meta.clangCaseRange.expanded)) {
-      let index = clauses.findIndex((c: any) => c.test && literalInteger(c.test) === selected)
-      if (index < 0) index = clauses.findIndex((c: any) => !c.test)
-      if (index < 0) return new UndefinedValue()
+    const startAt = (arms: any[], index: number) => {
       // Nested labels are alternate entries into code already in the owning
       // clause. Only the directly selected entry may dispatch into that body.
-      const following = clauses.slice(index + 1).filter((c: any) => c._meta?.cCaseOwner === undefined)
-      const result = this.processInstruction(scope, [dispatchBody(clauses[index]), ...following.map((c: any) => c.body)], state)
+      const following = arms.slice(index + 1).filter((c: any) => c._meta?.cCaseOwner === undefined)
+      const result = this.processInstruction(scope, [dispatchBody(arms[index]), ...following.map((c: any) => c.body)], state)
       if (this.flow.dead && this.flow.reasons.size === 1 && this.flow.reasons.has('break')) {
         this.flow.dead = false
         this.flow.reasons.clear()
       }
       return result
+    }
+    // A forward goto enters the stored body without evaluating the selector
+    // or any statement preceding its target, even before the first case.
+    if (this.flow.dead && this.flow.pending.size) {
+      const target = all.findIndex((c: any) => c._meta?.cCaseOwner === undefined && containsLabel(c.body, this.flow.pending))
+      if (target >= 0) return startAt(all, target)
+    }
+    if (selected !== undefined && clauses.every((c: any) => !c.test || literalInteger(c.test) !== undefined) &&
+        clauses.every((c: any) => !c._meta?.clangCaseRange || c._meta.clangCaseRange.expanded)) {
+      let index = clauses.findIndex((c: any) => c.test && literalInteger(c.test) === selected)
+      if (index < 0) index = clauses.findIndex((c: any) => !c.test)
+      return index < 0 ? new UndefinedValue() : startAt(clauses, index)
     }
     const results: BranchResult[] = []
     const cases = clauses.map((c: any) => ({ ...c, body: this.branch(dispatchBody(c), results) }))
@@ -1656,6 +1820,12 @@ class CAnalyzer extends Analyzer {
   }
 
   override processTupleExpression(scope: any, node: any, state: any): any {
+    // A fold pattern describes zero or more calls. Evaluating it once would
+    // introduce effects even for an empty pack. Instantiations have their own
+    // concrete expressions, including the identity for an empty expansion.
+    if (node._meta?.clangFoldExpression?.instantiated === false) return new SymbolValue(scope.qid, {
+      sid: `<fold@${node.loc?.start?.line}:${node.loc?.start?.column}>`, ast: node, loc: node.loc,
+    })
     const deferred = node._meta?.clangDeferredAssignment
     if (deferred) {
       const [target, operand] = node.elements
@@ -1695,9 +1865,9 @@ class CAnalyzer extends Analyzer {
    * @param state - 状态
    * @returns 循环体突然完成的种类；顺序执行到末尾时为 undefined
    */
-  private runLoopBody(scope: any, body: any, state: any): Set<Abrupt> | undefined {
+  private runLoopBody(scope: any, body: any, state: any, resumeAtLabel = false): Set<Abrupt> | undefined {
     const { flow } = this
-    flow.dead = false
+    if (!resumeAtLabel) flow.dead = false
     this.processInstruction(scope, body, state)
     const reasons = flow.dead ? flow.reasons : undefined
     flow.dead = false
@@ -1754,7 +1924,8 @@ class CAnalyzer extends Analyzer {
         if (test === 0) break
         if (round === 0 && test !== undefined) entered = true
       }
-      const reasons = this.runLoopBody(scope, node.body, state)
+      const resume = postTest && round === 0 && this.flow.dead
+      const reasons = this.runLoopBody(scope, node.body, state, resume)
       if (reasons && !reasons.has('continue')) {
         exitReasons = reasons
         break
@@ -1780,7 +1951,10 @@ class CAnalyzer extends Analyzer {
    */
   override processWhileStatement(scope: any, node: any, state: any): any {
     StateUtil.pushLoopInfo(state, node)
-    this.withBreakTarget(() => this.runLoop(scope, node, state, !!node?.isPostTest))
+    // Entry through a nested case skips one condition check. Following
+    // rounds still use the normal guard, break and continue handling.
+    const resume = node._meta?.clangContainsCase && this.flow.dead
+    this.withBreakTarget(() => this.runLoop(scope, node, state, !!node?.isPostTest || !!resume))
     StateUtil.popLoopInfo(state)
     return new UndefinedValue()
   }
@@ -1794,7 +1968,8 @@ class CAnalyzer extends Analyzer {
   override processForStatement(scope: any, node: any, state: any): any {
     StateUtil.pushLoopInfo(state, node)
     if (node.init) this.processInstruction(scope, node.init, state)
-    this.withBreakTarget(() => this.runLoop(scope, node, state, false))
+    const resume = this.flow.dead && !node.init && containsLabel(node.body, this.flow.pending)
+    this.withBreakTarget(() => this.runLoop(scope, node, state, resume))
     StateUtil.popLoopInfo(state)
     return new UndefinedValue()
   }
@@ -1840,6 +2015,8 @@ class CAnalyzer extends Analyzer {
    * @returns 调用返回值
    */
   override executeCall(node: any, fclos: any, state: any, scope: any, callInfo: any): any {
+    if (node._meta?.clangStoragePath && node.callee?._meta?.clangDirectMethod && !config.makeAllCG)
+      return this.storageCell(node, callInfo.callArgs, state)
     // Aggregate initialization may leave operator[] without a runtime closure.
     // For a proven nonvirtual field[index] accessor, read the same slot used
     // by saveVarInScope. Never evaluate the receiver or index twice.
@@ -1848,7 +2025,7 @@ class CAnalyzer extends Analyzer {
       const receiver = callInfo.callArgs?.receiver
       const index = callInfo.callArgs?.args?.[0]?.value
       if (receiver?.vtype === 'object' && index?.type === 'Literal' && Number.isSafeInteger(index.value)) {
-        const storage = this.getMemberValueNoCreate(receiver, { type: 'Identifier', name: field }, state)
+        const storage = this.indexedStorage(receiver, node, state, false)
         if (storage?.vtype === 'object' || storage?.vtype === 'array')
           return this.getMemberValue(this.indexedElements(storage), index, state)
       }

@@ -17,7 +17,7 @@ nativeSuite('native LibTooling semantic contract', function () {
   beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-native-contract-')) })
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
 
-  function scan(files: Record<string, string>, mode: 'auto' | 'required' | 'off' | 'default') {
+  function scan(files: Record<string, string>, mode: 'auto' | 'required' | 'off' | 'default', flags: string[] = []) {
     const input = path.join(root, 'input')
     fs.mkdirSync(input, { recursive: true })
     const units = []
@@ -29,7 +29,7 @@ nativeSuite('native LibTooling semantic contract', function () {
       if (name.endsWith('.h')) continue
       const c = name.endsWith('.c')
       const compiler = c ? path.join(path.dirname(driver!), 'clang') : driver!
-      const argv = [compiler, ...(c ? ['-std=c11'] : ['-std=c++17']), '-c', filename]
+      const argv = [compiler, ...(c ? ['-std=c11'] : ['-std=c++17']), ...flags, '-c', filename]
       const entryId = createHash('sha256').update(JSON.stringify([input, filename, argv])).digest('hex')
       units.push({ entryId, domainId: 'app' })
       commands.push({ directory: input, file: filename, arguments: argv })
@@ -559,6 +559,34 @@ nativeSuite('native LibTooling semantic contract', function () {
     assert.ok(Object.values<any>(result.graph.edges).some(edge =>
       result.graph.nodes[edge.sourceNodeId].funcDef?.name === 'f' &&
       result.graph.nodes[edge.targetNodeId].funcDef?.name === 'fixed'))
+  })
+
+  for (const lang of ['c', 'cpp']) it('preserves external field identities in a precompiled prefix for ' + lang, () => {
+    const dir = path.join(root, 'sdk')
+    fs.mkdirSync(dir)
+    const external = path.join(dir, 'shape.h')
+    fs.writeFileSync(external, 'typedef struct { int width, height; } Shape;\n')
+    const padding = Array.from({ length: 1600 }, (_, i) => 'typedef long Padding' + i + ';').join('\n')
+    const unit = (name: string) => '#include "shared.h"\nint ' + name +
+      '(int x) { Shape s = { 1, x }; return s.height; }'
+    const files = { 'shared.h': padding + '\n#include <shape.h>\n',
+      ['a.' + lang]: unit('first'), ['b.' + lang]: unit('second') }
+    const result = scan(files, 'default', ['-isystem', dir])
+    assert.strictEqual(result.code, 0, result.log)
+    assert.strictEqual(result.timings.precompileUnitTotals.expandedPchUnits, 1)
+    assert.strictEqual(result.manifest.units.length, 2)
+    for (const unit of result.manifest.units) {
+      assert.strictEqual(unit.frontend.actual, 'native')
+      const tree = JSON.parse(fs.readFileSync(path.join(root, 'default', 'units', unit.unitId, 'uast.json'), 'utf8'))
+      const keys: string[] = [], uses: unknown[] = []
+      JSON.stringify(tree, (_key, node) => {
+        if (node?.type === 'ObjectProperty') keys.push(node.key.name)
+        if (node?.type === 'MemberAccess') uses.push([node.property.name, node.property._meta.clangExternalField])
+        return node
+      })
+      assert.deepStrictEqual(keys, ['width', 'height'])
+      assert.deepStrictEqual(uses, [['height', {sourcefile: external, physicalFile: external, line: 1, beginLine: 1}]])
+    }
   })
 
   it('reuses a C++ header across matching TUs and preserves template calls under different macros', () => {

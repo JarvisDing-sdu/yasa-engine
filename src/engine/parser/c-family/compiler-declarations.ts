@@ -48,6 +48,7 @@ interface Location {
 }
 export interface AstNode {
   castKind?: string
+  yasaSequenceElement?: 'array' | 'vector' | 'basic_string'
   id?: string
   kind?: string
   name?: string
@@ -481,7 +482,8 @@ function collectNode(
   state: AstReaderState
 ): void {
   const range = byteRange(node.range)
-  if (node.kind === 'CompoundStmt' && parent?.kind === 'FunctionDecl') state.bodies.set(parent, { range })
+  if (parent?.kind === 'FunctionDecl' && (node.kind === 'CompoundStmt' ||
+      node.kind === 'CoroutineBodyStmt' || node.kind === 'CXXTryStmt')) state.bodies.set(parent, { range })
   collectTrivialType(node, stack, state.trivialTypes)
   if (node.kind === 'CXXRecordDecl' && node.id && parent?.kind === 'ClassTemplateDecl') state.templatePatternOwners.add(node.id)
   collectUnsupported(node, stack, state)
@@ -533,8 +535,8 @@ function createAstParser(state: AstReaderState): JsonParser {
         }
       }
       if (value.kind === 'CXXMethodDecl') {
-        if (value.name === 'operator[]') state.consumer.observeLibraryMethod?.(value)
-        else if (parent.value?.name === 'basic_string')
+        if (value.name === 'operator[]' && !value.yasaSequenceElement) state.consumer.observeLibraryMethod?.(value)
+        else if (parent.value?.name === 'basic_string' || value.yasaSequenceElement)
           state.consumer.observeLibraryMethod?.(value, parent.value, declarationScope(this.stack).scopeNames)
       }
       // Header subtrees are released incrementally. A type predicate needs just

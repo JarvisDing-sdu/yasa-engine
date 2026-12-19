@@ -212,6 +212,12 @@ function bindCompilerSymbols(
         }
       }
     }
+    // Snapshot expressions run in the enclosing scope. They are stored
+    // outside the function body, so bind their compiler-resolved calls here
+    // without traversing arbitrary metadata or evaluating a capture twice.
+    if (node.type === 'FunctionDefinition' && node._meta?.cppLambda?.captures) {
+      for (const capture of node._meta.cppLambda.captures) visit(capture.value, node)
+    }
     for (const key in node) {
       if (key === 'parent' || key === 'loc' || key === '_meta' || !Object.prototype.hasOwnProperty.call(node, key))
         continue
@@ -350,8 +356,8 @@ export async function parsePreparedUnit(
       }
       const { loc } = node
       if (node.type && loc?.start) {
-        const start = mapOrigin(prepared.sourceMap, loc.start.line)
-        const end = mapOrigin(prepared.sourceMap, loc.end?.line ?? loc.start.line)
+        const start = mapOrigin(prepared.sourceMap, loc.start.line, loc.start.column)
+        const end = mapOrigin(prepared.sourceMap, loc.end?.line ?? loc.start.line, loc.end?.column ?? loc.start.column)
         node._meta = {
           ...node._meta,
           generatedRange: { ...loc, start: { ...loc.start }, ...(loc.end && { end: { ...loc.end } }) },

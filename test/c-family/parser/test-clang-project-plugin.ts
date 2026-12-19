@@ -175,6 +175,17 @@ again:
       assert.equal(optimized.stats.uniqueDeclarations, baseline.stats.uniqueDeclarations)
       assert.deepEqual(optimized.stats.unsupported, baseline.stats.unsupported)
       assert.deepEqual(optimized.asts, baseline.asts)
+      // Equality alone also passes if all readers lose the same names.
+      for (const file of files.slice(1)) {
+        const nested: Record<string, unknown> = {}
+        JSON.stringify(optimized.asts.get(file), (_k, n) => {
+          if (n?.type === 'ObjectProperty' && ['embedded', 'named', 'anonymous'].includes(n.key?.name))
+            nested[n.key.name] = n.value.properties.map((p: any) => [p.key.name, p.value.value])
+          return n
+        })
+        const late = (files.indexOf(file) + 3) * 2
+        assert.deepEqual(nested, { embedded: [['member', late]], named: [['x', 1], ['y', 2]], anonymous: [['a', 3], ['b', 4]] })
+      }
       assert.match(JSON.stringify(optimized.asts.get(files[0])), /"clangStructuredBackedge":"again"/)
       const metadata = (file: string) => (optimized.asts.get(file) as any)._meta.clangBackend
       assert.equal(metadata(files[0]).unsupported.TypeTraitExpr, 1)

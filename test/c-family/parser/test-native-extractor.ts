@@ -71,6 +71,7 @@ const fs=require('fs'),path=require('path'),crypto=require('crypto'),args=proces
 const opt=k=>args[args.indexOf(k)+1], sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex')
 const caps={schemaVersion:1,driverPath:${JSON.stringify(driver)},llvmVersion:'23.1.7',clangVersion:${JSON.stringify(version)},target:${JSON.stringify(triple)},resourceDir:${JSON.stringify(resource)}}
 if(fault?.startsWith('compact-')) caps.compactGraph=true
+if(fault?.startsWith('dump-')) caps.dumpMetadata=true
 if(args[0]==='--capabilities'){
  if(fault==='version') caps.clangVersion='other vendor clang version 23.1.7'
  if(fault==='llvm') caps.llvmVersion='23.1.5'
@@ -83,12 +84,82 @@ if(fault==='timeout'){ setTimeout(()=>{},30000); return }
 if(fault==='edit') { fs.appendFileSync(cx.sourceFile,'/* changed after snapshot */\\n');process.exit(2) }
 const doc={...caps,complete:true,status:'complete',unitId:cx.unitId,source:cx.sourceFile,language:cx.language,effectiveTarget:${JSON.stringify(triple)},inputBytes:raw.length,inputSha256:sha(raw),unsupportedReasons:[],unsupportedConstants:{},files:{}}
 const payload={'tree.json':{kind:'TranslationUnitDecl',inner:[{kind:'FunctionDecl',id:'x',inner:[{}]}]},'metadata.json':{declarations:[],references:[],unsupported:[]},'constants.json':{}}
+if(fault==='dump-unrequested') doc.dumpTransfer=true
+if(args.includes('--uast-dump') && fault!=='dump-mismatch'){
+ doc.dumpTransfer=true
+ const stmt={kind:'CompoundStmt',range:{begin:0,end:[1,1,1]}}
+ if(fault==='dump-bad-range') stmt.range.end=[1,1,2]
+ if(fault==='dump-declaration') payload['tree.json'].inner[0].range=stmt.range
+ else payload['tree.json'].inner[0].inner=[stmt]
+}
+if(fault==='legacy-dump' && args.includes('--uast-dump')) throw Error('unsupported dump request')
 if(args.includes('--compact-graph')) {
  doc.graphTransfer=fault!=='compact-mismatch'
  const end=fault==='compact-flag'?[1,1,2]:fault==='compact-length'?[1,raw.length]:[1,1,1]
- payload['tree.json'].inner[0].range={begin:fault==='compact-offset'?-1:0,end}
+ payload['tree.json'].inner[0].inner=[{kind:'CompoundStmt',range:{begin:fault==='compact-offset'?-1:0,end}}]
 }
 if(fault==='nested') payload['tree.json'].inner[0].inner=[{inner:17}]
+if(fault==='wrong-cast') payload['tree.json'].inner[0].yasaUnsignedWidening=true
+if(fault==='wrong-sequence') payload['tree.json'].inner[0].yasaSequenceElement='vector'
+if(fault==='wrong-map') payload['tree.json'].inner[0].yasaMapKey={method:'0x3',value:'name'}
+if(fault==='wrong-overrides') payload['tree.json'].inner[0].yasaOverrides=[]
+if(fault==='wrong-record') payload['tree.json'].inner[0].yasaInitRecord='0x24'
+if(fault==='external-site') payload['tree.json'].inner[0].inner=[{kind:'MemberExpr',referencedMemberDecl:'0x7',yasaExternalField:{begin:3,nameOffset:1}}]
+if(fault==='external-slot') payload['tree.json'].inner[0].inner=[{kind:'MemberExpr',name:'_',referencedMemberDecl:'0x7',yasaExternalField:{begin:1,nameOffset:1,slot:0}}]
+if(fault==='external-count'||fault==='external-label') payload['tree.json'].inner[0].inner=[{kind:'InitListExpr',yasaInitRecord:'0x23',inner:[{}],yasaExternalLayout:fault==='external-count'?['a','b']:['<anonymous-field:0>']}]
+if(fault==='wrong-length') payload['tree.json'].inner[0].yasaPackLength=1
+if(fault==='bad-length') payload['tree.json'].inner[0].inner=[{kind:'SizeOfPackExpr',name:'P',yasaPackLength:-1}]
+if(fault==='bad-record-id') payload['tree.json'].inner[0].inner=[{kind:'InitListExpr',id:'0x23',yasaInitRecord:'0x0'}]
+if(fault==='named-anonymous') payload['tree.json'].inner[0].inner=[{kind:'FieldDecl',name:'_',id:'0x23',isImplicit:true,yasaAnonymousField:true}]
+if(fault==='bad-override-id'||fault==='recursive-override') payload['tree.json'].inner[0].inner=[{
+  kind:'CXXMethodDecl',id:'0x23',yasaVirtual:true,yasaOverrides:[fault==='recursive-override'?'0x23':17]}]
+if(fault==='bad-map-key'||fault==='map-method') payload['tree.json'].inner[0].inner=[{
+  kind:'CXXOperatorCallExpr',valueCategory:'lvalue',yasaMapKey:{method:'0x3',value:fault==='bad-map-key'?17:'name'},
+  inner:[{kind:'ImplicitCastExpr',inner:[{kind:'DeclRefExpr',referencedDecl:{
+    id:fault==='map-method'?'0x4':'0x3',kind:'CXXMethodDecl',name:'operator[]'}}]}, {kind:'DeclRefExpr'}, {kind:'MaterializeTemporaryExpr'}]}]
+if(fault==='fake-instantiation') payload['tree.json'].inner[0].inner=[{
+  kind:'IntegerLiteral',id:'0x23',value:'3',yasaTemplateInstance:'implicit'}]
+if(fault==='bad-instantiation') payload['tree.json'].inner[0].yasaTemplateInstance='synthetic'
+if(fault==='fake-sequence') payload['tree.json'].inner[0].inner=[{
+  kind:'CXXMethodDecl',name:'at',id:'0x23',yasaVirtual:false,yasaSequenceElement:'custom',type:{qualType:'char &(int)'}}]
+if(fault==='saved-size') payload['tree.json'].inner[0].inner=[{
+ kind:'UnaryExprOrTypeTraitExpr',name:'sizeof',yasaVlaBounds:['invalid']
+}]
+if(fault.startsWith('size-')) payload['tree.json'].inner[0].inner=[{
+ kind:'UnaryExprOrTypeTraitExpr',name:fault==='size-align'?'alignof':'sizeof',
+ yasaVlaSize:fault==='size-type'?'type':'expression',
+ inner:fault==='size-empty'?[]:[{kind:'IntegerLiteral'}]
+}]
+if(fault==='capture-count'||fault==='capture-name'||fault==='capture-duplicate'||fault==='capture-kind')
+ payload['tree.json'].inner[0].inner=[{
+   kind:fault==='capture-kind'?'CallExpr':'LambdaExpr',inner:[{kind:'IntegerLiteral'},{kind:'IntegerLiteral'}],
+   yasaInitCaptures:fault==='capture-count'?['a']:fault==='capture-name'?['a',1]:fault==='capture-kind'?['a',null]:['a','a']
+ }]
+if(fault.startsWith('vla-')) {
+ const size={kind:'YasaVariableArrayBound',declarationId:'0x1',dimension:0,inner:[{kind:'DeclRefExpr'}]}
+ const owner={kind:'VarDecl',id:fault==='vla-wrong-owner'?'0x2':'0x1'}
+ const bounds=fault==='vla-duplicate'?[size,size]:[size]
+ payload['tree.json'].inner[0].inner=[{kind:fault==='vla-parent'?'CompoundStmt':'DeclStmt',inner:[...bounds,owner]}]
+}
+if(fault.startsWith('fold-')) payload['tree.json'].inner[0].inner=[{
+ kind:'CXXFoldExpr',inner:[{},{},{kind:'DeclRefExpr'}],
+ yasaFold:{operator:fault==='fold-operator'?'!':',', direction:fault==='fold-side'?'right':'left'}
+}]
+if(fault.startsWith('source-site-')) payload['tree.json'].inner[0].inner=[{
+ kind:fault==='source-site-kind'?'IntegerLiteral':'SourceLocExpr',type:{qualType:'unsigned int'},valueCategory:'prvalue',
+ yasaSourceLocation:{kind:fault==='source-site-column'?'column':'line',value:fault==='source-site-range'?-5:38}
+}]
+if(fault.startsWith('trait-')) payload['tree.json'].inner[0].inner=[{
+ kind:fault==='trait-kind'?'IntegerLiteral':'TypeTraitExpr',type:{qualType:'bool'},valueCategory:'prvalue',
+ isValueDependent:fault==='trait-dependent',yasaTraitResult:fault==='trait-string'?'false':false
+}]
+if(fault==='bad-proof') payload['tree.json'].inner[0].inner=[{kind:'ImplicitCastExpr',castKind:'IntegralCast',yasaUnsignedWidening:'true'}]
+if(fault==='signed-range'||fault==='signed-type'||fault==='signed-conflict') payload['tree.json'].inner[0].inner=[{
+ kind:'ImplicitCastExpr',castKind:'IntegralCast',yasaSignedCastBits:fault==='signed-range'?64:32,
+ yasaUnsignedWidening:fault==='signed-conflict'?true:undefined,type:{qualType:'int'},
+ inner:[{kind:'DeclRefExpr',type:{qualType:fault==='signed-type'?'float':'unsigned int'}}]}]
+if(fault==='wrong-template') payload['tree.json'].inner[0].yasaDefaultTemplate={declarationId:'0x7',kind:'CXXRecordDecl',qualifiedName:'Value'}
+if(fault==='bad-template') payload['tree.json'].inner[0].inner=[{kind:'TemplateTemplateParmDecl',defaultArg:{},yasaDefaultTemplate:{declarationId:'0x0',kind:'CXXRecordDecl',qualifiedName:'Value'}}]
 if(fault==='range') payload['tree.json'].inner[0].range={begin:{offset:0},end:{offset:raw.length+1}}
 if(fault==='filler') payload['tree.json'].inner[0].array_filler={kind:'Broken'}
 if(fault==='optional') payload['metadata.json'].declarations=[{id:'x',kind:'FunctionDecl',name:'x',type:'int ()',offset:0,range:{begin:0,end:1},scopeNames:[],languageLinkage:'C',hasBody:false,mangledName:17}]
@@ -117,9 +188,31 @@ fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify(doc))
     ['resource', /resource directory/], ['target', /target or translation unit/], ['input', /translation unit mismatch/],
     ['crash', /SIGKILL/], ['timeout', /SIGKILL|ETIMEDOUT/], ['hash', /hash or size mismatch/],
     ['budget', /budget/], ['truncated', /size mismatch/], ['nested', /Invalid native AST/],
+    ['wrong-cast', /Invalid native AST/], ['bad-proof', /Invalid native AST/],
+    ['wrong-sequence', /Invalid native AST/], ['fake-sequence', /Invalid native AST/],
+    ['wrong-map', /Invalid native AST/], ['bad-map-key', /Invalid native AST/], ['map-method', /Invalid native AST/],
+    ['wrong-overrides', /Invalid native AST/], ['bad-override-id', /Invalid native AST/], ['recursive-override', /Invalid native AST/],
+    ['wrong-record', /Invalid native AST/], ['bad-record-id', /Invalid native AST/], ['named-anonymous', /Invalid native AST/],
+    ['external-site', /Invalid native AST/], ['external-slot', /Invalid native AST/],
+    ['external-count', /Invalid native AST/], ['external-label', /Invalid native AST/],
+    ['wrong-length', /Invalid native AST/], ['bad-length', /Invalid native AST/],
+    ['fake-instantiation', /Invalid native AST/], ['bad-instantiation', /Invalid native AST/],
+    ['trait-kind', /Invalid native AST/], ['trait-string', /Invalid native AST/], ['trait-dependent', /Invalid native AST/],
+    ['fold-operator', /Invalid native AST/], ['fold-side', /Invalid native AST/],
+    ['source-site-kind', /Invalid native AST/], ['source-site-column', /Invalid native AST/], ['source-site-range', /Invalid native AST/],
+    ['size-type', /Invalid native AST/], ['size-align', /Invalid native AST/], ['size-empty', /Invalid native AST/],
+    ['saved-size', /Invalid native AST/],
+    ['capture-count', /Invalid native AST/], ['capture-name', /Invalid native AST/],
+    ['capture-kind', /Invalid native AST/], ['capture-duplicate', /Invalid native AST/],
+    ['signed-range', /Invalid native AST/], ['signed-type', /Invalid native AST/],
+    ['signed-conflict', /Invalid native AST/],
+    ['vla-parent', /Invalid native AST/], ['vla-wrong-owner', /Invalid native AST/], ['vla-duplicate', /Invalid native AST/],
+    ['wrong-template', /Invalid native AST/], ['bad-template', /Invalid native AST/],
     ['metadata', /declaration metadata/], ['optional', /declaration metadata/], ['range', /Invalid native AST/], ['filler', /Invalid native AST/], ['incomplete', /incomplete contract/],
     ['compact-flag', /Invalid native AST/], ['compact-length', /Invalid native AST/],
     ['compact-offset', /Invalid native AST/], ['compact-mismatch', /Unexpected native graph transfer/],
+    ['dump-unrequested', /Unexpected native dump transfer/], ['dump-mismatch', /Unexpected native dump transfer/],
+    ['dump-bad-range', /Invalid native AST/], ['dump-declaration', /Invalid native AST/],
     ['adapter', /native UAST adapter rejected/],
   ] as const) {
     it(`runs the original CLI on a fresh unit after ${fault}`, async () => {
@@ -128,7 +221,8 @@ fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify(doc))
       const native = new NativeExtractorSession('auto', fault === 'missing' ? helper + '-missing' : helper,
         [], false, undefined, fault.startsWith('compact-'))
       const result = await preprocessUnit(context, path.join(root,'units'), undefined, undefined, undefined, undefined, native,
-        async () => { throw new Error('native UAST adapter rejected') })
+        async () => { throw new Error('native UAST adapter rejected') },
+        fault.startsWith('dump-') && fault !== 'dump-unrequested' ? 'dump' : 'analysis')
       assert.strictEqual(result.status,'prepared',JSON.stringify(result.diagnostics))
       assert.strictEqual(result.frontend?.actual,'cli-fallback')
       assert.match(result.frontend!.reason!,reason)
@@ -138,6 +232,18 @@ fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify(doc))
       assert.ok(fs.existsSync(path.join(result.directory,'compiler-ast.json')))
       assert.ok(!fs.existsSync(path.join(result.directory,'native')))
       assert.strictEqual(fs.readFileSync(path.join(root,'full-dumps'),'utf8'),'dump\n')
+    })
+  }
+
+  for (const fault of ['dump-ok', 'legacy-dump']) {
+    it(`negotiates only compatible metadata for standalone export (${fault})`, async () => {
+      context.environment.NATIVE_TEST_FAULT = fault
+      const native = new NativeExtractorSession('required', helper, [])
+      const result = await preprocessUnit(context, path.join(root, 'units'), undefined, undefined,
+        async () => {}, undefined, native, undefined, 'dump')
+      assert.strictEqual(result.frontend?.actual, 'native', JSON.stringify(result.diagnostics))
+      assert.strictEqual(result.timings?.dumpMetadataUnits, fault === 'dump-ok' ? 1 : undefined)
+      await native.close()
     })
   }
 

@@ -7,6 +7,7 @@ import { ExpandedPreambleCache } from './expanded-preamble'
 import { openClangChannel } from '../c/clang-project-stream'
 import { parsePosixCommand } from './compilation-database'
 import { nativeCompilerAstBudget, preservesNativeIntegers } from './compiler-ast-batches'
+import { signedIndexWidth } from './indexed-reference'
 import type { AstNode, CompilerMetadata } from './compiler-declarations'
 import type { BuildContext } from './build-context'
 
@@ -25,6 +26,7 @@ export interface FrontendRoute {
 
 interface Identity {
   compactGraph?: boolean
+  dumpMetadata?: boolean
   persistentC?: boolean
   persistentCpp?: boolean
   expandedCppPch?: boolean
@@ -39,6 +41,7 @@ interface Identity {
 
 interface NativeOutput {
   usedExpandedPch?: boolean
+  dumpTransfer?: boolean
   tree: { kind: 'TranslationUnitDecl'; inner: AstNode[] }
   metadata: CompilerMetadata
   constants: Record<string, string | boolean>
@@ -142,8 +145,8 @@ function validLocation(value: unknown, bytes: number): boolean {
 }
 
 // PR #15 encodes a statement start as a byte offset and its end as
-// [offset, token length, optional macro flag]. Only a negotiated graph
-// transfer may contain that representation. Declaration locations stay full.
+// [offset, token length, optional macro flag]. Only a negotiated graph or
+// dump transfer may use that representation. Declaration locations stay full.
 function validRange(range: any, bytes: number, compact: boolean): boolean {
   if (!record(range)) return false
   const { begin, end } = range
@@ -160,6 +163,8 @@ function validRange(range: any, bytes: number, compact: boolean): boolean {
     end[0] + end[1] <= bytes
   )
 }
+
+const foldOperators = new Set('+ - * / % ^ & | = < > << >> += -= *= /= %= ^= &= |= <<= >>= == != <= >= && || , .* ->*'.split(' '))
 
 function validTree(root: unknown, bytes: number, compact: boolean): root is NativeOutput['tree'] {
   if (!record(root) || root.kind !== 'TranslationUnitDecl' || !Array.isArray(root.inner)) return false
@@ -180,8 +185,135 @@ function validTree(root: unknown, bytes: number, compact: boolean): root is Nati
       )
         return false
     } else if (typeof node.kind !== 'string' || !node.kind) return false
+    if (node.kind === 'YasaVariableArrayBound' && (parent !== 'DeclStmt' ||
+        !Number.isSafeInteger(node.dimension) || node.dimension < 0 ||
+        !Array.isArray(node.inner) || node.inner.length !== 1 || typeof node.inner[0]?.kind !== 'string' ||
+        node.inner[0].kind.endsWith('Decl'))) return false
+    if (node.kind === 'DeclStmt' && Array.isArray(node.inner)) {
+      // Every extent must precede its own declaration. Validate the group
+      // in one pass, including multidimensional arrays and multiple declarators.
+      let declaration: string | undefined
+      let last = -1
+      for (const child of node.inner) {
+        if (child?.kind === 'YasaVariableArrayBound') {
+          if (typeof child.declarationId !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(child.declarationId) ||
+              (declaration && declaration !== child.declarationId) || child.dimension <= last) return false
+          declaration = child.declarationId
+          last = child.dimension
+        } else if (declaration) {
+          if (child?.id !== declaration || !['VarDecl','TypedefDecl','TypeAliasDecl'].includes(child.kind)) return false
+          declaration = undefined
+          last = -1
+        }
+      }
+      if (declaration) return false
+    }
+    if (node.yasaPackLength !== undefined && (node.kind !== 'SizeOfPackExpr' ||
+        !Number.isSafeInteger(node.yasaPackLength) || node.yasaPackLength < 0 || node.yasaPackLength > 0xffffffff))
+      return false
+    if (node.yasaAnonymousField !== undefined && (node.kind !== 'FieldDecl' || node.yasaAnonymousField !== true ||
+        !node.isImplicit || node.name || node.isBitfield || typeof node.id !== 'string' ||
+        !/^0x[1-9a-f][0-9a-f]*$/.test(node.id))) return false
+    if (node.yasaInitRecord !== undefined && (node.kind !== 'InitListExpr' ||
+        typeof node.yasaInitRecord !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(node.yasaInitRecord) ||
+        node.yasaInitRecord === node.id)) return false
+    if (node.yasaExternalField !== undefined) {
+      const f = node.yasaExternalField
+      if (node.kind !== 'MemberExpr' || !record(f) || typeof node.referencedMemberDecl !== 'string' ||
+          !/^0x[1-9a-f][0-9a-f]*$/.test(node.referencedMemberDecl) ||
+          !Number.isSafeInteger(f.begin) || !Number.isSafeInteger(f.nameOffset) ||
+          f.begin < 0 || f.begin > f.nameOffset || f.nameOffset >= bytes ||
+          (f.slot !== undefined && (node.name || !Number.isSafeInteger(f.slot) || f.slot < 0 || f.slot > 0xffffffff)))
+        return false
+    }
+    if (node.yasaExternalLayout !== undefined) {
+      const labels = node.yasaExternalLayout
+      if (node.kind !== 'InitListExpr' || !node.yasaInitRecord || !Array.isArray(labels) ||
+          !labels.length || !Array.isArray(node.inner) || node.inner.length !== labels.length ||
+          labels.some((key, i) => key !== null && !(typeof key === 'string' && key && !/[<>\s\0]/.test(key)) &&
+            !(Number.isSafeInteger(key) && key >= 0 && key <= 0xffffffff && (key === i || node.field && labels.length === 1))))
+        return false
+    }
+    if (node.yasaOverrides !== undefined) {
+      const ids = node.yasaOverrides
+      if (!Array.isArray(ids) || node.kind !== 'CXXMethodDecl' || node.yasaVirtual !== true ||
+          typeof node.id !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(node.id) ||
+          ids.some(id => typeof id !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(id) || id === node.id) ||
+          new Set(ids).size !== ids.length) return false
+    }
+    if (node.yasaMapKey !== undefined) {
+      const key = node.yasaMapKey, ref = node.inner?.[0]?.inner?.[0]?.referencedDecl
+      if (!key || typeof key.value !== 'string' || key.value.includes('\0') ||
+          node.kind !== 'CXXOperatorCallExpr' || node.valueCategory !== 'lvalue' ||
+          typeof key.method !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(key.method) ||
+          !Array.isArray(node.inner) || node.inner.length !== 3 ||
+          node.inner[0]?.kind !== 'ImplicitCastExpr' || ref?.id !== key.method ||
+          ref.kind !== 'CXXMethodDecl' || ref.name !== 'operator[]') return false
+    }
+    if (node.yasaSequenceElement !== undefined && (node.kind !== 'CXXMethodDecl' ||
+        !['operator[]', 'at'].includes(node.name) || !['vector', 'array', 'basic_string'].includes(node.yasaSequenceElement) ||
+        typeof node.id !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(node.id) || node.yasaVirtual !== false ||
+        typeof node.type?.qualType !== 'string')) return false
+    if (node.yasaTemplateInstance !== undefined && (!node.id ||
+        !['implicit','explicit','undeclared'].includes(node.yasaTemplateInstance) ||
+        (node.yasaTemplateInstance === 'undeclared' &&
+          (node.kind !== 'ClassTemplateSpecializationDecl' || node.completeDefinition)) ||
+        !['ClassTemplateSpecializationDecl','FunctionDecl','CXXMethodDecl','CXXConstructorDecl',
+          'CXXConversionDecl','CXXDeductionGuideDecl'].includes(node.kind))) return false
+    if (node.yasaUnsignedWidening !== undefined && (node.yasaUnsignedWidening !== true ||
+        !node.kind?.endsWith('CastExpr') || node.castKind !== 'IntegralCast' ||
+        !Array.isArray(node.inner) || node.inner.length !== 1)) return false
+    if (node.yasaFold !== undefined) {
+      const fold = node.yasaFold
+      if (node.kind !== 'CXXFoldExpr' || !fold || !foldOperators.has(fold.operator) ||
+          (fold.direction !== 'left' && fold.direction !== 'right') || !Array.isArray(node.inner) ||
+          node.inner.length !== 3 || !node.inner[fold.direction === 'left' ? 2 : 1]?.kind) return false
+    }
+    if (node.yasaSourceLocation !== undefined) {
+      const source = node.yasaSourceLocation
+      if (!source || node.kind !== 'SourceLocExpr' || node.valueCategory !== 'prvalue' ||
+          node.inner?.length || node.isValueDependent || node.isTypeDependent) return false
+      if (source.kind === 'line') {
+        if (node.type?.qualType !== 'unsigned int' || !Number.isInteger(source.value) ||
+            source.value < 0 || source.value > 0xffffffff) return false
+      } else if (!['function','file','basename'].includes(source.kind) || node.type?.qualType !== 'const char *' ||
+                 typeof source.value !== 'string') return false
+    }
+    if (node.yasaTraitResult !== undefined &&
+        (node.kind !== 'TypeTraitExpr' || node.type?.qualType !== 'bool' || node.valueCategory !== 'prvalue' ||
+          typeof node.yasaTraitResult !== 'boolean' || node.isValueDependent || node.isTypeDependent)) return false
+    if (node.yasaSignedCastBits !== undefined && !signedIndexWidth(node)) return false
+    if (node.yasaVlaSize !== undefined) {
+      if (node.kind !== 'UnaryExprOrTypeTraitExpr' || node.name !== 'sizeof' ||
+          !Array.isArray(node.inner) || !node.inner.length ||
+          node.inner.some(child => typeof child?.kind !== 'string' || child.kind.endsWith('Decl'))) return false
+      if (node.yasaVlaSize === 'type') {
+        if (!record(node.argType) || typeof node.argType.qualType !== 'string') return false
+      } else if (node.yasaVlaSize !== 'expression' || node.argType !== undefined || node.inner.length !== 1) return false
+    }
+    if (node.yasaVlaBounds !== undefined && (node.kind !== 'UnaryExprOrTypeTraitExpr' || node.name !== 'sizeof' ||
+        !Array.isArray(node.yasaVlaBounds) ||
+        node.yasaVlaBounds.some(id => typeof id !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(id)))) return false
+    const captures = node.yasaInitCaptures
+    if (captures !== undefined) {
+      if (node.kind !== 'LambdaExpr' || !Array.isArray(captures) || !Array.isArray(node.inner) ||
+          captures.length !== node.inner.filter(child =>
+            !['CXXRecordDecl', 'CompoundStmt', 'CoroutineBodyStmt'].includes(child?.kind)).length) return false
+      const names = new Set<string>()
+      for (const name of captures) {
+        if (name === null) continue
+        if (typeof name !== 'string' || !name || /[\s\[\],=]/.test(name) || names.has(name)) return false
+        names.add(name)
+      }
+      if (!names.size) return false
+    }
+    const target = node.yasaDefaultTemplate
+    if (target !== undefined && (node.kind !== 'TemplateTemplateParmDecl' || !record(node.defaultArg) ||
+        !record(target) || typeof target.declarationId !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(target.declarationId) ||
+        !['CXXRecordDecl', 'TypeAliasDecl'].includes(target.kind) ||
+        typeof target.qualifiedName !== 'string' || !target.qualifiedName)) return false
     if (node.loc !== undefined && !validLocation(node.loc, bytes)) return false
-    if (node.range !== undefined && !validRange(node.range, bytes, compact)) return false
+    if (node.range !== undefined && !validRange(node.range, bytes, compact && !node.kind?.endsWith('Decl'))) return false
     for (const key of ['inner', 'array_filler']) {
       if (node[key] === undefined) continue
       if (!Array.isArray(node[key])) return false
@@ -393,7 +525,8 @@ export class NativeExtractorSession {
     rawFile: string,
     inputBytes: number,
     inputSha256: string,
-    input?: Buffer
+    input?: Buffer,
+    purpose: 'analysis' | 'dump' = 'analysis'
   ): Promise<NativeOutput> {
     const { driver, flags, capabilities, effectiveTarget } = job
     const staging = fs.mkdtempSync(path.join(directory, '.native-'))
@@ -406,8 +539,12 @@ export class NativeExtractorSession {
           ? await this.preambles.arguments(input, context, driver, flags, env)
           : []
       const compact = this.graphOnly && capabilities.compactGraph === true
+      // The dump consumer needs the full tree, but never binds a link domain.
+      // An older paired helper simply supplies its complete metadata as before.
+      const dump = !this.graphOnly && purpose === 'dump' && capabilities.dumpMetadata === true
       const args = [
         ...(compact ? ['--compact-graph'] : []),
+        ...(dump ? ['--uast-dump'] : []),
         ...preamble,
         '--input',
         rawFile,
@@ -446,6 +583,7 @@ export class NativeExtractorSession {
       const manifest = readJson(path.join(staging, 'manifest.json'))
       const producer = identity(manifest)
       if (compact !== (manifest.graphTransfer === true)) throw new Error('Unexpected native graph transfer format')
+      if (dump !== (manifest.dumpTransfer === true)) throw new Error('Unexpected native dump transfer format')
       if (producer.clangVersion !== capabilities.clangVersion || producer.llvmVersion !== capabilities.llvmVersion ||
           producer.target !== capabilities.target || producer.driverPath !== capabilities.driverPath || fs.realpathSync(producer.resourceDir) !== fs.realpathSync(capabilities.resourceDir) ||
           manifest.effectiveTarget !== effectiveTarget || manifest.inputBytes !== inputBytes || manifest.inputSha256 !== inputSha256 ||
@@ -463,7 +601,7 @@ export class NativeExtractorSession {
       })
       if (totalBytes > nativeCompilerAstBudget) throw new Error('Native contract exceeds the bounded JSON input budget')
       const [tree, metadata, constants] = artifactNames.map((name, i) => readJson(path.join(staging, name), descriptors[i]))
-      if (!validTree(tree, inputBytes, compact) || !metadataIsValid(metadata, inputBytes))
+      if (!validTree(tree, inputBytes, compact || dump) || !metadataIsValid(metadata, inputBytes))
         throw new Error('Invalid native AST or declaration metadata')
       if (!record(constants) || !Object.values(constants).every(v => typeof v === 'boolean' || typeof v === 'string' && /^-?\d+$/.test(v)) ||
           !record(manifest.unsupportedConstants) || !Object.values(manifest.unsupportedConstants).every(v => typeof v === 'string' && v.length))
@@ -475,6 +613,7 @@ export class NativeExtractorSession {
         constants,
         unsupportedConstants: manifest.unsupportedConstants,
         usedExpandedPch: manifest.usedExpandedPch === true,
+        dumpTransfer: dump,
       }
     } finally { fs.rmSync(staging, { recursive: true, force: true }) }
   }

@@ -9,6 +9,15 @@ import { safeArguments } from '../../../src/engine/parser/c-family/compiler-expo
 const engine = path.resolve(__dirname, '../../..')
 
 describe('compiler export options', () => {
+  it('preserves target options and their overrides without accepting arbitrary option families', () => {
+    const options = ['-fno-lto', '-mbmi2', '-mxsave', '-mavx512f', '-mavx512dq', '-mavx512bw',
+      '-mavx512vl', '-mavx512vnni', '-mvpclmulqdq', '-mtune=cascadelake', '-mno-bmi2', '-mtune=x86-64']
+    assert.deepStrictEqual(safeArguments([...options]), options)
+    for (const invalid of ['-flto=extra', '-fno-lto-path', '-mxsave2', '-mbmi2,extra', '-mavx512wrong',
+      '-mtune=', '-mtune=@flags', '-mtune=a,b', '-mtune=cpu/other', '-mtune=-x', '-munknown'])
+      assert.throws(() => safeArguments([invalid]), /Unsupported compiler option/, invalid)
+  })
+
   it('preserves supported contraction, comment and hardening options in order', () => {
     const flags = [
       '-ffp-contract=off', '-ffp-contract=on', '-ffp-contract=fast',
@@ -64,6 +73,58 @@ describe('compiler-configured dumpAST', function () {
     argv = [0, 1].map(flag => ['clang', `-DFEATURE=${flag}`, '-c', source, '-o', path.join(dir, `object-${flag}.o`)])
   })
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+  it('keeps the line of an ordinary return following a multiline invocation', () => {
+    fs.writeFileSync(source, ['#define WRAP(f, x) f(x)', 'void f(int);', 'int endpoint(int x) {',
+      '  WRAP(f,', '       x); return x;', '}'].join('\n'))
+    writeDb([['clang', '-c', source]])
+    const single = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--language', 'c-cpp',
+      '--sourcePath', source, '--compileCommands', database, '--dumpAST', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(single.status, 0, single.stderr)
+    const fn = functions(JSON.parse(fs.readFileSync(report, 'utf8'))).endpoint
+    const [call, ret] = fn.body.body
+    assert.strictEqual(call.loc.start.line, ret.loc.start.line)
+    assert.deepStrictEqual([call, ret, ret.argument].map(x => x._meta.originalLocation.start.line), [4, 5, 5])
+    assert.strictEqual(ret._meta.originalColumnKnown, false)
+  })
+
+  it('preserves both sides of a line splice in a single generated statement', () => {
+    fs.writeFileSync(source, ['int f(void); int g(void);', 'int endpoint(void) {', '  return f() + \\', '    g();', '}'].join('\n'))
+    writeDb([['clang', '-c', source]])
+    const single = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--language', 'c-cpp',
+      '--sourcePath', source, '--compileCommands', database, '--dumpAST', '--report', report], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(single.status, 0, single.stderr)
+    const fn = functions(JSON.parse(fs.readFileSync(report, 'utf8'))).endpoint
+    const {left, right} = fn.body.body[0].argument
+    assert.strictEqual(left.loc.start.line, right.loc.start.line)
+    assert.deepStrictEqual([left, right].map(x => [
+      x.callee.name, x._meta.originalLocation.start.line, x.callee._meta.originalLocation.start.line,
+      x._meta.originalColumnKnown,
+    ]), [['f', 3, 3, false], ['g', 4, 4, false]])
+  })
+
+  it('uses target options to select the proper conditional branch for each translation unit', () => {
+    fs.writeFileSync(source, `#if defined(__BMI2__) && defined(__AVX512BW__) && defined(__XSAVE__)
+int selected(void) { return 42; }
+#else
+int ordinary(void) { return 7; }
+#endif
+`)
+    const flags = ['clang', '--target=x86_64-unknown-linux-gnu', '-fno-lto', '-mxsave',
+      '-mbmi2', '-mavx512f', '-mavx512bw', '-mtune=cascadelake']
+    const entries = [[...flags, '-c', source], [...flags, '-mno-bmi2', '-c', source]]
+    writeDb(entries)
+    const out = path.join(dir, 'all')
+    const result = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts',
+      '--language', 'c-cpp', '--sourcePath', dir, '--dumpAllAST', '--compileCommands', database,
+      '--report', out], { cwd: engine, encoding: 'utf8' })
+    assert.strictEqual(result.status, 0, result.stderr)
+    for (const [i, args] of entries.entries()) {
+      const ast = JSON.parse(fs.readFileSync(path.join(out, id(args) + '.json'), 'utf8'))
+      assert.deepStrictEqual(ast._meta.compilerDump.argv, args)
+      assert.deepStrictEqual(Object.keys(functions(ast)), [i === 0 ? 'selected' : 'ordinary'])
+    }
+  })
 
   it('exports every distinct compile context through dumpAllAST and preserves failures', () => {
     const broken = path.join(dir, 'broken.c')

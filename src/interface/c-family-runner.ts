@@ -77,8 +77,8 @@ function mapGeneratedLocation(value: any, units: Map<string, ParsedUnitRecord>):
   if (!value.loc?.sourcefile || !value.loc.start?.line) return
   const unit = units.get(value.loc.sourcefile)
   if (!unit) return
-  const start = mapOrigin(unit.prepared.sourceMap, value.loc.start.line)
-  const end = mapOrigin(unit.prepared.sourceMap, value.loc.end?.line || value.loc.start.line)
+  const start = mapOrigin(unit.prepared.sourceMap, value.loc.start.line, value.loc.start.column)
+  const end = mapOrigin(unit.prepared.sourceMap, value.loc.end?.line || value.loc.start.line, value.loc.end?.column ?? value.loc.start.column)
   if (start && !start.file.startsWith('<')) {
     value.generatedLoc = value.loc
     value.loc = {
@@ -99,8 +99,8 @@ function mapPhysicalLocation(physical: any, units: Map<string, ParsedUnitRecord>
   const { uri } = physical.artifactLocation
   const unit = units.get(uri) ?? [...units.values()].find((u) => uri.includes(path.basename(u.moduleFile)))
   if (unit) {
-    const start = mapOrigin(unit.prepared.sourceMap, physical.region.startLine)
-    const end = mapOrigin(unit.prepared.sourceMap, physical.region.endLine || physical.region.startLine)
+    const start = mapOrigin(unit.prepared.sourceMap, physical.region.startLine, physical.region.startColumn)
+    const end = mapOrigin(unit.prepared.sourceMap, physical.region.endLine || physical.region.startLine, physical.region.endColumn ?? physical.region.startColumn)
     if (start && !start.file.startsWith('<')) {
       physical.artifactLocation.uri = start.file
       physical.region.startLine = start.line

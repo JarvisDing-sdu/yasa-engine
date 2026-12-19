@@ -6,6 +6,7 @@
 #include "clang/AST/ExprCXX.h"
 #include "clang/AST/JSONNodeDumper.h"
 #include "clang/Basic/SourceManager.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -50,14 +51,28 @@ class Selection {
   }
   // Same closure as library-bodies.ts: a project reference may require an
   // unmodeled system wrapper, whose own calls can require more wrappers.
-  void selectWrappers(const llvm::json::Object &meta,
-                      const std::set<std::string> &models) {
+  void selectWrappers(llvm::json::Object &meta,
+                      const std::set<std::string> &models, bool dump) {
     auto *decls = meta.getArray("declarations"),
          *refs = meta.getArray("references");
     if (!decls || !refs)
       throw std::runtime_error("missing compiler metadata");
     using Obj = llvm::json::Object;
     std::map<std::string, const Obj *> byId, byLink;
+    // The standalone adapter replays wrapper selection in declaration order.
+    // Only prune the side index *after* computing the entire closure below.
+    // Retain redeclaration chains so even unmangled C++ templates keep their
+    // original identities. Other consumers require a complete link index.
+    llvm::SmallPtrSet<const Obj *, 32> keep;
+    auto retain = [&](const Obj *d) {
+      while (keep.insert(d).second) {
+        auto prev = d->getString("previousDecl");
+        if (!prev) break;
+        auto it = byId.find(prev->str());
+        if (it == byId.end()) break;
+        d = it->second;
+      }
+    };
     auto link = [&](const Obj &d) {
       if (auto mangled = d.getString("mangledName"))
         return mangled->str();
@@ -82,6 +97,10 @@ class Selection {
     }
     for (auto &v : *decls) {
       const auto &d = *v.getAsObject();
+      if (dump) {
+        auto *s = origin(integer(d, "offset"));
+        if (s && s->reference) retain(&d);
+      }
       if (text(d, "kind") == "FunctionDecl" &&
           d.getBoolean("hasBody").value_or(false))
         byLink[link(d)] = &d;
@@ -89,13 +108,16 @@ class Selection {
     std::vector<const Obj *> pending;
     std::set<const Obj *> seen;
     auto add = [&](const Obj &r) {
+      if (dump) keep.insert(&r);
       auto d = byId.find(text(r, "declarationId"));
       if (d == byId.end())
         return;
+      if (dump) retain(d->second);
       auto b = byLink.find(link(*d->second));
       if (b == byLink.end())
         return;
       auto &body = *b->second;
+      if (dump) retain(&body);
       auto *where = origin(integer(body, "offset"));
       if ((where && where->reference) || !seen.insert(&body).second)
         return;
@@ -140,12 +162,21 @@ class Selection {
         wrappers[count++] = range;
     }
     wrappers.resize(count);
+    if (dump) {
+      for (auto *rows : {decls, refs}) {
+        const auto end = std::remove_if(rows->begin(), rows->end(), [&](const auto &row) {
+          return !keep.contains(row.getAsObject());
+        });
+        const auto size = static_cast<size_t>(end - rows->begin());
+        while (rows->size() > size) rows->pop_back();
+      }
+    }
   }
 
 public:
   Selection(ASTContext &c, const llvm::json::Array &map,
-            const std::string &source, const llvm::json::Object &meta,
-            const std::set<std::string> &models, llvm::StringRef prefix)
+            const std::string &source, llvm::json::Object &meta,
+            const std::set<std::string> &models, llvm::StringRef prefix, bool dump)
       : sm(c.getSourceManager()), prefixFile(prefix) {
     for (auto &v : map) {
       if (!v.getAsObject())
@@ -168,7 +199,7 @@ public:
            main || (!system && !file.empty() && file.front() != '<'),
            main || !system});
     }
-    selectWrappers(meta, models);
+    selectWrappers(meta, models, dump);
   }
   bool owned(const Decl *d) const {
     auto l = d->getBeginLoc().isValid() ? d->getBeginLoc() : d->getLocation();
@@ -195,16 +226,19 @@ struct Node {
   std::vector<Node> inner;
 };
 
-bool isStdBasicStringSummaryMethod(const CXXMethodDecl *m) {
+bool isStdSequenceMethod(const CXXMethodDecl *m) {
   const auto *id = m->getIdentifier();
   if (!id)
     return false;
   llvm::StringRef name = id->getName();
-  if (name != "assign" && name != "append" && name != "c_str" && name != "data")
+  if (name != "at" && name != "assign" && name != "append" && name != "c_str" && name != "data")
     return false;
   const auto *spec =
       llvm::dyn_cast_or_null<ClassTemplateSpecializationDecl>(m->getParent());
-  if (!spec || !spec->getIdentifier() || spec->getName() != "basic_string")
+  if (!spec || !spec->getIdentifier())
+    return false;
+  if (spec->getName() != "basic_string" &&
+      !(name == "at" && (spec->getName() == "array" || spec->getName() == "vector")))
     return false;
   std::vector<llvm::StringRef> namespaces;
   for (const DeclContext *dc = spec->getDeclContext(); dc; dc = dc->getParent())
@@ -249,7 +283,7 @@ std::optional<Node> select(const Decl *d, const Selection &s) {
     if (candidateConstantMethod(m))
       return Node{d, Mode::full, {}};
     if (m->getOverloadedOperator() == OO_Subscript ||
-        isStdBasicStringSummaryMethod(m))
+        isStdSequenceMethod(m))
       return Node{d, Mode::shell, {}};
   }
   if (auto *v = llvm::dyn_cast<VarDecl>(d);
@@ -293,17 +327,17 @@ void emit(CProjectDumper &dumper, const Node &n) {
 } // namespace
 
 void writeSelectedTree(ASTContext &ctx, const llvm::json::Array &map,
-                       const std::string &src, const llvm::json::Object &meta,
+                       const std::string &src, llvm::json::Object &meta,
                        const std::set<std::string> &models,
-                       llvm::raw_ostream &out, llvm::StringRef prefixFile, bool graph) {
-  Selection s(ctx, map, src, meta, models, prefixFile);
+                       llvm::raw_ostream &out, llvm::StringRef prefixFile, MetadataUse use) {
+  Selection s(ctx, map, src, meta, models, prefixFile, use == MetadataUse::Dump);
   std::vector<Node> roots;
   auto *tu = ctx.getTranslationUnitDecl();
   for (const auto *d : tu->decls()) {
     // C prototypes would become Noop and be removed by projectCGraphUnit.
     // Their declaration metadata is still required for linkage. C++ defaults,
     // overloads, definitions and all ordinary AST exports keep the full tree.
-    if (graph && !ctx.getLangOpts().CPlusPlus && d->getKind() == Decl::Function &&
+    if (use == MetadataUse::Graph && !ctx.getLangOpts().CPlusPlus && d->getKind() == Decl::Function &&
         !cast<FunctionDecl>(d)->doesThisDeclarationHaveABody()) continue;
     if (auto n = select(d, s))
       roots.push_back(std::move(*n));
@@ -318,7 +352,10 @@ void writeSelectedTree(ASTContext &ctx, const llvm::json::Array &map,
   // Keep the C++ selection tree (including declaration shells, template
   // arguments and specializations) intact even for deserialized declarations.
   ProjectCache cache;
-  cache.compactRanges = graph;
+  cache.expandedPrefix = prefixFile;
+  // Both consumers use byte offsets and final token lengths. Only the
+  // graph consumer may omit C prototypes above.
+  cache.compactRanges = use != MetadataUse::Full;
   CProjectDumper dumper(out, ctx, cache);
   dumper.setDeserialize(!prefixFile.empty());
   dumper.doGetNodeDelegate().AddChild([&] {

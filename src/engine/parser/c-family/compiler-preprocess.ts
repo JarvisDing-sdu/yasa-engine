@@ -28,8 +28,9 @@ export class DependencyDigestCache {
 
   constructor(private readonly budget = 16 * 1024 * 1024) {}
 
-  digest(file: string): string {
+  digest(file: string, observe?: (bytes: Buffer) => void): string {
     const bytes = fs.readFileSync(file)
+    observe?.(bytes)
     const cached = this.entries.get(file)
     if (cached?.bytes.equals(bytes)) return cached.digest
     if (cached) {
@@ -58,6 +59,11 @@ export interface CompilerPreprocessTimings {
   batchedUnits?: number
   fusedUnits?: number
   fusedConversionMs?: number
+  dumpMetadataUnits?: number
+  dumpLocationMs?: number
+  dumpHashMs?: number
+  dumpSerializeMs?: number
+  dumpWriteMs?: number
   expandedPchUnits?: number
   nativeExtractMs?: number
   residentDriverJobs?: number
@@ -262,7 +268,8 @@ async function prepareOnce(
   dependencyCache = new DependencyDigestCache(),
   prepareUast?: (unit: CompilerPreparedUnit, raw: string, root: { inner?: Iterable<AstNode> }) => Promise<void>,
   versions?: CompilerVersionCache,
-  native?: NativeExtractorSession
+  native?: NativeExtractorSession,
+  purpose: 'analysis' | 'dump' = 'analysis'
 ): Promise<CompilerPreparedUnit> {
   const directory = path.join(outDir, context.unitId)
   fs.mkdirSync(directory, { recursive: true })
@@ -335,10 +342,11 @@ async function prepareOnce(
       'dependency-snapshot'
     )
     if (result.timings) result.timings.dependencySnapshotMs = Date.now() - dependencyStarted
+    let primary: { file: string; bytes: Buffer } | undefined
     const before = new Map(
       dependencyFiles(fs.readFileSync(beforeFile, 'utf8'), context.directory).map((file) => [
         file,
-        dependencyCache.digest(file),
+        dependencyCache.digest(file, file === context.sourceFile ? bytes => { primary = { file, bytes } } : undefined),
       ])
     )
     const preprocessStarted = Date.now()
@@ -371,7 +379,15 @@ async function prepareOnce(
       fs.writeFileSync(rawFile, raw)
       if (nativeInput) nativeInput = Buffer.from(raw)
     }
-    const decoded = decodeLineMarkers(raw, context.directory)
+    const decoded = decodeLineMarkers(raw, context.directory, primary, {
+      has: file => before.has(file),
+      read(file) {
+        if (!before.has(file)) return
+        let buffer: Buffer | undefined
+        const digest = dependencyCache.digest(file, bytes => { buffer = bytes })
+        return digest === before.get(file) ? buffer : undefined
+      },
+    })
     result.text = decoded.text
     result.sourceMap = decoded.sourceMap
     const systemFiles = new Set(decoded.sourceMap.filter((s) => s.origin.system).map((s) => s.origin.physicalFile))
@@ -391,10 +407,11 @@ async function prepareOnce(
       fs.writeFileSync(path.join(directory, 'source-map.json'), JSON.stringify(result.sourceMap))
       const extractStarted = Date.now()
       const contract = await nativeStep(() =>
-        native.extract(context, nativeJob, env, directory, rawFile, nativeInput.length, sha(nativeInput), nativeInput)
+        native.extract(context, nativeJob, env, directory, rawFile, nativeInput.length, sha(nativeInput), nativeInput, purpose)
       )
       if (result.timings) result.timings.nativeExtractMs = Date.now() - extractStarted
       if (result.timings && contract.usedExpandedPch) result.timings.expandedPchUnits = 1
+      if (result.timings && contract.dumpTransfer) result.timings.dumpMetadataUnits = 1
       result.metadata = contract.metadata
       result.nativeConstants = contract.constants
       result.nativeUnsupportedConstants = contract.unsupportedConstants
@@ -491,10 +508,12 @@ export async function preprocessUnit(
   context: BuildContext, outDir: string,
   astConsumer?: (raw: string, sourceMap: SourceSegment[]) => CompilerAstConsumer,
   dependencyCache = new DependencyDigestCache(), prepareUast?: PrepareUast, versions?: CompilerVersionCache,
-  native?: NativeExtractorSession, nativePrepareUast: PrepareUast | undefined = prepareUast
+  native?: NativeExtractorSession, nativePrepareUast: PrepareUast | undefined = prepareUast,
+  purpose: 'analysis' | 'dump' = 'analysis'
 ): Promise<CompilerPreparedUnit> {
   const started = Date.now()
-  let result = await prepareOnce(context, outDir, astConsumer, dependencyCache, native ? nativePrepareUast : prepareUast, versions, native)
+  let result = await prepareOnce(context, outDir, astConsumer, dependencyCache,
+    native ? nativePrepareUast : prepareUast, versions, native, purpose)
   let actual: FrontendRoute['actual'] = native ? 'native' : 'cli'
   let reason: string | undefined
   const nativeAttemptMs = native ? Date.now() - started : 0

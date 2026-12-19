@@ -101,7 +101,8 @@ class CFamilyAnalyzer extends CppAnalyzer {
     if (this.graphTransfer && scope.vtype === 'class' && node.body && closure?.ast?.fdef && node._meta?.nodehash) {
       this.methodBodies.set(node, closure)
     }
-    const graphSymbol = node._meta?.clangSameUnitMethodDefinition
+    const graphSymbol = node._meta?.clangSameUnitMethodDefinition ||
+      (node._meta?.isConstructor && node.body && node._meta.clang?.mangledName)
     const file = node.loc?.sourcefile
     if (graphSymbol && file && scope.vtype === 'class') {
       let methods = this.graphMethods.get(file)
@@ -131,10 +132,12 @@ class CFamilyAnalyzer extends CppAnalyzer {
     return closure
   }
 
-  /** Select the exact out-of-line body without changing the class overload set. */
-  private directMethod(symbol: string | undefined, file?: string, receiver?: any): any {
+  /** Bind a compiler-selected method without changing the class overload set. */
+  private directMethod(symbol: string | undefined, file?: string, receiver?: any, includeInline = false): any {
     if (!symbol) return undefined
-    const match = (file ? this.moduleMethods.get(file)?.get(symbol) : undefined) ?? this.externalDefinitions.get(symbol)
+    const local = includeInline && file ? this.graphMethods.get(file)?.get(symbol) : undefined
+    if (local === null) return undefined
+    const match = local ?? (file ? this.moduleMethods.get(file)?.get(symbol) : undefined) ?? this.externalDefinitions.get(symbol)
     if (!match) return undefined
     const bound = lodashCloneWithTag(match.closure)
     bound.ast = match.definition
@@ -147,9 +150,15 @@ class CFamilyAnalyzer extends CppAnalyzer {
   protected override bindMemberReceiver(member: any, receiver: any, node: any): any {
     // The receiver may be a union after a branch or loop. A statically selected
     // nonvirtual method still has one body, and its this value is that same union.
-    const symbol = node._meta?.clangDirectMethod
+    // super points to the immediate base of the *object*. A nested base
+    // initializer must call the constructor selected for the enclosing
+    // constructor, still writing fields into that same object.
+    const base = node._meta?.clangBaseConstructor
+    const symbol = base ? node._meta.clangConstructorSymbol : node._meta?.clangDirectMethod
     if (symbol) {
-      const bound = this.directMethod(symbol, node.loc?.sourcefile, receiver)
+      const resolved = member?.ast?.fdef?._meta?.clang?.mangledName
+      const mismatch = !!resolved && resolved !== symbol
+      const bound = this.directMethod(symbol, node.loc?.sourcefile, base ? this.thisFClos : receiver, mismatch)
       if (bound) return bound
     }
     return super.bindMemberReceiver(member, receiver, node)

@@ -65,7 +65,9 @@ export async function prepareRawClangProject({ entries, files, writeAst, compile
   }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-raw-clang-deps-'))
   const seenFile = path.join(temporary, 'seen')
-  const env = plugin ? { ...process.env, YASA_CLANG_LAYOUT_STATE: '1', YASA_CLANG_NESTED_LAYOUTS: '1',
+  // Revision 2 keeps each nested tag's TU-local ID. Older plugins recognize
+  // only "1" and will safely send full declarations for nested records.
+  const env = plugin ? { ...process.env, YASA_CLANG_LAYOUT_STATE: '1', YASA_CLANG_NESTED_LAYOUTS: '2',
     YASA_CLANG_COMPACT_RANGES: '1' } : process.env
   let driver: ReturnType<typeof openClangProjectDriver>
   let completed = false

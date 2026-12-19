@@ -13,5 +13,6 @@ struct ExtractionMetadata {
       constants; // AST mangled name -> exact decimal string or boolean
   llvm::json::Object unsupportedConstants; // inspected specialization -> reason
 };
-ExtractionMetadata collectMetadata(clang::ASTContext &context, llvm::StringRef prefixFile = {}, bool graph = false);
+enum class MetadataUse { Full, Graph, Dump };
+ExtractionMetadata collectMetadata(clang::ASTContext &context, llvm::StringRef prefixFile, MetadataUse use);
 } // namespace yasa

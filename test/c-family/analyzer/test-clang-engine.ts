@@ -14,7 +14,8 @@ describe('Engine consumption of Clang-produced UAST', function () {
   before(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-clang-engine-')) })
   after(() => fs.rmSync(root, { recursive: true, force: true }))
 
-  const scan = (name: string, code: string | Record<string, string>, cpp: boolean, callgraphOnly = false, expectedStatus = 'complete', rules?: unknown[]): any => {
+  const scan = (name: string, code: string | Record<string, string>, cpp: boolean, callgraphOnly = false,
+                expectedStatus = 'complete', rules?: unknown[], extraFlags: string[] = []): any => {
     const directory = path.join(root, name)
     const input = path.join(directory, 'input')
     fs.mkdirSync(input, { recursive: true })
@@ -25,7 +26,7 @@ describe('Engine consumption of Clang-produced UAST', function () {
       const file = path.join(input, filename)
       fs.writeFileSync(file, text)
       if (filename.endsWith('.h')) continue
-      const args = [cpp ? 'clang++' : 'clang', ...(cpp ? ['-std=c++17'] : []), '-c', file]
+      const args = [cpp ? 'clang++' : 'clang', ...(cpp ? ['-std=c++17'] : []), ...extraFlags, '-c', file]
       entries.push({ directory: input, file, arguments: args })
       const entryId = createHash('sha256').update(JSON.stringify([input, file, args])).digest('hex')
       units.push({ entryId, domainId: name })
@@ -458,15 +459,17 @@ int main(void){${body}}`, false)
   })
 
   // Neutral value labels exercise the existing checker independently of any library model.
-  function checkValueFlow(name: string, source: string, cpp = true) {
-    const declarations = 'char *mark_value(void); void observe_value(const char *);'
+  function checkValueFlow(name: string, source: string, cpp = true, status: 'complete' | 'partial' = 'complete',
+                          declarations = 'char *mark_value(void); void observe_value(const char *);',
+                          headers?: Record<string, string>, extraFlags: string[] = []) {
     const code = (cpp ? 'extern "C" { ' + declarations + ' }' : declarations) + '\n' + source
     const rule = {
       checkerIds: ['taint_flow_c_cpp_input'],
       sources: { FuncCallReturnValueTaintSource: [{ fsig: 'mark_value', values: ['0'], kind: 'C_INPUT' }] },
       sinks: { FuncCallTaintSink: [{ fsig: 'observe_value', args: ['0'], attribute: 'ValueObservation' }] },
     }
-    const { sarif } = scan(name, code, cpp, false, 'complete', [rule])
+    const input = headers ? { ...headers, [cpp ? 'main.cpp' : 'main.c']: code } : code
+    const { sarif } = scan(name, input, cpp, false, status, [rule], extraFlags)
     const expected: number[] = []
     code.split('\n').forEach((line, index) => {
       if (!index || !line.includes('observe_value(')) return
@@ -477,6 +480,603 @@ int main(void){${body}}`, false)
       item.locations[0].physicalLocation.region.startLine))
     assert.deepStrictEqual(actual.sort((a: number, b: number) => a - b), expected, name)
   }
+
+  it('uses concrete source lines in C and C++ without guessing a constant for a column', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    for (const cpp of [false, true]) {
+      checkValueFlow('site-' + cpp, `int main(void) {
+        observe_value(__builtin_LINE() == 3 ? mark_value() : 0); // marked
+        observe_value(__builtin_LINE() == 3 ? mark_value() : 0); // clear
+        return 0;
+      }`, cpp)
+    }
+  })
+
+  it('uses the compiler boolean predicate to choose the value for each branch', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    checkValueFlow('type-trait-expr', `
+      struct Base {}; struct Derived: Base {};
+      int main() {
+        observe_value(__is_base_of(Base, Derived) ? mark_value() : nullptr); // marked
+        observe_value(__is_base_of(Derived, Base) ? mark_value() : nullptr); // clear
+        return 0;
+      }
+    `)
+  })
+
+  it('reads a default functor argument only at the call that omitted it', () => {
+    checkValueFlow('functor-parameter', `
+      struct Get { char *operator()(char *value=mark_value()) { return value; } };
+      int main() {
+        Get read;
+        observe_value(read()); // marked
+        observe_value(read(nullptr)); // clear
+        return 0;
+      }
+    `)
+  })
+
+  it('uses the defaults of pragma-hidden fields only when the constructor selects them', () => {
+    checkValueFlow('selected-field-defaults', `
+      #include "box.h"
+      Box::Box() {}
+      Box::Box(char *p): input(p) {}
+      int main() {
+        Box a;
+        Box b(nullptr);
+        observe_value(a.input); // marked
+        observe_value(a.other); // clear
+        observe_value(b.input); // clear
+        observe_value(b.other); // clear
+        return 0;
+      }
+    `, true, 'complete', undefined, { 'box.h': `
+      #pragma GCC system_header
+      struct Box {
+        char *input = mark_value();
+        char *other = nullptr;
+        Box();
+        explicit Box(char *p);
+      };
+    ` })
+  })
+
+  it('keeps a C inline body after system_header and follows only its selected argument', () => {
+    checkValueFlow('local-inline', `
+      #include "local.h"
+      int main(void) {
+        char *raw = mark_value();
+        observe_value(first(raw, 0)); // marked
+        observe_value(first(0, raw)); // clear
+        return 0;
+      }
+    `, false, 'complete', undefined, { 'local.h': `
+      #pragma GCC system_header
+      static inline char *first(char *a, char *b) { return a; }
+    ` })
+  })
+
+  it('evaluates a scalar init-capture at creation and reuses its value when invoked twice', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    checkValueFlow('capture-init-expression', `
+      char *first(char *a, char *b) { return a; }
+      int main() {
+        char *input = mark_value(), *other = 0;
+        auto get = [saved = first(input, other)] { return saved; };
+        auto clean = [saved = first(other, input)] { return saved; };
+        input = 0;
+        observe_value(get()); // marked
+        observe_value(clean()); // clear
+        observe_value(get()); // marked
+        char *side = 0;
+        auto unused = [v = (side = mark_value())] { return v; };
+        observe_value(side); // marked
+        side = 0;
+        observe_value(unused()); // marked
+        observe_value(side); // clear
+        return 0;
+      }
+    `)
+  })
+
+  it('evaluates only VLA sizeof operands and skips ordinary sizeof and alignof side effects', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    for (const cpp of [false, true]) {
+      checkValueFlow('sizeof-extent-' + cpp, `
+        int main() {
+          char *a = 0, *b = 0, *c = 0, *d = 0, *e = 0;
+          (void) sizeof(int[(a = mark_value(), 4)]);
+          (void) sizeof(int[2][(b = mark_value(), 3)]);
+          (void) sizeof(c = mark_value());
+          (void) sizeof(int (*)[(d = mark_value(), 2)]);
+          (void) __alignof__(e = mark_value());
+          observe_value(a); // marked
+          observe_value(b); // marked
+          observe_value(c); // clear
+          observe_value(d); // clear
+          observe_value(e); // clear
+          return 0;
+        }
+      `, cpp)
+    }
+  })
+
+  it('distinguishes the VLA sizeof bound from the contents of an array', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    for (const cpp of [false, true]) {
+      checkValueFlow('sizeof-result-' + cpp, `
+        int main() {
+          int n = mark_value();
+          int data[4] = {n};
+          observe_value(sizeof(int[n])); // marked
+          observe_value(sizeof(int[3][n])); // marked
+          observe_value(sizeof data); // clear
+          observe_value(sizeof(n)); // clear
+          observe_value(sizeof(mark_value())); // clear
+          return 0;
+        }
+      `, cpp, 'complete', 'int mark_value(void); void observe_value(unsigned long);')
+    }
+  })
+
+  it('uses each VLA size from its declaration even after rebinding its length or shadowing the array', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    for (const cpp of [false, true]) {
+      checkValueFlow('sizeof-snapshot-' + cpp, `
+        int main() {
+          int n = mark_value(), m = 3;
+          int data[n];
+          typedef int Row[n];
+          Row grid[2];
+          int other[m];
+          m = mark_value();
+          n = 4;
+          observe_value(sizeof data); // marked
+          observe_value(sizeof other); // clear
+          observe_value(sizeof(Row)); // marked
+          observe_value(sizeof grid); // marked
+          observe_value(sizeof(Row[n])); // marked
+          {
+            int data[n];
+            data[0] = m;
+            observe_value(sizeof data); // clear
+          }
+          observe_value(sizeof data); // marked
+          observe_value(sizeof(int[n])); // clear
+          return 0;
+        }
+      `, cpp, 'complete', 'int mark_value(void); void observe_value(unsigned long);')
+    }
+  })
+
+  it('evaluates runtime array bounds once and never repeats a typedef bound on each use', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    for (const cpp of [false, true]) {
+      checkValueFlow('bounds-' + cpp, `
+        int main() {
+          char *a = 0, *b = 0, *c = 0;
+          int array[(a = mark_value(), 3)];
+          observe_value(a); // marked
+          typedef int Row[(b = mark_value(), 4)];
+          observe_value(b); // marked
+          b = 0;
+          Row first, second;
+          observe_value(b); // clear
+          int other[sizeof((c = mark_value(), 1))];
+          observe_value(c); // clear
+          return 0;
+        }
+      `, cpp)
+    }
+  })
+
+  it('dispatches unbraced and nested labels once while skipping unreachable switch prefixes', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('switch-entry-' + (cpp ? 'cpp' : 'c'), `
+        int main(void) {
+          char *a = 0, *b = 0, *c = 0, *d = 0, *e = 0, *f = 0, *g = 0, *h = 0, *j = 0;
+          switch (1) case 1: a = mark_value();
+          switch (0) case 3: b = mark_value();
+          switch (4) { c = mark_value(); case 3: break; }
+          switch (3) { { d = mark_value(); case 3: e = mark_value(); break; } default: break; }
+          switch (2) { case 1: { f = mark_value(); case 2: ; } g = mark_value(); break; default: break; }
+          switch (0) { case 1: { case 0: { default: h = mark_value(); } } break; }
+          switch (3) { case 1: { switch (3) { case 3: j = mark_value(); } } }
+          observe_value(a); // marked
+          observe_value(b); // clear
+          observe_value(c); // clear
+          observe_value(d); // clear
+          observe_value(e); // marked
+          observe_value(f); // clear
+          observe_value(g); // marked
+          observe_value(h); // marked
+          observe_value(j); // clear
+          return 0;
+        }`, cpp)
+    }
+  })
+
+  it('enters one-shot bodies at a case without replaying the guard or the prefix', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('switch-once-' + (cpp ? 'cpp' : 'c'), `
+        int main(void) {
+          char *a = 0, *b = 0, *c = 0, *d = 0, *e = 0, *f = 0, *g = 0, *h = 0;
+          switch (2) {
+            if ((a = mark_value())) {
+              do { b = mark_value(); case 2: c = mark_value(); break; } while (0);
+              d = mark_value();
+            } else { case 4: e = mark_value(); }
+            break;
+          }
+          switch (1) { case 0: if (1) f = mark_value(); else { case 1: g = mark_value(); } break; }
+          switch (0) { case 0: do { h = mark_value(); case 1: ; } while (0); }
+          observe_value(a); // clear
+          observe_value(b); // clear
+          observe_value(c); // marked
+          observe_value(d); // marked
+          observe_value(e); // clear
+          observe_value(f); // clear
+          observe_value(g); // marked
+          observe_value(h); // marked
+          return 0;
+        }`, cpp)
+    }
+  })
+
+  it('enters a nested loop through its selected label before the first guard', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('switch-loop-' + (cpp ? 'cpp' : 'c'), `
+        int main(void) {
+          char *a = 0, *b = 0, *c = 0, *d = 0, *e = 0, *f = 0;
+          switch (2) {
+            case 1: while ((a = mark_value())) { b = mark_value(); case 2: c = mark_value(); break; }
+            d = mark_value(); break;
+          }
+          switch (3) { while (0) { e = mark_value(); case 3: f = mark_value(); } }
+          observe_value(a); // clear
+          observe_value(b); // clear
+          observe_value(c); // marked
+          observe_value(d); // marked
+          observe_value(e); // clear
+          observe_value(f); // marked
+          return 0;
+        }`, cpp)
+    }
+  })
+
+  it('resumes forward goto into a switch without running skipped guards or selector', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('switch-jump-' + (cpp ? 'cpp' : 'c'), `
+        int main(void) {
+          char *a = 0, *b = 0, *c = 0, *d = 0, *e = 0, *f = 0, *g = 0, *h = 0;
+          goto inside;
+          switch ((a = mark_value(), 2)) {
+            b = mark_value();
+            inside: c = mark_value();
+            case 3: d = mark_value(); break;
+            default: e = mark_value();
+          }
+          observe_value(a); // clear
+          observe_value(b); // clear
+          observe_value(c); // marked
+          observe_value(d); // marked
+          observe_value(e); // clear
+          goto nested;
+          for (; (f = mark_value(), 0); ) {
+            switch ((g = mark_value(), 5)) {
+              case 1: nested: h = mark_value(); break;
+              default: return 0;
+            }
+            observe_value(f); // clear
+            observe_value(g); // clear
+            observe_value(h); // marked
+            return 0;
+          }
+          return 0;
+        }`, cpp, 'partial')
+    }
+  })
+
+  it('writes only the selected conditional arm and carries the assigned value into a return', () => {
+    checkValueFlow('conditional-store', `
+      char *pick() {
+        char *a = nullptr, *b = nullptr;
+        return (true ? a : b) = mark_value();
+      }
+      int main() {
+        char *a = nullptr, *b = nullptr, *c = nullptr;
+        (false ? a : (true ? b : c)) = mark_value();
+        observe_value(a); // clear
+        observe_value(b); // marked
+        observe_value(c); // clear
+        (true ? b : a) = nullptr;
+        observe_value(b); // clear
+        observe_value(pick()); // marked
+      }`)
+  })
+
+  it('writes a returned field on the exact receiver and keeps other fields separate', () => {
+    checkValueFlow('returned-field', `
+      struct Values {
+        char *first, *second;
+        char*& value();
+        char*& other() { return second; }
+      };
+      char*& Values::value() { return first; }
+      int main() {
+        Values a{}, b{};
+        a.value() = mark_value();
+        observe_value(a.first); // marked
+        observe_value(a.value()); // marked
+        observe_value(a.other()); // clear
+        observe_value(b.first); // clear
+        b.second = mark_value();
+        observe_value(b.other()); // marked
+        a.value() = nullptr;
+        observe_value(a.first); // clear
+        observe_value(a.value()); // clear
+        observe_value(b.second); // marked
+      }`)
+  })
+
+  it('keeps returned array cells independent and consumes a postincrement once', () => {
+    checkValueFlow('one-index-reference', `
+      struct Rack {
+        char* slots[3];
+        char*& cell(int);
+        char* const& view(int i) const { return slots[i]; }
+      };
+      char*& Rack::cell(int i) { (static_cast<void>(0)); return slots[i]; }
+      int main() {
+        Rack a{}, b{};
+        int i = 0;
+        a.cell(i++) = mark_value();
+        observe_value(a.slots[0]); // marked
+        observe_value(a.view(0)); // marked
+        observe_value(a.cell(1)); // clear
+        observe_value(b.cell(0)); // clear
+        a.slots[1] = mark_value();
+        observe_value(a.cell(i)); // marked
+        a.cell(0) = nullptr;
+        observe_value(a.slots[0]); // clear
+        observe_value(a.view(0)); // clear
+        observe_value(a.slots[1]); // marked
+      }`)
+  })
+
+  it('writes to the current array of a const pointer view after an inert assertion', () => {
+    checkValueFlow('array-view-index', `
+      template<class T> struct Window {
+        T* items;
+        T& operator[](int n) const { (static_cast<void>(0)); return items[n]; }
+      };
+      int main(){
+        char* left[3]={}, *right[3]={};
+        Window<char*> window;
+        window.items = left;
+        int i = 0;
+        window[i++] = mark_value();
+        observe_value(left[0]); // marked
+        observe_value(left[i]); // clear
+        observe_value(window[0]); // marked
+        window.items = right;
+        observe_value(window[0]); // clear
+        window[i] = mark_value();
+        observe_value(right[1]); // marked
+        observe_value(left[1]); // clear
+        observe_value(left[0]); // marked
+      }`)
+  })
+
+  it('uses the same cells for indexed and checked reads without running an index twice', () => {
+    checkValueFlow('sequence-value-positions', `
+      #include <vector>
+      #include <array>
+      int main() {
+        std::vector<char*> first(3), second(3);
+        unsigned cursor = 0;
+        first.at(cursor++) = mark_value();
+        observe_value(first[0]); // marked
+        observe_value(first[1]); // clear
+        observe_value(second.at(0)); // clear
+        first[cursor] = mark_value();
+        observe_value(first.at(1)); // marked
+        observe_value(first.at(2)); // clear
+        first.at(0) = nullptr;
+        observe_value(first[0]); // clear
+        std::array<char*, 2> a{};
+        a.at(1) = mark_value();
+        observe_value(a[1]); // marked
+        observe_value(a[0]); // clear
+        a[1] = nullptr;
+        observe_value(a.at(1)); // clear
+      }`)
+  })
+
+  it('shares checked vector references with direct access across const overloads', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    checkValueFlow('vector-at-method', `
+      #include <vector>
+      struct Cells {
+        std::vector<char*> items;
+        char* const& read(int i) const { return items.at(i); }
+        char*& read(int i) {
+          return const_cast<char*&>(static_cast<const Cells*>(this)->read(i));
+        }
+      };
+      int main() {
+        Cells a{std::vector<char*>(3)}, b{std::vector<char*>(3)};
+        int pos = 0;
+        a.read(pos++) = mark_value();
+        observe_value(a.items[0]); // marked
+        observe_value(a.items[1]); // clear
+        observe_value(b.read(0)); // clear
+        a.items[pos] = mark_value();
+        observe_value(a.read(1)); // marked
+        a.read(0) = nullptr;
+        observe_value(a.items.at(0)); // clear
+        observe_value(a.read(1)); // marked
+        return 0;
+      }`)
+  })
+
+  it('writes through a projected vector index and separates elements and receivers', () => {
+    checkValueFlow('projected-element', `
+      #include <vector>
+      struct Token { unsigned id; unsigned position() const { return id; } };
+      struct Table {
+        std::vector<char*> data;
+        char*& operator[](const Token& key) { return data[key.position()]; }
+      };
+      int main() {
+        Table a{std::vector<char*>(3)}, b{std::vector<char*>(3)};
+        Token x{1}, same{1}, other{2};
+        a[x] = mark_value();
+        observe_value(a.data[1]); // marked
+        observe_value(a[same]); // marked
+        observe_value(a[other]); // clear
+        observe_value(b[x]); // clear
+        a.data[2] = mark_value();
+        observe_value(a[other]); // marked
+        a[same] = nullptr;
+        observe_value(a.data[1]); // clear
+        observe_value(a.data[2]); // marked
+        Token keys[2] = {{0}, {1}};
+        unsigned cursor = 0;
+        b[keys[cursor++]] = mark_value();
+        observe_value(b.data[0]); // marked
+        observe_value(b.data[1]); // clear
+        b.data[cursor] = mark_value();
+        observe_value(b.data[1]); // marked
+        observe_value(b.data[2]); // clear
+      }`)
+  })
+
+  it('uses immutable string keys across aliases and separate standard map receivers', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    checkValueFlow('literal-map', `
+      #include <map>
+      #include <string>
+      using Table = std::map<std::string, char*>;
+      const char* const first = "alpha";
+      int main() {
+        Table a, b;
+        const char* const same = "alpha";
+        const char second[] = "beta";
+        a[first] = mark_value();
+        observe_value(a[same]); // marked
+        observe_value(a["alpha"]); // marked
+        observe_value(b[first]); // clear
+        observe_value(a[second]); // clear
+        a[second] = mark_value();
+        a[same] = nullptr;
+        observe_value(a[first]); // clear
+        observe_value(a["beta"]); // marked
+      }`)
+  })
+
+  it('converts unsigned map keys once and keeps the selected signed cell', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    checkValueFlow('signed-keys', `
+      #include <map>
+      #include <unordered_map>
+      int main() {
+        std::unordered_map<int, char*> t;
+        unsigned k = 1;
+        t[k++] = mark_value();
+        observe_value(t[1]); // marked
+        observe_value(t[k]); // clear
+        t[k] = mark_value();
+        observe_value(t[2]); // marked
+        observe_value(t[3]); // clear
+        std::map<int, char*> s;
+        unsigned high = 4294967295u;
+        s[high] = mark_value();
+        observe_value(s[-1]); // marked
+        observe_value(s[0]); // clear
+        s[-1] = nullptr;
+        observe_value(s[high]); // clear
+      }`)
+  })
+
+  it('keeps associative keys independent across receivers, overwrites and integer side effects', () => {
+    checkValueFlow('keyed-elements', `
+      #include <map>
+      #include <unordered_map>
+      #include <string>
+      struct Holder { std::map<std::string, char*> data; };
+      int main() {
+        Holder a{}, b{};
+        a.data["one"] = mark_value();
+        observe_value(a.data["one"]); // marked
+        observe_value(a.data[std::string("one")]); // marked
+        observe_value(a.data["other"]); // clear
+        observe_value(b.data["one"]); // clear
+        a.data["one"] = nullptr;
+        observe_value(a.data["one"]); // clear
+        std::unordered_map<std::string, char*> names;
+        names["__proto__"] = mark_value();
+        observe_value(names["constructor"]); // clear
+        observe_value(names["__proto__"]); // marked
+        std::map<int, char*> values;
+        int i=1;
+        values[i++] = mark_value();
+        observe_value(values[1]); // marked
+        observe_value(values[i]); // clear
+        observe_value(values[i-1]); // marked
+      }`)
+  })
+
+  it('preserves both matrix coordinates, row storage and argument evaluation counts', () => {
+    checkValueFlow('matrix-cell', `
+      struct Row { char* cells[3]; operator char**() { return &cells[0]; } };
+      struct Grid {
+        Row rows[2]; char* other[2][3];
+        char*& operator()(int i, int j) { return rows[i][j]; }
+        char*& operator()(long i, long j) { return other[j][i]; }
+      };
+      int main() {
+        Grid a{}, b{};
+        int i=0, j=1;
+        a(i++, j++) = mark_value();
+        observe_value(a(0,1)); // marked
+        observe_value(a.rows[0].cells[1]); // marked
+        observe_value(a(1,0)); // clear
+        observe_value(a(0,2)); // clear
+        observe_value(b(0,1)); // clear
+        observe_value(a(i-1,j-1)); // marked
+        a(0,1) = nullptr;
+        observe_value(a(0,1)); // clear
+        a(1L, 0L) = mark_value();
+        observe_value(a.other[0][1]); // marked
+        observe_value(a.other[1][0]); // clear
+        observe_value(a(0,1)); // clear
+      }`)
+  })
+
+  it('keeps nested subscript writes separate by owner, receiver and index', () => {
+    checkValueFlow('nested-index', `
+      struct Inner { char* data[2]; char*& operator[](long i) { return data[i]; } };
+      struct Wrapper {
+        Inner items, other;
+        char*& operator[](int i){return items[i];}
+      };
+      int main() {
+        Wrapper a{}, b{};
+        int i=0;
+        a[i++] = mark_value();
+        observe_value(a.items.data[0]); // marked
+        observe_value(a.items[0]); // marked
+        observe_value(a[0]); // marked
+        observe_value(a.items.data[1]); // clear
+        observe_value(a.other[0]); // clear
+        observe_value(b[0]); // clear
+        a.items.data[i] = mark_value();
+        observe_value(a[1]); // marked
+        a[0] = nullptr;
+        observe_value(a.items.data[0]); // clear
+      }`)
+  })
 
   it('shares indexed storage between an owning array and its forwarding accessor', () => {
     checkValueFlow('owned-index', `
@@ -844,6 +1444,103 @@ int main(void){${body}}`, false)
           view[1]=getenv("USER");return system(slots[${index}]);}`, true)
       assert.strictEqual(sarif.runs[0].results.length > 0, index === 1)
     }
+  })
+
+  it('matches external aggregate writes to reads at the selected header member', () => {
+    const sdk = path.join(root, 'layout-api')
+    fs.mkdirSync(sdk, { recursive: true })
+    fs.writeFileSync(path.join(sdk, 'layout.h'), `
+      typedef struct { char *x; char *y; } Point;
+      typedef struct { char *_; union { char *first; char *other; }; Point point; } Group;
+    `)
+    for (const cpp of [false, true]) checkValueFlow('external-group-' + cpp, `
+      #include <layout.h>
+      void run(void) {
+        Group values = { 0, { mark_value() }, { 0, mark_value() } };
+        observe_value(values._); // clear
+        observe_value(values.first); // marked
+        observe_value(values.point.x); // clear
+        observe_value(values.point.y); // marked
+        values.point.x = values.point.y;
+        values.point.y = 0;
+        observe_value(values.point.x); // marked
+        observe_value(values.point.y); // clear
+      }`, cpp, 'complete', undefined, undefined, ['-isystem', sdk])
+  })
+
+  it('keeps anonymous initialization, underscore fields and adjacent aggregates independent', () => {
+    for (const cpp of [false, true]) checkValueFlow('aggregate-slots-' + cpp, `
+      typedef struct { char *first; char *second; } Pair;
+      typedef struct {
+        char *_;
+        union { char *left; char *alias; };
+        struct { char *right; char *last; };
+      } Box;
+      int main() {
+        Pair p = {mark_value(), 0};
+        Box b = {0, {mark_value()}, {0, mark_value()}};
+        observe_value(p.first); // marked
+        observe_value(p.second); // clear
+        observe_value(b._); // clear
+        observe_value(b.left); // marked
+        observe_value(b.right); // clear
+        observe_value(b.last); // marked
+        b.right = mark_value();
+        b.left = 0;
+        observe_value(b.left); // clear
+        observe_value(b.right); // marked
+        observe_value(b._); // clear
+        observe_value(b.last); // marked
+      }`, cpp)
+  })
+
+  it('initializes a base field while selecting separate hidden nonvirtual methods', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    checkValueFlow('hidden-value', `
+      struct Base {
+        char* data;
+        Base(char* x) : data(x) {}
+        char* read(bool unused = false) { return data; }
+      protected:
+        Base& operator=(const Base&);
+      };
+      struct Mid : Base {
+        Mid(char* x) : Base(x) {}
+      protected:
+        Mid& operator=(const Mid&);
+      };
+      struct Leaf : Mid {
+        Leaf(char* x) : Mid(x) {}
+        char* read() { return nullptr; }
+      };
+      int main() {
+        Leaf marked(mark_value());
+        Leaf plain(nullptr);
+        Base& one = marked;
+        Base& two = plain;
+        observe_value(one.read()); // marked
+        observe_value(two.read()); // clear
+        observe_value(marked.read()); // clear
+        observe_value(marked.data); // marked
+      }`)
+  })
+
+  it('reads the overriding method through a type alias on the actual receiver', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    checkValueFlow('alias-receiver', `
+      using Text = char*;
+      struct Root {
+        virtual Text read(Text x, Text y) { return x; }
+      };
+      struct Derived : Root {
+        char* read(char* x, char* y) override { return y; }
+      };
+      int main() {
+        Derived object;
+        Root& view = object;
+        observe_value(view.read(mark_value(), nullptr)); // clear
+        observe_value(view.read(nullptr, mark_value())); // marked
+      }`)
   })
 
   it('uses the override when calling through a base pointer', () => {

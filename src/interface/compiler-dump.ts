@@ -68,7 +68,9 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
           ast = await convertCompilerTree(unit, raw, root, generatedSource)
         },
         versions,
-        native
+        native,
+        undefined,
+        'dump'
       )
       if (prepared.status !== 'prepared') {
         const messages = prepared.diagnostics.map((diagnostic: any) => diagnostic.message)
@@ -119,14 +121,26 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
     ast = parser.parsePreprocessed(projected, { sourcefile: generatedSource, languageVersion: context.standard || undefined })
     compilerStderr = preprocessed.stderr
   }
+  const locatedAt = Date.now()
   const pending: any[] = [ast]
   const seen = new WeakSet<object>()
+  const hasContinuations = sourceMap.some(segment => segment.continuations)
+  let previousLine: number | undefined
+  let start: ReturnType<typeof mapOrigin> = null
   while (pending.length) {
     const node = pending.pop()
-    if (!node || typeof node !== 'object' || seen.has(node)) continue
+    if (seen.has(node)) continue
     seen.add(node)
+    if (Array.isArray(node)) {
+      for (const child of node) if (child && typeof child === 'object') pending.push(child)
+      continue
+    }
     if (node.type && node.loc?.start) {
-      const start = mapOrigin(sourceMap, node.loc.start.line)
+      const line = node.loc.start.line
+      if (line !== previousLine || hasContinuations) {
+        start = mapOrigin(sourceMap, line, node.loc.start.column)
+        previousLine = line
+      }
       node._meta = { ...node._meta, originalColumnKnown: false }
       if (start && !start.file.startsWith('<')) {
         // Line markers provide a presumed start line, not a reliable end
@@ -134,9 +148,14 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
         node._meta.originalLocation = { sourcefile: start.file, physicalFile: start.physicalFile, start: { line: start.line } }
       }
     }
-    // Some UAST fields (e.g. bitfield widths) are stored under _meta and
-    // need the same provenance as nodes in the regular tree.
-    for (const [key, child] of Object.entries(node)) if (!['parent', 'loc'].includes(key)) pending.push(child)
+    // Widths and other expressions inside _meta also need provenance. Avoid
+    // allocating entry pairs or traversing the coordinates we just produced.
+    for (const key in node) {
+      if (key === 'parent' || key === 'loc' || key === 'originalLocation' ||
+          !Object.prototype.hasOwnProperty.call(node, key)) continue
+      const child = node[key]
+      if (child && typeof child === 'object') pending.push(child)
+    }
   }
   ast._meta.compilerDump = { compilationDatabase: database, entryId: entry.entryId, sourceFile: source,
     argv: entry.argv, directory: entry.directory, coverage: 'single_configuration', originalColumnKnown: false,
@@ -151,12 +170,23 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
     if (origin && !origin.file.startsWith('<')) error.originalLocation = { sourcefile: origin.file, line: origin.line }
   }
   const { addNodeHash } = require('../util/ast-util')
-  addNodeHash(ast)
+  const hashAt = Date.now()
+  addNodeHash(ast, undefined, undefined, { skipPlainSourceLocations: true })
   const { stringifyJsonWithFallback } = require('../util/deep-json')
+  const serializeAt = Date.now()
   const json = stringifyJsonWithFallback(ast)
   if (typeof json !== 'string') throw new Error('Unable to serialize AST')
+  const writeAt = Date.now()
   if (report) fs.writeFileSync(report, json, { flag: 'wx' })
   else process.stdout.write(json + '\n')
+  // These stages follow compiler preparation. Keep its totalMs comparable to
+  // earlier manifests, and keep observational timings out of the tree itself.
+  if (timings) Object.assign(timings, {
+    dumpLocationMs: hashAt - locatedAt,
+    dumpHashMs: serializeAt - hashAt,
+    dumpSerializeMs: writeAt - serializeAt,
+    dumpWriteMs: Date.now() - writeAt,
+  })
   return { status: ast._meta.compilerDump.status, diagnostics: ast._meta.parseErrors?.length || 0,
     conversionDiagnostics: ast._meta.clangBackend?.unsupported,
     frontend,

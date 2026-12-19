@@ -31,7 +31,7 @@ namespace {
 struct Options {
   fs::path input, output, context, map, models, driver, prefix;
   size_t prefixBody = 0, prefixEnd = 0;
-  bool graph = false;
+  yasa::MetadataUse use = yasa::MetadataUse::Full;
   std::vector<std::string> flags;
 };
 
@@ -42,6 +42,7 @@ json::Object capabilities() {
                       {"expandedPch", true},
                       {"expandedCppPch", true},
                       {"compactGraph", true},
+                      {"dumpMetadata", true},
                       {"clangVersion", clang::getClangFullVersion()},
                       {"llvmVersion", LLVM_VERSION_STRING},
                       {"driverPath", YASA_DRIVER_REALPATH},
@@ -58,8 +59,10 @@ Options arguments(int argc, char **argv) {
       ++i;
       break;
     }
-    if (name == "--compact-graph") {
-      o.graph = true;
+    if (name == "--compact-graph" || name == "--uast-dump") {
+      if (o.use != yasa::MetadataUse::Full)
+        throw std::runtime_error("conflicting native output modes");
+      o.use = name == "--compact-graph" ? yasa::MetadataUse::Graph : yasa::MetadataUse::Dump;
       continue;
     }
     if (++i >= argc)
@@ -167,14 +170,14 @@ struct Extraction {
     if (resourceDir != fs::canonical(YASA_RESOURCE_DIR).string())
       throw std::runtime_error("compiler resource directory mismatch: " +
                                resourceDir);
-    auto collected = yasa::collectMetadata(ctx, options.prefix.string(), options.graph);
+    auto collected = yasa::collectMetadata(ctx, options.prefix.string(), options.use);
     const auto tree = options.output / "tree.json";
     std::error_code ec;
     llvm::raw_fd_ostream file(tree.string(), ec);
     if (ec)
       throw std::runtime_error(ec.message());
     yasa::writeSelectedTree(ctx, sourceMap, source, collected.metadata,
-                            models, file, options.prefix.string(), options.graph);
+                            models, file, options.prefix.string(), options.use);
     file << '\n';
     file.close();
     if (file.has_error())
@@ -299,7 +302,8 @@ int run(const Options &o) {
   manifest["inputSha256"] = state.inputDigest;
   manifest["unitId"] = state.unit;
   manifest["language"] = state.language;
-  manifest["graphTransfer"] = o.graph;
+  manifest["graphTransfer"] = o.use == yasa::MetadataUse::Graph;
+  manifest["dumpTransfer"] = o.use == yasa::MetadataUse::Dump;
   manifest["usedExpandedPch"] = !o.prefix.empty();
   manifest["status"] = "complete";
   manifest["complete"] = true;

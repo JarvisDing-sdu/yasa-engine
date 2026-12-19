@@ -9,6 +9,16 @@ import CFamilyAnalyzer = require('../../../src/engine/analyzer/c-family/c-family
 const Analyzer = require('../../../src/engine/analyzer/common/analyzer')
 
 describe('C expression and storage semantics', function () {
+  it('does not execute a dependent fold pattern as if the parameter pack contained one value', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    analyzer.processInstruction = () => { throw new Error('uninstantiated operand was evaluated') }
+    const value = analyzer.processTupleExpression({ qid: 'abstract' }, {
+      type: 'TupleExpression', elements: [{ type: 'SpreadElement' }], loc: { start: { line: 3, column: 8 } },
+      _meta: { clangFoldExpression: { operator: ',', instantiated: false } },
+    }, {})
+    assert.ok(value)
+  })
+
   this.timeout(60_000)
   let dir: string
   let ast: any
@@ -72,6 +82,54 @@ describe('C expression and storage semantics', function () {
     assert.equal(arg._meta.clangArrayDecay.declaration, local.id._meta.clangDeclarationId)
     assert.equal(arg._meta.clangArrayDecay.type, 'int *')
     assert.equal(fn('pointer').body.body[0].argument.arguments[0]._meta.clangArrayDecay, undefined)
+  })
+
+  it('visits each coroutine operand once without returning it as a regular function result', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    analyzer.flow = { dead: false }
+    const seen: string[] = []
+    const scope = { qid: 'test' }
+    analyzer.processInstruction = (_: any, value: any) => { seen.push(value.name); return value }
+    for (const name of ['yield', 'await']) {
+      const operand = { type: 'Identifier', name }
+      const result = analyzer.processYieldExpression(scope, {
+        type: 'YieldExpression', argument: operand, _meta: { clangSuspension: name },
+      }, {})
+      assert.notEqual(result, operand)
+      assert.equal(analyzer.flow.dead, false)
+    }
+    const payload = { type: 'Identifier', name: 'payload' }
+    const result = analyzer.processReturnStatement(scope, {
+      type: 'ReturnStatement', argument: payload, _meta: { clangCoroutineReturn: true },
+    }, {})
+    assert.notEqual(result, payload)
+    assert.notEqual(analyzer.lastReturnValue, payload)
+    assert.equal(analyzer.flow.dead, true)
+    assert.deepEqual(seen, ['yield','await','payload'])
+  })
+
+  it('interprets a proven same-width unsigned index once without changing its input', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    let visits = 0
+    analyzer.processInstruction = (_: any, expr: any) => { visits++; return expr }
+    const convert = (expression: any, bits?: number) => analyzer.processCastExpression({ qid: 'test' }, {
+      type: 'CastExpression', expression, _meta: { clangSignedIndexBits: bits },
+    }, {})
+    for (const [bits, positive, expected] of [
+      [8, 127, 127], [8, 128, -128], [8, 255, -1], [16, 32768, -32768], [16, 65535, -1],
+      [32, 0, 0], [32, 2147483647, 2147483647], [32, 2147483648, -2147483648], [32, 4294967295, -1],
+    ]) {
+      const input = { type: 'Literal', value: positive }
+      const seen = visits
+      assert.equal(convert(input, bits).value, expected)
+      assert.equal(input.value, positive)
+      assert.equal(visits, seen + 1)
+    }
+    const symbolic = { type: 'Identifier', name: 'idx' }
+    assert.equal(convert(symbolic, 32), symbolic)
+    const plain = { type: 'Literal', value: 255 }
+    assert.equal(convert(plain), plain)
+    assert.equal(convert(plain, 64), plain)
   })
 
   it('evaluates the comma operands once, in order, and returns the last value', () => {

@@ -55,9 +55,9 @@ struct Collector {
   llvm::DenseMap<const Decl *, std::optional<Bytes>> bodies;
 
   llvm::StringRef prefixFile;
-  bool graph;
-  Collector(ASTContext &ctx, llvm::StringRef prefix, bool graph)
-      : ctx(ctx), sm(ctx.getSourceManager()), names(ctx), prefixFile(prefix), graph(graph) {}
+  MetadataUse use;
+  Collector(ASTContext &ctx, llvm::StringRef prefix, MetadataUse use)
+      : ctx(ctx), sm(ctx.getSourceManager()), names(ctx), prefixFile(prefix), use(use) {}
 
   template <class F> void AddChild(F run) { AddChild("", run); }
   template <class F> void AddChild(llvm::StringRef label, F run) {
@@ -193,7 +193,7 @@ struct Collector {
     // The Clang UAST converter reports project coverage itself. Only system
     // initializers outside the selected bodies need the supplementary rows.
     const bool global = expression && globalInit();
-    if (graph && !global) return;
+    if (use == MetadataUse::Graph && !global) return;
     auto pos = offset(location);
     if (!pos)
       return;
@@ -208,7 +208,7 @@ struct Collector {
   }
 
   void statement(const Stmt *s) {
-    if (isa<CompoundStmt>(s) && frames.size() >= 2) {
+    if (isa<CompoundStmt, CoroutineBodyStmt, CXXTryStmt>(s) && frames.size() >= 2) {
       const auto *parent = frames[frames.size() - 2].decl;
       if (parent && parent->getKind() == Decl::Function)
         bodies[parent] = bytes(s->getSourceRange());
@@ -217,7 +217,10 @@ struct Collector {
       // Keep references used by the link index and library-body selection.
       // A parameter is never an external symbol. Its AST node (including
       // the declaration ID used for callback registration) stays intact.
-      if (graph && isa<ParmVarDecl>(ref->getDecl())) return;
+      if (use == MetadataUse::Graph && isa<ParmVarDecl>(ref->getDecl())) return;
+      // Selection::selectWrappers follows references to FunctionDecl only.
+      // The actual DeclRefExpr stays in the selected AST in all modes.
+      if (use == MetadataUse::Dump && ref->getDecl()->getKind() != Decl::Function) return;
       if (const auto span = bytes(ref->getSourceRange())) {
         auto *target = ref->getDecl();
         references.push_back(Object{{"offset", span->first},
@@ -226,6 +229,7 @@ struct Collector {
                                     {"name", target->getNameAsString()}});
       }
     }
+    if (use == MetadataUse::Dump) return;
     switch (s->getStmtClass()) {
     case Stmt::CXXMemberCallExprClass:
     case Stmt::CXXOperatorCallExprClass:
@@ -246,7 +250,7 @@ struct Collector {
   }
 
   void declaration(const Decl *d) {
-    if (d->getKind() == Decl::CXXRecord) {
+    if (use != MetadataUse::Dump && d->getKind() == Decl::CXXRecord) {
       const auto *rec = cast<CXXRecordDecl>(d);
       if (rec->isThisDeclarationADefinition() && rec->getIdentifier() &&
           rec->isTrivial()) {
@@ -257,6 +261,10 @@ struct Collector {
     }
     if (const auto *v = dyn_cast<VarTemplateSpecializationDecl>(d))
       constant(v);
+    // A standalone dump has no link index or system initializer analysis.
+    // Keep constants and the full wrapper closure, including redeclarations.
+    // Conversion diagnostics are derived from the unchanged AST by the adapter.
+    if (use == MetadataUse::Dump && d->getKind() != Decl::Function) return;
     if (d->isImplicit())
       return;
     switch (d->getKind()) {
@@ -274,7 +282,7 @@ struct Collector {
     if (d->getKind() != Decl::Function && d->getKind() != Decl::Var &&
         d->getKind() != Decl::ParmVar)
       return;
-    if (graph && d->getKind() == Decl::ParmVar) return;
+    if (use == MetadataUse::Graph && d->getKind() == Decl::ParmVar) return;
     auto pos = offset(d->getLocation());
     auto span = bytes(d->getSourceRange());
     if (!pos || !span)
@@ -320,7 +328,7 @@ struct Collector {
     }
     // Mirror indexUnitSymbols: automatic local variables do not participate
     // in cross-unit binding. Static locals and their owners must be retained.
-    if (graph && owner && d->getKind() == Decl::Var &&
+    if (use == MetadataUse::Graph && owner && d->getKind() == Decl::Var &&
         cast<VarDecl>(d)->getStorageClass() != SC_Static) return;
     if (d->getKind() == Decl::ParmVar && !owner)
       return;
@@ -442,8 +450,8 @@ public:
 };
 } // namespace
 
-ExtractionMetadata collectMetadata(clang::ASTContext &ctx, llvm::StringRef prefixFile, bool graph) {
-  Collector collector(ctx, prefixFile, graph);
+ExtractionMetadata collectMetadata(clang::ASTContext &ctx, llvm::StringRef prefixFile, MetadataUse use) {
+  Collector collector(ctx, prefixFile, use);
   Walker walker(collector);
   walker.setDeserialize(!prefixFile.empty());
   walker.Visit(ctx.getTranslationUnitDecl());

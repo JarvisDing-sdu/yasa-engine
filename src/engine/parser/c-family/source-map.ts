@@ -3,7 +3,9 @@ import * as path from 'path'
 export interface SourceOrigin {
   file: string
   line: number
+  /** System include for project selection, distinct from warning suppression. */
   system: boolean
+  systemDiagnostics?: true
   physicalFile?: string
 }
 
@@ -11,6 +13,8 @@ export interface SourceSegment {
   generatedStartLine: number
   generatedEndLine: number
   origin: SourceOrigin
+  /** An expanded line can contain tokens from several physical lines. */
+  continuations?: Record<number, [column: number, line: number][]>
 }
 
 /**
@@ -56,12 +60,125 @@ export function normalizeMarkerPaths(raw: string): string {
   })
 }
 
-export function decodeLineMarkers(raw: string, cwd: string): { text: string; sourceMap: SourceSegment[] } {
+// Clang can print the statement following a multiline macro on the same line
+// as the expansion. Only relocate a verbatim suffix after the matching ')'
+// when all intervening output rows are empty within this marker segment.
+function invocationSuffix(input: string[], first: number, end: number, lines: string[], output: number): [number, number] | undefined {
+  const start = /^[ \t]*[A-Za-z_]\w*[ \t]*\(/.exec(input[first - 1])
+  if (!start) return
+  let depth = 1
+  for (let i = first; i <= end; ++i) {
+    if (i > first && lines[output - 1 + i - first].trim()) return
+    const text = input[i - 1]
+    let quote = ''
+    for (let j = i === first ? start[0].length : 0; j < text.length; ++j) {
+      const ch = text[j]
+      if (quote) {
+        if (ch === '\\') ++j
+        else if (ch === quote) quote = ''
+      } else if (ch === '"' || ch === "'") {
+        if (ch === '"' && text[j - 1] === 'R') return
+        quote = ch
+      } else if (ch === '#' || ch === '\\' || (ch === '/' && (text[j + 1] === '*' || text[j + 1] === '/'))) {
+        return
+      } else if (ch === '(') ++depth
+      else if (ch === ')' && --depth === 0) {
+        if (i === first) return
+        const suffix = text.slice(j + 1).trim()
+        if (!/^[;{][ \t]*\S/.test(suffix) || /[#"'\\]|\/[/*]|\*\//.test(suffix)) return
+        const expanded = lines[output - 1].trimEnd()
+        if (expanded.endsWith(suffix)) return [expanded.length - suffix.length + 1, i]
+        return
+      }
+    }
+    if (quote) return
+  }
+}
+
+// Only consider primary source fragments that survived preprocessing
+// unchanged. Never read paths supplied by line markers or guess virtual rows.
+function indexContinuations(lines: string[], map: SourceSegment[], primary: { file: string; bytes: Buffer }): void {
+  if (!primary.bytes.includes(92) && !primary.bytes.includes(40)) return
+  const original = primary.bytes.toString('utf8')
+  if (/^[\t ]*#[\t ]*(?:line\b|\d)/m.test(original)) return
+  const input = original.split(/\r?\n/)
+  for (const segment of map) {
+    const { file, physicalFile, line, system } = segment.origin
+    if (system || file !== primary.file || file !== physicalFile) continue
+    const end = Math.min(input.length, line + segment.generatedEndLine - segment.generatedStartLine)
+    for (let i = Math.max(line, 1); i <= end; ++i) {
+      const output = i - line + segment.generatedStartLine
+      if (!input[i - 1].endsWith('\\')) {
+        if (i < end && lines[output - 1].trim() && !lines[output].trim()) {
+          const cut = invocationSuffix(input, i, end, lines, output)
+          if (cut) {
+            segment.continuations ??= {}
+            segment.continuations[output] = [cut]
+          }
+        }
+        continue
+      }
+      if (i === input.length) break
+      // A new marker can immediately follow the joined line. Only the first
+      // physical fragment needs a corresponding line in this output segment.
+      const first = i
+      while (i < input.length && input[i - 1].endsWith('\\')) ++i
+      const parts = input.slice(first - 1, i)
+      const expanded = lines[output - 1]
+      const cuts: [number, number][] = []
+      let cursor = 0
+      for (const [j, text] of parts.entries()) {
+        const part = j === parts.length - 1 ? text : text.slice(0, -1)
+        const literal = part.trim()
+        if (!literal || /[#"'\\]|\/[/*]|\*\//.test(literal)) break
+        if (j && !/[ \t]\\$/.test(parts[j - 1]) && !/^[ \t]/.test(text)) break
+        const prev = cursor
+        while (expanded[cursor] === ' ' || expanded[cursor] === '\t') ++cursor
+        if ((j && cursor === prev) || !expanded.startsWith(literal, cursor)) break
+        if (j) cuts.push([cursor + 1, first + j])
+        cursor += literal.length
+      }
+      if (cuts.length === parts.length - 1 && !expanded.slice(cursor).trim()) {
+        segment.continuations ??= {}
+        segment.continuations[output] = cuts
+      }
+    }
+  }
+}
+
+export function decodeLineMarkers(
+  raw: string,
+  cwd: string,
+  primary?: { file: string; bytes: Buffer },
+  dependencies?: { has(file: string): boolean; read(file: string): Buffer | undefined },
+): { text: string; sourceMap: SourceSegment[] } {
   const lines = raw.split('\n')
   const sourceMap: SourceSegment[] = []
   let physicalFile: string | undefined
-  const includeStack: Array<string | undefined> = []
+  let userInclude = false
+  const includeStack: Array<{ physicalFile?: string; userInclude: boolean }> = []
   let current: SourceSegment | undefined
+  const headerLines = new Map<string, string[]>()
+  // Clang propagates a wrapper's system_header diagnostic flag even to
+  // siblings included by name. Verify the physical directive and resolved
+  // path against the dependency snapshot before retaining a nested header.
+  function quotedChild(child: string, generated: number): boolean {
+    if (!dependencies || !current?.origin.systemDiagnostics || !physicalFile ||
+        current.origin.file !== physicalFile || !userInclude || !dependencies.has(child)) return false
+    const relative = path.relative(path.dirname(physicalFile), child)
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false
+    let source = headerLines.get(physicalFile)
+    if (!source) {
+      const bytes = dependencies.read(physicalFile)
+      if (!bytes) return false
+      const text = bytes.toString('utf8')
+      source = /^[\t ]*#[\t ]*(?:line\b|\d)/m.test(text) ? [] : text.split('\n')
+      headerLines.set(physicalFile, source)
+    }
+    const line = current.origin.line + generated - current.generatedStartLine
+    const quoted = /^[\t ]*#[\t ]*include[\t ]*"([^"\\]+)"[\t \r]*(?:\/\/.*)?$/.exec(source[line - 1] || '')
+    return !!quoted && quoted[1] === relative
+  }
   for (let index = 0; index < lines.length; index++) {
     const marker = /^#\s+(\d+)\s+"((?:\\.|[^"\\])*)"(.*)$/.exec(lines[index])
     if (!marker) continue
@@ -70,23 +187,37 @@ export function decodeLineMarkers(raw: string, cwd: string): { text: string; sou
     const flags = marker[3].trim().split(/\s+/)
     const virtual = filename.startsWith('<')
     const file = virtual ? filename : path.resolve(cwd, filename)
+    const markedSystem = flags.includes('3')
     // Enter/return markers describe the physical include stack even when the
     // return name is virtual (<command-line>) or changed by #line.
     if (flags.includes('1')) {
-      includeStack.push(physicalFile)
+      includeStack.push({ physicalFile, userInclude })
+      userInclude = !virtual && (!markedSystem || quotedChild(file, index + 1))
       if (!virtual) physicalFile = file
     } else if (flags.includes('2')) {
-      if (includeStack.length) physicalFile = includeStack.pop()
-      else if (!virtual) physicalFile = file
+      const parent = includeStack.pop()
+      if (parent) {
+        physicalFile = parent.physicalFile
+        userInclude = parent.userInclude
+      } else {
+        if (!virtual) physicalFile = file
+        userInclude = false
+      }
     } else if (!virtual && !physicalFile) physicalFile = file
+    // #pragma GCC system_header changes diagnostics part way through a user
+    // header. It does not turn that header into an external dependency. Prove
+    // ownership per inclusion, not by a global filename list or #line alias.
+    const warningOnly = markedSystem && userInclude && physicalFile === file && !virtual
     current = {
       generatedStartLine: index + 2,
       generatedEndLine: lines.length,
-      origin: { file, line: Number(marker[1]), system: virtual || flags.includes('3'), physicalFile },
+      origin: { file, line: Number(marker[1]), system: virtual || (markedSystem && !warningOnly), physicalFile },
     }
+    if (warningOnly) current.origin.systemDiagnostics = true
     sourceMap.push(current)
     lines[index] = lines[index].replace(/[^\r]/g, ' ')
   }
+  if (primary) indexContinuations(lines, sourceMap, primary)
   return { text: lines.join('\n'), sourceMap }
 }
 
@@ -94,9 +225,10 @@ export function decodeLineMarkers(raw: string, cwd: string): { text: string; sou
  * Compiler line markers do not establish original token columns.
  * @param map
  * @param line
+ * @param column Optional 1-based UTF-16 column in the generated line.
  * @returns {SourceOrigin | null} Original line without an unproven token column.
  */
-export function mapOrigin(map: SourceSegment[], line: number): SourceOrigin | null {
+export function mapOrigin(map: SourceSegment[], line: number, column?: number): SourceOrigin | null {
   let lo = 0
   let hi = map.length - 1
   while (lo <= hi) {
@@ -104,7 +236,15 @@ export function mapOrigin(map: SourceSegment[], line: number): SourceOrigin | nu
     const segment = map[mid]
     if (line < segment.generatedStartLine) hi = mid - 1
     else if (line > segment.generatedEndLine) lo = mid + 1
-    else return { ...segment.origin, line: segment.origin.line + line - segment.generatedStartLine }
+    else {
+      let original = segment.origin.line + line - segment.generatedStartLine
+      const cuts = segment.continuations?.[line]
+      if (cuts && column !== undefined) for (const [start, physical] of cuts) {
+        if (column < start) break
+        original = physical
+      }
+      return { ...segment.origin, line: original }
+    }
   }
   return null
 }

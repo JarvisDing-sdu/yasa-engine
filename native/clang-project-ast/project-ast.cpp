@@ -261,6 +261,9 @@ void writeRecordState(llvm::json::OStream &json, const clang::RecordDecl *record
     json.object([&] {
       if (nested) {
         json.attribute("kind", "RecordDecl");
+        // An unnamed tag has no stable spelling. Its semantic initializer
+        // refers to this definition in the current Clang invocation.
+        json.attribute("id", declId(nested));
         if (auto *name = nested->getIdentifier()) json.attribute("name", name->getName());
         writeRecordState(json, nested);
       } else {
@@ -361,7 +364,8 @@ public:
     const char *mode = std::getenv("YASA_CLANG_LAYOUT_STATE");
     const bool layoutState = mode && llvm::StringRef(mode) == "1";
     const char *nested = std::getenv("YASA_CLANG_NESTED_LAYOUTS");
-    const bool nestedState = layoutState && nested && llvm::StringRef(nested) == "1";
+    const bool nestedState = layoutState && nested &&
+        (llvm::StringRef(nested) == "1" || llvm::StringRef(nested) == "2");
     const char *ranges = std::getenv("YASA_CLANG_COMPACT_RANGES");
     cache.compactRanges = nestedState && ranges && llvm::StringRef(ranges) == "1";
     llvm::outs() << "{\"format\":\"yasa-project-ast\",\"version\":"
