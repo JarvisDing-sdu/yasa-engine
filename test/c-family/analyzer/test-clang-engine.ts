@@ -868,6 +868,424 @@ int main(void){${body}}`, false)
       }`)
   })
 
+  it('writes through named pointer views and follows rebinding without crossing receivers', () => {
+    checkValueFlow('named-pointer-view', `
+      template<class T> struct View {
+        T *data;
+        T& ref(int i) const { return data[i]; }
+      };
+      int main() {
+        char *a[3] = {}, *b[3] = {};
+        View<char*> x{a}, y{a};
+        int i = 0;
+        x.ref(i++) = mark_value();
+        observe_value(a[0]); // marked
+        observe_value(y.ref(0)); // marked
+        observe_value(x.ref(i)); // clear
+        x.data = b;
+        observe_value(x.ref(0)); // clear
+        x.ref(i) = mark_value();
+        observe_value(b[1]); // marked
+        observe_value(y.ref(1)); // clear
+        y.ref(0) = nullptr;
+        observe_value(a[0]); // clear
+        observe_value(x.ref(1)); // marked
+      }`)
+  })
+
+  it('connects explicit and bracketed vector references to direct and checked reads', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    checkValueFlow('vector-method-reference', `
+      #include <vector>
+      struct Cells {
+        std::vector<char*> data;
+        char*& operator[](int i) { return data.operator[](i); }
+        char*& cell(int i) { return data[i]; }
+      };
+      int main() {
+        Cells x{std::vector<char*>(3)}, y{std::vector<char*>(3)};
+        int i = 0;
+        x[i++] = mark_value();
+        observe_value(x.cell(0)); // marked
+        observe_value(x.data[0]); // marked
+        observe_value(y[0]); // clear
+        observe_value(x.data.at(i)); // clear
+        x.cell(i) = mark_value();
+        observe_value(x[1]); // marked
+        observe_value(x.data.operator[](1)); // marked
+        x.data.operator[](0) = nullptr;
+        observe_value(x[0]); // clear
+        observe_value(x.cell(1)); // marked
+      }`)
+  })
+
+  it('preserves a constant slot and an offset from the argument without replaying it', () => {
+    checkValueFlow('displaced-reference', `
+      template<class T> struct Cells {
+        T *data;
+        T& first(int) { return data[0]; }
+        T& after(int i) { return data[1 + i]; }
+        T& skip(int i) { return data[i + 2]; }
+      };
+      int main() {
+        char *a[5] = {};
+        Cells<char*> x{a};
+        int i = 0;
+        x.first(i++) = mark_value();
+        observe_value(a[0]); // marked
+        observe_value(a[1]); // clear
+        x.after(i++) = mark_value();
+        observe_value(a[1]); // clear
+        observe_value(a[2]); // marked
+        observe_value(a[3]); // clear
+        observe_value(x.skip(0)); // marked
+        x.skip(0) = nullptr;
+        observe_value(x.after(1)); // clear
+        observe_value(x.first(i)); // marked
+        x.skip(i) = mark_value();
+        observe_value(a[4]); // marked
+      }`)
+  })
+
+  it('keeps the original array behind a single inherited view with a reference alias', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    // The unspecialized template still has a dependent base. The concrete
+    // instantiation must connect the constructor, inherited pointer and slots.
+    checkValueFlow('inherited-array-view', `
+      template<class T> struct Read {
+        using value_type = T;
+        value_type const *base;
+        Read(value_type const *p) : base(p) {}
+        using view = T const&;
+        view operator[](int i) const { return base[i]; }
+      };
+      template<class T> struct Write: Read<T> {
+        using slot = T&;
+        Write(T *p) : Read<T>(p) {}
+        slot operator[](int i) { return const_cast<slot>(Read<T>::base[i]); }
+      };
+      int main() {
+        char *a[3] = {}, *b[3] = {};
+        Write<char*> x(a), y(b);
+        int i = 0;
+        x[i++] = mark_value();
+        observe_value(a[0]); // marked
+        observe_value(a[1]); // clear
+        observe_value(x[0]); // marked
+        observe_value(y[0]); // clear
+        observe_value(static_cast<const Read<char*>&>(x)[0]); // marked
+        y[i] = mark_value();
+        observe_value(b[1]); // marked
+        x[0] = nullptr;
+        observe_value(a[0]); // clear
+        observe_value(y[1]); // marked
+      }`, true, 'partial')
+  })
+
+  it('distinguishes the old pointer in a postfix access from its updated position in C and C++', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('pointer-cursor-' + cpp, `
+        int main(void) {
+          char *a[4] = {0, 0, 0, 0};
+          char **p = a;
+          char **copy = p;
+          *p++ = mark_value();
+          observe_value(a[0]); // marked
+          observe_value(a[1]); // clear
+          observe_value(*copy); // marked
+          observe_value(*p); // clear
+          *++p = mark_value();
+          observe_value(a[2]); // marked
+          observe_value(a[3]); // clear
+          observe_value(*p--); // marked
+          observe_value(*p); // clear
+          observe_value(*--p); // marked
+          *p = 0;
+          observe_value(a[0]); // clear
+          observe_value(a[2]); // marked
+          return 0;
+        }`, cpp)
+    }
+  })
+
+  it('shares cells while preserving copied pointer positions, subscripts and a one-past step', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('pointer-copy-' + cpp, `
+        int main(void) {
+          char *a[3] = {0, 0, 0}, *b[3] = {0, 0, 0};
+          char **p = a;
+          ++p;
+          char **q = p++;
+          *q = mark_value();
+          observe_value(a[0]); // clear
+          observe_value(a[1]); // marked
+          observe_value(*p); // clear
+          observe_value(q[0]); // marked
+          int i = 1;
+          q[i++] = mark_value();
+          observe_value(a[2]); // marked
+          observe_value(*p++); // marked
+          *--p = 0;
+          observe_value(q[1]); // clear
+          observe_value(q[0]); // marked
+          p = b;
+          p[i] = mark_value();
+          observe_value(b[1]); // clear
+          observe_value(b[2]); // marked
+          observe_value(a[2]); // clear
+          observe_value(*q); // marked
+          return 0;
+        }`, cpp)
+    }
+  })
+
+  it('preserves the array origin and offset across pointer arithmetic and helper calls', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('pointer-shift-' + cpp, `
+        static void put(char **slot, char *value) { *slot = value; }
+        static char *take(char **start, int n) { return start[n]; }
+        int main(void) {
+          char *a[4] = {0, 0, 0, 0};
+          int i = 1;
+          char **p = a + i++;
+          put(p, mark_value());
+          observe_value(a[0]); // clear
+          observe_value(a[1]); // marked
+          observe_value(take(p, 0)); // marked
+          observe_value(*(a + i)); // clear
+          char **q = 2 + p;
+          *(q - 1) = mark_value();
+          observe_value(a[2]); // marked
+          observe_value(a[3]); // clear
+          observe_value(take(p, 1)); // marked
+          *p = 0;
+          observe_value(*(q - 2)); // clear
+          observe_value(*(p + 1)); // marked
+          return 0;
+        }`, cpp)
+    }
+  })
+
+  it('copies the right slots through post-increments in short counted loops', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('pointer-loop-' + cpp, `
+        int main(void) {
+          char *a[3] = {0, 0, 0}, *b[3] = {0, 0, 0};
+          a[1] = mark_value();
+          char **src = a, **dst = b;
+          for (int i = 0; i < 2; ++i) *dst++ = *src++;
+          observe_value(b[0]); // clear
+          observe_value(b[1]); // marked
+          observe_value(b[2]); // clear
+          *dst = mark_value();
+          observe_value(b[2]); // marked
+          observe_value(*src); // clear
+          for (int j = 1; j > 0; --j) *--dst = 0;
+          observe_value(b[1]); // clear
+          observe_value(a[1]); // marked
+          observe_value(b[2]); // marked
+          return 0;
+        }`, cpp)
+    }
+  })
+
+  it('keeps the location of an addressed array element through compound pointer steps', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('pointer-address-' + cpp, `
+        int main(void) {
+          char *a[4] = {0, 0, 0, 0};
+          int i = 1;
+          char **p = &a[i++];
+          *p = mark_value();
+          observe_value(a[0]); // clear
+          observe_value(a[1]); // marked
+          observe_value(p[0]); // marked
+          char **old = p;
+          p += i;
+          *p = mark_value();
+          observe_value(a[2]); // clear
+          observe_value(a[3]); // marked
+          p -= 1;
+          observe_value(*p); // clear
+          observe_value(*(p - 1)); // marked
+          char **r = &old[2];
+          *r = 0;
+          observe_value(a[3]); // clear
+          observe_value(*old); // marked
+          return 0;
+        }`, cpp)
+    }
+  })
+
+  it('resolves a reference view relative to a copied and shifted pointer', () => {
+    checkValueFlow('shifted-window', `
+      struct Window {
+        char **data;
+        char *&ref(int i) const { return data[i]; }
+        char *&next(int i) const { return data[1 + i]; }
+      };
+      int main() {
+        char *a[4] = {};
+        char **p = a;
+        ++p;
+        Window w{p};
+        ++p;
+        w.ref(0) = mark_value();
+        observe_value(a[0]); // clear
+        observe_value(a[1]); // marked
+        observe_value(w.ref(0)); // marked
+        observe_value(*p); // clear
+        *p = mark_value();
+        observe_value(w.next(0)); // marked
+        observe_value(w.ref(1)); // marked
+        w.next(0) = nullptr;
+        observe_value(a[2]); // clear
+        observe_value(w.ref(0)); // marked
+      }`)
+  })
+
+  it('keeps boolean indices and their negations on opposite slots without replaying side effects', () => {
+    checkValueFlow('boolean-slots', `
+      struct Slots {
+        char *data[2];
+        char *&operator[](int n) { return data[n]; }
+      };
+      int main() {
+        Slots x{};
+        bool second = true;
+        x[second] = mark_value();
+        observe_value(x.data[1]); // marked
+        observe_value(x[!second]); // clear
+        observe_value(x[1]); // marked
+        x[!second] = mark_value();
+        observe_value(x.data[0]); // marked
+        int k = 2;
+        x[k++ == 2] = nullptr;
+        observe_value(x[1]); // clear
+        observe_value(x[k == 2]); // marked
+        observe_value(x[k != 2]); // clear
+        x[!k] = nullptr;
+        observe_value(x[0]); // clear
+        x[false] = mark_value();
+        observe_value(x[1]); // clear
+        observe_value(x.data[0]); // marked
+      }`)
+  })
+
+  it('binds a local array reference to the original element, even across a forwarded write', () => {
+    checkValueFlow('element-binding', `
+      void put(char *&x) { x = mark_value(); }
+      int main() {
+        char *a[3] = {}, *b[3] = {};
+        int i = 0;
+        char **p = a;
+        char *&ref = p[i++];
+        p = b;
+        put(ref);
+        observe_value(a[0]); // marked
+        observe_value(a[1]); // clear
+        observe_value(b[0]); // clear
+        observe_value(ref); // marked
+        auto copy = ref;
+        a[0] = nullptr;
+        observe_value(copy); // marked
+        observe_value(ref); // clear
+        a[i] = mark_value();
+        observe_value(a[1]); // marked
+        observe_value(a[2]); // clear
+        {
+          auto& ref = b[1];
+          ref = mark_value();
+        }
+        observe_value(b[1]); // marked
+        observe_value(ref); // clear
+      }`)
+  })
+
+  it('keeps a local checked reference and a method reference live across reads and resets', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    checkValueFlow('accessor-binding', `
+      #include <vector>
+      struct Buffer {
+        char *items[3];
+        char*& get(int i) { return items[i + 1]; }
+      };
+      int main() {
+        Buffer buf{};
+        int i = 0;
+        auto& slot = buf.get(i++);
+        slot = mark_value();
+        observe_value(buf.items[0]); // clear
+        observe_value(buf.items[1]); // marked
+        observe_value(buf.get(i)); // clear
+        buf.items[1] = nullptr;
+        observe_value(slot); // clear
+        std::vector<char*> v(3);
+        auto& cell = v.at(i++);
+        cell = mark_value();
+        observe_value(v[1]); // marked
+        observe_value(v[0]); // clear
+        observe_value(v[i]); // clear
+        v[1] = nullptr;
+        observe_value(cell); // clear
+        v[1] = mark_value();
+        observe_value(cell); // marked
+      }`)
+  })
+
+  it('interprets negative subscripts relative to the current pointer in both languages', () => {
+    for (const cpp of [false, true]) {
+      checkValueFlow('pointer-back-' + cpp, `
+        int main(void) {
+          char *a[4] = {0, 0, 0, 0};
+          char **end = a + 4;
+          end[-2] = mark_value();
+          observe_value(a[2]); // marked
+          observe_value(a[1]); // clear
+          observe_value(end[-1]); // clear
+          observe_value(*(end + (-2))); // marked
+          char **mid = end - 2;
+          mid[-1] = mark_value();
+          observe_value(a[1]); // marked
+          observe_value(end[-3]); // marked
+          observe_value(mid[-2]); // clear
+          end[-2] = 0;
+          observe_value(*mid); // clear
+          observe_value(*(mid - 1)); // marked
+          return 0;
+        }`, cpp)
+    }
+  })
+
+  it('binds the derived scalar field of an empty-base specialization to its own receiver', () => {
+    checkValueFlow('own-field-view', `
+      struct Tag {};
+      template<class T> struct Cell : Tag {
+        T item;
+        T& slot();
+        const T& read() const { return item; }
+      };
+      template<class T> T& Cell<T>::slot() { return item; }
+      int main() {
+        Cell<char*> a{}, b{};
+        a.slot() = mark_value();
+        observe_value(a.item); // marked
+        observe_value(b.item); // clear
+        observe_value(a.read()); // marked
+        auto& x = a.slot();
+        auto copy = x;
+        x = nullptr;
+        observe_value(a.item); // clear
+        observe_value(copy); // marked
+        a.item = mark_value();
+        observe_value(x); // marked
+        b.slot() = x;
+        a.slot() = nullptr;
+        observe_value(x); // clear
+        observe_value(b.item); // marked
+      }`)
+  })
+
   it('uses the same cells for indexed and checked reads without running an index twice', () => {
     checkValueFlow('sequence-value-positions', `
       #include <vector>

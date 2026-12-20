@@ -250,6 +250,10 @@ function validTree(root: unknown, bytes: number, compact: boolean): root is Nati
           node.inner[0]?.kind !== 'ImplicitCastExpr' || ref?.id !== key.method ||
           ref.kind !== 'CXXMethodDecl' || ref.name !== 'operator[]') return false
     }
+    if (node.yasaReturnsLValue !== undefined && (node.kind !== 'CXXMethodDecl' || node.yasaReturnsLValue !== true ||
+        node.yasaVirtual !== false || node.isImplicit || node.storageClass === 'static' ||
+        typeof node.id !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(node.id) ||
+        typeof node.type?.qualType !== 'string')) return false
     if (node.yasaSequenceElement !== undefined && (node.kind !== 'CXXMethodDecl' ||
         !['operator[]', 'at'].includes(node.name) || !['vector', 'array', 'basic_string'].includes(node.yasaSequenceElement) ||
         typeof node.id !== 'string' || !/^0x[1-9a-f][0-9a-f]*$/.test(node.id) || node.yasaVirtual !== false ||

@@ -16,8 +16,9 @@ const { executeViaEntryPointExecutor } =
 const { handleException } = require('../../common/exception-handler')
 const { applyCLibraryModel } = require('./builtins/c-builtins')
 const StateUtil = require('../../../util/state-util')
-import { stringContent, supportsIndexedAssignment, usesReceiverElements } from '../../../parser/c-family/indexed-reference'
-import { foldConstant, countedLoopTest, proveTailSteps, maxTailSteps, type TailSteps } from './c-const-eval'
+import { stringContent, supportsIndexedAssignment, usesReceiverElements, type StorageIndex } from '../../../parser/c-family/indexed-reference'
+import { BinaryExprValue } from '../../common/value/binary-expr'
+import { foldConstant, countedLoopTest, fitsLoopBudget, proveTailSteps, maxTailSteps, type TailSteps } from './c-const-eval'
 const { CTypeIndex } = require('./c-types')
 const { CCallbackIndex } = require('./c-callbacks')
 const { recordCallbackBranchEnd, snapshotCallback } = require('../../common/memStateBVT')
@@ -70,6 +71,19 @@ function stripCasts(node: any): any {
   let current = node
   while (current?.type === 'CastExpression') current = current.expression
   return current
+}
+
+// Only inspect evaluated operands. Re-executing the expression for an
+// index like slots[i++ == 1] would advance the counter twice.
+function booleanIndex(value: any): number | undefined {
+  if (!value || value.taint?.isTaintedRec) return
+  const literal = (x: any) => x?.type === 'Literal' && !x.taint?.isTaintedRec &&
+    (typeof x.value === 'boolean' || (Number.isSafeInteger(x.value) && x.value >= 0 && x.value <= 32767))
+  if (literal(value)) return Number(!!value.value)
+  if (value.type === 'UnaryExpression' && value.operator === '!' && literal(value.argument))
+    return Number(!value.argument.value)
+  if (value.type === 'BinaryExpression' && ['==', '!='].includes(value.operator) &&
+      literal(value.left) && literal(value.right)) return foldConstant(value)
 }
 
 /**
@@ -171,6 +185,7 @@ type ScopeSnapshot = Array<{ scope: any; fields: Map<string, any> }>
 
 /** A variable binding, or a member of the receiver evaluated when its address was taken. */
 type CLocation = { scope: any; node: any; member?: boolean }
+type ArrayCursor = { array: any; offset: number; length: number; type: string }
 
 /** 分支（if 的两臂、switch 的 case）执行结束时的控制流状态 */
 interface BranchResult {
@@ -206,12 +221,6 @@ function containsLabel(node: any, labels: Set<string>): boolean {
     if (node.type === 'WhileStatement') return containsLabel(node.body, labels)
   }
   return false
-}
-
-function isIntegerUpdate(node: any): boolean {
-  return (node?.operator === '++' || node?.operator === '--') && node.argument?.type === 'Identifier' &&
-    node._meta?.clang?.kind === 'UnaryOperator' && !/\bvolatile\b/.test(node.argument._meta?.clang?.type || '') &&
-    /^(?:unsigned )?(?:int|long|long long|short)$/.test(node._meta.clang.type)
 }
 
 /**
@@ -354,10 +363,23 @@ class CAnalyzer extends Analyzer {
   /** Follow the same storage as direct field and field[row].field[column]
    * access. The path refers to arguments already evaluated by the call. */
   private storageCell(node: any, args: any, state: any): any {
-    const path: (string | number)[] = node._meta.clangStoragePath
+    const path: (string | StorageIndex)[] = node._meta.clangStoragePath
     const write = this.indexedWrite?.call === node ? this.indexedWrite : undefined
-    const lookup = (part: number | string) => {
+    const lookup = (part: StorageIndex | string) => {
       if (typeof part === 'string') return { type: 'Identifier', name: part, loc: node.loc }
+      if (typeof part === 'object') {
+        const literal = (n: number) => new PrimitiveValue(args?.receiver?.qid, '<index_' + n + '>', n, 'number', 'Literal', node.loc)
+        if ('constant' in part) return literal(part.constant)
+        const arg = this.cellIndex(node.arguments[part.argument], args?.args?.[part.argument]?.value)
+        if (!arg) return
+        const next = arg.type === 'Literal' && Number.isSafeInteger(arg.value) ? arg.value + part.offset : undefined
+        if (next !== undefined && next >= 0 && next <= 32767 && !arg.taint?.isTaintedRec) return literal(next)
+        // The argument was already evaluated. Keep a symbolic sum for an
+        // unknown or target-dependent index, not an alias for the argument.
+        const sum = new BinaryExprValue(arg.qid, '+', arg, literal(part.offset), node, node.loc)
+        if (arg.taint?.isTaintedRec) sum.taint?.mergeFrom([arg])
+        return sum
+      }
       const arg = args?.args?.[part]?.value
       const projection = node._meta.clangIndexProjection
       if (projection && arg) return this.getMemberValueNoCreate(arg, { type: 'Identifier', name: projection.field }, state)
@@ -387,8 +409,13 @@ class CAnalyzer extends Analyzer {
 
   // Looking up a missing concrete cell must not copy labels from a different
   // key. Keep the general read when an aggregate or a symbolic update applies.
-  private readIndexedCell(storage: any, index: any, state: any): any {
+  protected readIndexedCell(storage: any, index: any, state: any): any {
     if (!storage || !index) return new UndefinedValue()
+    const cell = this.cursorSubscript(storage, index, state)
+    if (cell) {
+      storage = cell.scope
+      index = cell.node
+    }
     if ((storage.vtype === 'object' || storage.vtype === 'array') && index.type === 'Literal' &&
         (Number.isSafeInteger(index.value) || typeof index.value === 'string') &&
         !storage.updates?.size && !storage.taint?.hasTags() &&
@@ -396,14 +423,40 @@ class CAnalyzer extends Analyzer {
     return this.getMemberValueNoCreate(storage, index, state) ?? new UndefinedValue()
   }
 
+  private indexedTarget(node: any, receiver: any, state: any): any {
+    if (node._meta?.clangStoragePath) return receiver
+    return this.indexedElements(usesReceiverElements(node) ? receiver : this.indexedStorage(receiver, node, state, true))
+  }
+
+  // Capture the same evaluated operands as an immediate indexed write.
+  // The initializer still runs exactly once through the declaration hooks.
+  protected declareElement(scope: any, node: any, state: any): { value: any; storage?: any; index?: any } {
+    const init = node.init
+    if (config.makeAllCG) return { value: super.processVariableDeclaration(scope, node, state) }
+    if (init.type === 'MemberAccess') {
+      const storage = this.processInstruction(scope, init.object, state)
+      const index = this.processInstruction(scope, init.property, state)
+      const captured = { ...init, object: storage, property: index }
+      const value = super.processVariableDeclaration(scope, { ...node, init: captured }, state)
+      return { value, storage, index }
+    }
+    const previous = this.indexedWrite
+    const location: NonNullable<typeof this.indexedWrite> = { call: init }
+    this.indexedWrite = location
+    try {
+      const value = super.processVariableDeclaration(scope, node, state)
+      const { receiver, index } = location
+      const storage = receiver && index && this.indexedTarget(init, receiver, state)
+      return { value, storage, index }
+    } finally {
+      this.indexedWrite = previous
+    }
+  }
+
   saveVarInScope(scope: any, node: any, value: any, state: any, oldValue: any = null): any {
     const write = this.indexedWrite
     if (write && write.call === node && write.receiver && write.index) {
-      if (node._meta?.clangStoragePath) return this.saveVarInScopeRec(write.receiver, write.index, value, state)
-      if (usesReceiverElements(node))
-        return this.saveVarInScopeRec(this.indexedElements(write.receiver), write.index, value, state)
-      const storage = this.indexedStorage(write.receiver, node, state, true)
-      return this.saveVarInScopeRec(this.indexedElements(storage), write.index, value, state)
+      return this.saveVarInScopeRec(this.indexedTarget(node, write.receiver, state), write.index, value, state)
     }
     return super.saveVarInScope(scope, node, value, state, oldValue)
   }
@@ -434,6 +487,73 @@ class CAnalyzer extends Analyzer {
   // A decayed array can be passed through a formal or a copied pointer field.
   // Track storage by the evaluated value, never by a parameter or field name.
   private readonly arrayStorage = new WeakMap<object, CLocation>()
+  // The value of a pointer is copied independently of the array it addresses.
+  // Never update a cursor in place: aliases and postfix results retain their position.
+  private arrayCursors?: WeakMap<object, ArrayCursor>
+  private cursorSequence = 0
+
+  private arrayCursor(value: any, node: any): ArrayCursor | undefined {
+    if (config.makeAllCG || !value || this.addresses.has(value)) return
+    const spelling = node?._meta?.clang?.type
+    if (!spelling?.endsWith('*') || /\bvolatile\b/.test(spelling)) return
+    const type = spelling.replace(/\s*\*/g, '*')
+    const known = this.arrayCursors?.get(value)
+    if (known) return known.type === type ? known : undefined
+    const init = value.ast?.node?._meta
+    if (!init?.isArray || value.vtype !== 'object') return
+    const extent = /^([^()[\]]+)\[([1-9]\d*)\]$/.exec(init.clang?.type || '')
+    if (!extent || !Number.isSafeInteger(Number(extent[2])) ||
+        (extent[1] + '*').replace(/\s*\*/g, '*') !== type) return
+    return { array: value, offset: 0, length: Number(extent[2]), type }
+  }
+
+  private arrayPointee(value: any, node: any, state: any): CLocation | undefined {
+    const cursor = this.arrayCursor(value, node)
+    return cursor && this.cursorCell(cursor, 0, node, state)
+  }
+
+  // Create a fresh pointer value while keeping the same storage. A one-past
+  // position is valid here, but cursorCell never dereferences it.
+  private shiftedCursor(scope: any, value: any, node: any, delta: number, result?: any): any {
+    const cursor = this.arrayCursor(value, node)
+    if (!cursor) return
+    const offset = cursor.offset + delta
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > cursor.length) return
+    const updated = result ?? new ObjectValue(scope.qid, { sid: '<cursor_' + ++this.cursorSequence + '>', parent: scope })
+    this.arrayCursors ??= new WeakMap()
+    this.arrayCursors.set(updated, { ...cursor, offset })
+    return updated
+  }
+
+  private cursorCell(cursor: ArrayCursor, relative: number, node: any, state: any): CLocation | undefined {
+    const offset = cursor.offset + relative
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= cursor.length) return
+    const array = this.readArrayAlias(cursor.array, state)
+    const index = new PrimitiveValue(array.qid, '<index_' + offset + '>', offset, 'number', 'Literal', node.loc)
+    return { scope: array, node: index, member: true }
+  }
+
+  // p[k] and *(p + k) share a location. At this layer both the pointer and
+  // subscript have already been evaluated (including a postfix k++).
+  private cursorSubscript(scope: any, node: any, state: any): CLocation | undefined {
+    const cursor = this.arrayCursors?.get(scope)
+    if (!cursor || !node) return
+    // A negative subscript can be valid, including from the one-past position.
+    // Fold the evaluated signed expression only, then check the absolute slot.
+    const index = this.cellIndex(node.ast?.node, node)
+    if (index?.type === 'Literal' && Number.isSafeInteger(index.value) && !index.taint?.isTaintedRec)
+      return this.cursorCell(cursor, index.value, index, state)
+  }
+
+  getMemberValue(scope: any, node: any, state: any, filter: any = null): any {
+    const cell = this.cursorSubscript(scope, node, state)
+    return cell ? super.getMemberValue(cell.scope, cell.node, state, filter) : super.getMemberValue(scope, node, state, filter)
+  }
+
+  saveVarInScopeRec(scope: any, node: any, value: any, state: any): any {
+    const cell = this.cursorSubscript(scope, node, state)
+    return cell ? super.saveVarInScopeRec(cell.scope, cell.node, value, state) : super.saveVarInScopeRec(scope, node, value, state)
+  }
 
   private readArrayAlias(value: any, state: any): any {
     const target = this.arrayStorage.get(value)
@@ -784,9 +904,22 @@ class CAnalyzer extends Analyzer {
     }
     // Clang represents built-in prefix and postfix updates with the same
     // UnaryOperator. Preserve the old value for i++ and commit exactly one write.
-    if (isIntegerUpdate(node) && !state.einfo?.loop_stack?.length) {
+    const builtinUpdate = (node.operator === '++' || node.operator === '--') &&
+      node.argument?.type === 'Identifier' && node._meta?.clang?.kind === 'UnaryOperator' &&
+      !/\bvolatile\b/.test(node.argument._meta?.clang?.type || '')
+    const pointerUpdate = builtinUpdate && !config.makeAllCG && node._meta.clang.type?.endsWith('*')
+    const integerUpdate = builtinUpdate && /^(?:unsigned )?(?:int|long|long long|short)$/.test(node._meta.clang.type)
+    const loops = state.einfo?.loop_stack
+    const bounded = pointerUpdate && loops?.length === 1 && fitsLoopBudget(loops[0])
+    if ((pointerUpdate || integerUpdate) && (!loops?.length || bounded)) {
       const symbolic = super.processUnaryExpression(scope, node, state)
       const current: any = symbolic.argument
+      if (pointerUpdate) {
+        const updated = this.shiftedCursor(scope, current, node.argument, node.operator === '++' ? 1 : -1)
+        if (!updated) return symbolic
+        this.saveVarInScope(scope, node.argument, updated, state, current)
+        return node.isSuffix ? current : updated
+      }
       if (current?.type !== 'Literal' || !Number.isSafeInteger(current.value) || current.taint?.isTaintedRec) return symbolic
       const next = current.value + (node.operator === '++' ? 1 : -1)
       // Only fold inside the range guaranteed even for a 16-bit int.
@@ -820,6 +953,10 @@ class CAnalyzer extends Analyzer {
 
   override processCastExpression(scope: any, node: any, state: any): any {
     const value = super.processCastExpression(scope, node, state)
+    if (node._meta?.clangBooleanIndex) {
+      const key = booleanIndex(value)
+      if (key !== undefined) return new PrimitiveValue(scope.qid, '<bool_index>', key, 'number', 'Literal', node.loc)
+    }
     const bits = node._meta?.clangSignedIndexBits
     if ((bits === 8 || bits === 16 || bits === 32) && value?.type === 'Literal' &&
         Number.isSafeInteger(value.value)) {
@@ -1214,6 +1351,13 @@ class CAnalyzer extends Analyzer {
       this.materializeMember(scope, node.left.object, state)
     }
     const value = super.processAssignmentExpression(scope, node, state)
+    // Retain the exact value saved and reported by the shared evaluator.
+    if (!config.makeAllCG && (node.operator === '+=' || node.operator === '-=') &&
+        node.left?.type === 'Identifier' && node._meta?.clang?.kind === 'CompoundAssignOperator' &&
+        node._meta.clang.type?.endsWith('*') && value?.right?.type === 'Literal' &&
+        Number.isSafeInteger(value.right.value) && !value.right.taint?.isTaintedRec) {
+      this.shiftedCursor(scope, value.left, node.left, node.operator === '+=' ? value.right.value : -value.right.value, value)
+    }
     if (config.makeAllCG && node.operator === '=') {
       const left = node.left
       if (left?.object?.type === 'ThisExpression' && left.property?._meta?.clangDeclarationId)
@@ -1262,7 +1406,7 @@ class CAnalyzer extends Analyzer {
       }
     }
     const pointerValue = this.processInstruction(scope, pointerNode, state)
-    const pointee = pointerValue && typeof pointerValue === 'object' ? this.pointees.get(pointerValue) : undefined
+    const pointee = this.pointees.get(pointerValue) ?? this.arrayPointee(pointerValue, pointerNode, state)
     value = SourceLine.addSrcLineInfo(value, node, node.loc?.sourcefile, 'Var Pass:', AstUtil.prettyPrintAST(node.left))
     const leftType = this.types.typeOf(node.left)
     if (
@@ -1306,11 +1450,17 @@ class CAnalyzer extends Analyzer {
     const target = stripCasts(node?.argument)
     const targetType = this.types.typeOf(target)
     let location: CLocation = { scope, node: target }
-    if (this.languageId === 'c' && target?.type === 'MemberAccess') {
+    const arrayElement = !config.makeAllCG && node._meta?.clang?.kind === 'UnaryOperator' &&
+      target === node.argument && target?.computed && target._meta?.clang?.kind === 'ArraySubscriptExpr'
+    if ((this.languageId === 'c' || arrayElement) && target?.type === 'MemberAccess') {
       // &a[f()] evaluates a and f() once. Dereferencing that address later
       // reads the current element of the captured array, even if a was rebound.
       const receiver = this.processInstruction(scope, target.object, state)
       const key = target.computed ? this.processInstruction(scope, target.property, state) : target.property
+      if (arrayElement && key?.type === 'Literal' && Number.isSafeInteger(key.value) && !key.taint?.isTaintedRec) {
+        const pointer = this.shiftedCursor(scope, receiver, node, key.value)
+        if (pointer) return pointer
+      }
       location = { scope: receiver, node: key, member: true }
     }
     if (isLocation(target) && (node._meta?.clangHeapReference ||
@@ -1816,6 +1966,19 @@ class CAnalyzer extends Analyzer {
       }
     }
     const result = super.processBinaryExpression(scope, node, state)
+    // Clang's result type distinguishes pointer +/- integer from a pointer
+    // difference. The operands have already been evaluated, including i++.
+    if (!config.makeAllCG && (node.operator === '+' || node.operator === '-') &&
+        node._meta?.clang?.kind === 'BinaryOperator' && node._meta.clang.type?.endsWith('*')) {
+      const left = this.cellIndex(node.left, result.left)
+      const reversed = node.operator === '+' && left?.type === 'Literal'
+      const step = reversed ? left : this.cellIndex(node.right, result.right)
+      if (step?.type === 'Literal' && Number.isSafeInteger(step.value) && !step.taint?.isTaintedRec) {
+        const ptr = this.shiftedCursor(scope, reversed ? result.right : result.left, node,
+          node.operator === '+' ? step.value : -step.value)
+        if (ptr) return ptr
+      }
+    }
     return this.propagateNumeric(result, [result?.left, result?.right])
   }
 
@@ -1916,10 +2079,11 @@ class CAnalyzer extends Analyzer {
   private runLoopRounds(scope: any, node: any, state: any, postTest: boolean): void {
     let entered = postTest
     let exitReasons: Set<Abrupt> | undefined
+    const useCounter = this.languageId === 'c' || (!config.makeAllCG && fitsLoopBudget(node))
     for (let round = 0; round < 2; round++) {
       if (!(postTest && round === 0)) {
         const test = node.test ? foldConstant(node.test) ??
-          (this.languageId === 'c' ? countedLoopTest(node, round) : undefined) : 1
+          (useCounter ? countedLoopTest(node, round) : undefined) : 1
         if (node.test) this.processInstruction(scope, node.test, state)
         if (test === 0) break
         if (round === 0 && test !== undefined) entered = true
@@ -1983,7 +2147,7 @@ class CAnalyzer extends Analyzer {
    */
   override processDereferenceExpression(scope: any, node: any, state: any): any {
     const value = super.processDereferenceExpression(scope, node, state)
-    const pointee = value && typeof value === 'object' ? this.pointees.get(value) : undefined
+    const pointee = this.pointees.get(value) ?? this.arrayPointee(value, node.argument, state)
     // A stored location such as (*anchor)->next can refer back to itself after
     // anchor is reassigned. Keep the known value at that edge of the cycle.
     if (!pointee || this.resolvingPointees.has(pointee)) return value

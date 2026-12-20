@@ -41,6 +41,9 @@ def check_tu(exe, driver, root, name, capabilities):
 static int local(int a) { return a + 1; }
 template<class T> T identity(T v) { return v; }
 struct C { int method(); int twice(int v) { int tmp = v; static int count; return tmp + count; } }; C obj;
+struct Ref { using slot = int&; slot element(int); };
+struct Val { using slot = int; slot element(int); };
+struct Vol { using slot = volatile int&; slot element(int); };
 int padded[4] = {obj.method(), obj.method()};
 unsigned long str_size = sizeof(std::__cxx11::basic_string<char>) + sizeof(MyString);
 int OUT(int a) { return wrapper(local(identity(a))) + safe<5> + flag<5> + plain<255>; }
@@ -87,6 +90,10 @@ int OUT(int a) { return wrapper(local(identity(a))) + safe<5> + flag<5> + plain<
     assert any(ref["name"] == "local" and ref["declarationId"] == local["id"] for ref in metadata["references"])
     # IDs in the native AST and metadata have to agree within THIS translation unit.
     tree = json.loads((target / "tree.json").read_bytes())
+    results = {t["name"]: m.get("yasaReturnsLValue", False) for t in children(tree)
+               if t.get("kind") == "CXXRecordDecl" and t.get("name") in {"Ref", "Val", "Vol"}
+               for m in t.get("inner", []) if m.get("name") == "element"}
+    assert results == {"Ref": True, "Val": False, "Vol": False}, results
     assert any(n.get("name") == "local" and n.get("id") == local["id"] for n in children(tree))
     twice = next(n for n in children(tree) if n.get('name') == 'twice' and n.get('kind') == 'CXXMethodDecl')
     locals_ = {n['name']: n.get('functionId') for n in decls if n['name'] in ('tmp', 'count')}

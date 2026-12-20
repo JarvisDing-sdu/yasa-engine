@@ -3,7 +3,7 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import { spawnSync } from 'child_process'
-import { stringifyDeepJson } from '../../../src/util/deep-json'
+import { deepJsonChunks, stringifyDeepJson } from '../../../src/util/deep-json'
 
 const ENGINE = path.resolve(__dirname, '../../..')
 
@@ -19,6 +19,18 @@ describe('deep AST JSON export', function () {
     cyclic.child.parent = cyclic
     assert.strictEqual(stringifyDeepJson(cyclic, skipParent), JSON.stringify(cyclic, skipParent))
     assert.throws(() => { const cycle: any = {}; cycle.self = cycle; stringifyDeepJson(cycle) }, TypeError)
+  })
+
+  it('streams wide arrays without losing order, Unicode, shared nodes or cycle checks', () => {
+    const shared = { name: '字段 🟢', value: 9 }
+    const values: any[] = Array.from({ length: 18000 }, (_, i) => i % 2 ? i : shared)
+    values.push(undefined, null, { toJSON: (key: string) => key })
+    const chunks = Array.from(deepJsonChunks({ values }))
+    assert.ok(chunks.length > 2)
+    assert.strictEqual(chunks.join(''), JSON.stringify({ values }))
+    assert.strictEqual(stringifyDeepJson(undefined), undefined)
+    values.push(values)
+    assert.throws(() => Array.from(deepJsonChunks(values)), TypeError)
   })
 
   it('exports every node of a deeply nested C expression', () => {

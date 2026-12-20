@@ -2,6 +2,10 @@
 export const stringContent = { type: 'Identifier', name: '<std::basic_string.content>' } as const
 export const stringElements = { type: 'Identifier', name: '<std::basic_string.elements>' } as const
 
+// Numeric path components select already-evaluated arguments. A literal
+// subscript (including zero) must never be confused with an argument number.
+export type StorageIndex = number | { constant: number } | { argument: number; offset: number }
+
 /** Only the native compiler can supply the target widths. Validate the
  * operand types as well, including desugared typedefs. */
 export function signedIndexWidth(node: any): 8 | 16 | 32 | undefined {

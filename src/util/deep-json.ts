@@ -5,6 +5,14 @@
  * @returns The serialized value, or undefined for an unsupported root value.
  */
 export function stringifyDeepJson(root: unknown, replacer?: (key: string, value: any) => any): string | undefined {
+  const parts = Array.from(deepJsonChunks(root, replacer))
+  return parts.length ? parts.join('') : undefined
+}
+
+/** Emit complete JSON tokens in batches. A wide AST can exceed V8's maximum
+ * string length even when each individual literal is small. Keep the stack
+ * and cycle check across chunks, including the active parent array. */
+export function* deepJsonChunks(root: unknown, replacer?: (key: string, value: any) => any): Generator<string> {
   type Frame = { value: any; keys: string[]; index: number; first: boolean; array: boolean }
   const active = new Set<object>()
   const frames: Frame[] = []
@@ -35,9 +43,13 @@ export function stringifyDeepJson(root: unknown, replacer?: (key: string, value:
   }
 
   const value = prepare({ '': root }, '')
-  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') return undefined
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') return
   append(value)
   while (frames.length) {
+    if (chunks.length >= 8192) {
+      yield chunks.join('')
+      chunks.length = 0
+    }
     const frame = frames[frames.length - 1]
     const length = frame.array ? frame.value.length : frame.keys.length
     if (frame.index >= length) {
@@ -57,7 +69,7 @@ export function stringifyDeepJson(root: unknown, replacer?: (key: string, value:
     if (!frame.array) chunks.push(JSON.stringify(key), ':')
     append(child)
   }
-  return chunks.join('')
+  if (chunks.length) yield chunks.join('')
 }
 
 /**

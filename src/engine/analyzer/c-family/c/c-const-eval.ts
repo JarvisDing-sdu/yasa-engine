@@ -132,6 +132,13 @@ export function countedLoopTest(loop: any, round: number): number | undefined {
   })
 }
 
+// The engine visits at most two rounds. Don't commit pointer motion from a
+// speculative iteration, or pretend that two rounds exhausted a longer loop.
+export function fitsLoopBudget(loop: any): boolean {
+  return !!loop?._meta?.clangIntCounter?.step &&
+    (countedLoopTest(loop, 0) === 0 || countedLoopTest(loop, 1) === 0 || countedLoopTest(loop, 2) === 0)
+}
+
 export const maxTailSteps = 8
 export type TailSteps = { definition: any; guard: any; call: any; remaining: number }
 

@@ -12,6 +12,7 @@ const {
 interface Binding {
   scope: any
   name: string
+  element?: any
 }
 interface UsingEntry {
   usingNamespace?: string
@@ -341,6 +342,18 @@ class CppAnalyzer extends CAnalyzer {
    */
   override processVariableDeclaration(scope: any, node: any, state: any): any {
     node = this.localizeAnonymous(node)
+    const id = node.id?._meta?.clangDeclarationId
+    if (id && node._meta?.clangElementReference && node.init) {
+      // A frame can be reused. Never inherit a previous iteration's target.
+      this.referenceBindings.get(scope)?.delete(id)
+      const { value, storage, index } = this.declareElement(scope, node, state)
+      if (storage && index) {
+        const bindings = this.referenceBindings.get(scope) || new Map<string, Binding>()
+        bindings.set(id, { scope: storage, name: node.id.name, element: index })
+        this.referenceBindings.set(scope, bindings)
+      }
+      return value
+    }
     const ns = node._meta?.namespace
     if (!ns || !scope?.isCModule) return super.processVariableDeclaration(scope, node, state)
     const owner = this.internal(node) ? scope : this.topScope
@@ -588,6 +601,7 @@ class CppAnalyzer extends CAnalyzer {
    */
   override processIdentifier(scope: any, node: any, state: any): any {
     const binding = this.resolveBinding(scope, node)
+    if (binding?.element) return this.readIndexedCell(binding.scope, binding.element, state)
     return super.processIdentifier(binding?.scope || scope, binding ? { ...node, name: binding.name } : node, state)
   }
 
@@ -602,6 +616,7 @@ class CppAnalyzer extends CAnalyzer {
    */
   override saveVarInScope(scope: any, node: any, value: any, state: any, oldVal: any = null): any {
     const binding = this.resolveBinding(scope, node)
+    if (binding?.element) return this.saveVarInScopeRec(binding.scope, binding.element, value, state)
     return super.saveVarInScope(
       binding?.scope || scope,
       binding ? { ...node, name: binding.name } : node,

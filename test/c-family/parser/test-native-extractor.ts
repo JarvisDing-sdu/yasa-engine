@@ -101,6 +101,9 @@ if(args.includes('--compact-graph')) {
 if(fault==='nested') payload['tree.json'].inner[0].inner=[{inner:17}]
 if(fault==='wrong-cast') payload['tree.json'].inner[0].yasaUnsignedWidening=true
 if(fault==='wrong-sequence') payload['tree.json'].inner[0].yasaSequenceElement='vector'
+if(fault==='wrong-return-owner') payload['tree.json'].inner[0].yasaReturnsLValue=true
+if(fault==='wrong-return-type') payload['tree.json'].inner=[{
+  kind:'CXXMethodDecl',id:'0x23',yasaVirtual:false,type:{qualType:'slot (int)'},yasaReturnsLValue:'true'}]
 if(fault==='wrong-map') payload['tree.json'].inner[0].yasaMapKey={method:'0x3',value:'name'}
 if(fault==='wrong-overrides') payload['tree.json'].inner[0].yasaOverrides=[]
 if(fault==='wrong-record') payload['tree.json'].inner[0].yasaInitRecord='0x24'
@@ -192,6 +195,7 @@ fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify(doc))
     ['wrong-sequence', /Invalid native AST/], ['fake-sequence', /Invalid native AST/],
     ['wrong-map', /Invalid native AST/], ['bad-map-key', /Invalid native AST/], ['map-method', /Invalid native AST/],
     ['wrong-overrides', /Invalid native AST/], ['bad-override-id', /Invalid native AST/], ['recursive-override', /Invalid native AST/],
+    ['wrong-return-owner', /Invalid native AST/], ['wrong-return-type', /Invalid native AST/],
     ['wrong-record', /Invalid native AST/], ['bad-record-id', /Invalid native AST/], ['named-anonymous', /Invalid native AST/],
     ['external-site', /Invalid native AST/], ['external-slot', /Invalid native AST/],
     ['external-count', /Invalid native AST/], ['external-label', /Invalid native AST/],

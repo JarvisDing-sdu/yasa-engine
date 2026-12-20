@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { after, before, describe, it } from 'mocha'
-import { countedLoopTest, foldConstant, maxTailSteps, proveTailSteps } from '../../../src/engine/analyzer/c-family/c/c-const-eval'
+import { countedLoopTest, fitsLoopBudget, foldConstant, maxTailSteps, proveTailSteps } from '../../../src/engine/analyzer/c-family/c/c-const-eval'
 import CFamilyAnalyzer = require('../../../src/engine/analyzer/c-family/c-family-analyzer')
 const Analyzer = require('../../../src/engine/analyzer/common/analyzer')
 
@@ -51,6 +51,8 @@ describe('C expression and storage semantics', function () {
         for (int j=0; j<1; ++j) change(&j);
         for (int j=0; j<1; ++j) j -= 2;
         for (int j=0; j<1; ++j) stop += j;
+        for (int j=0; j<2; ++j) side();
+        for (int j=0; j<3; ++j) side();
       }
       int down(int i) { if(i <= 2) return i; return down(i - 2); }
       int up(int i) { if(i > 2) return i; return up(i + 1); }
@@ -108,6 +110,22 @@ describe('C expression and storage semantics', function () {
     assert.deepEqual(seen, ['yield','await','payload'])
   })
 
+  it('leaves an unknown or labelled boolean index symbolic and evaluates it only once', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    let visits = 0
+    analyzer.processInstruction = (_scope: any, expression: any) => { visits++; return expression }
+    const key = { type: 'Literal', value: true }
+    const convert = (expression: any) => analyzer.processCastExpression({ qid: 'test' }, {
+      type: 'CastExpression', expression, _meta: { clangBooleanIndex: true },
+    }, {})
+    assert.equal(convert(key).value, 1)
+    const labelled = { ...key, taint: { isTaintedRec: true } }
+    const unknown = { type: 'Identifier', name: 'flag' }
+    const negated = { type: 'UnaryExpression', operator: '!', argument: unknown }
+    for (const input of [labelled, unknown, negated]) assert.equal(convert(input), input)
+    assert.equal(visits, 4)
+  })
+
   it('interprets a proven same-width unsigned index once without changing its input', () => {
     const analyzer = Object.create(CFamilyAnalyzer.prototype)
     let visits = 0
@@ -158,6 +176,8 @@ describe('C expression and storage semantics', function () {
     assert.equal(countedLoopTest(unknown, 0), undefined)
     assert.equal(countedLoopTest(escape, 1), undefined)
     assert.equal(countedLoopTest(modified, 1), undefined)
+    assert.deepEqual(fn('bounds').body.body.map(fitsLoopBudget),
+      [true, true, false, false, false, true, true, false])
     Object.defineProperty(readOnly.body, 'runtimeState', { enumerable: true, get() { throw Error('unexpected state traversal') } })
     assert.equal(countedLoopTest(readOnly, 1), 0)
   })

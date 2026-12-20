@@ -12,6 +12,7 @@ export function safeArguments(args: string[]): string[] {
     if (/^-(?:D|U|I).+/.test(arg) || /^-(?:isystem|iquote|idirafter|include|imacros).+/.test(arg) ||
         /^(?:--sysroot|--target|--std|-std)=.+/.test(arg) || /^-fvisibility=(?:default|hidden|protected|internal)$/.test(arg) ||
         /^-ffp-contract=(?:off|on|fast)$/.test(arg) ||
+        /^-f(?:no-)?(?:associative-math|reciprocal-math|signed-zeros|trapping-math)$/.test(arg) ||
         /^-fcomment-block-commands=[A-Za-z][A-Za-z0-9_]*(?:,[A-Za-z][A-Za-z0-9_]*)*$/.test(arg) ||
         /^-fdiagnostics-color(?:=(?:always|auto|never))?$/.test(arg) ||
         arg === '-fstack-clash-protection' || arg === '-fcf-protection=full' ||

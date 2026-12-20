@@ -327,6 +327,12 @@ public:
         method && method->getKind() == clang::Decl::CXXMethod &&
         !method->getParent()->isDependentContext()) {
       JOS.attribute("yasaVirtual", method->isVirtual());
+      // A return type written using an alias can have no '&' in the JSON
+      // signature. Keep Clang's answer, never infer a reference from its name.
+      const auto result = method->getReturnType();
+      if (!method->isImplicit() && !method->isStatic() && !method->isVirtual() &&
+          result->isLValueReferenceType() && !result.getNonReferenceType().isVolatileQualified())
+        JOS.attribute("yasaReturnsLValue", true);
       // Two overrides may spell the same parameter type differently, or
       // return covariant pointers. Keep an empty list for newly introduced
       // virtuals, even when a base method has an identical printed type.

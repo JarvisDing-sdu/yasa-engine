@@ -9,6 +9,14 @@ import { safeArguments } from '../../../src/engine/parser/c-family/compiler-expo
 const engine = path.resolve(__dirname, '../../..')
 
 describe('compiler export options', () => {
+  it('preserves individual floating-point switches and rejects altered spellings', () => {
+    const flags = ['-fassociative-math', '-fno-signed-zeros', '-fno-trapping-math', '-freciprocal-math',
+      '-fno-associative-math', '-fsigned-zeros', '-ftrapping-math', '-fno-reciprocal-math']
+    assert.deepStrictEqual(safeArguments([...flags]), flags)
+    for (const invalid of ['-fsigned-zeros=off', '-fno-trapping-math,extra', '-freciprocal-mathX', '-fassociative'])
+      assert.throws(() => safeArguments([invalid]), /Unsupported compiler option/, invalid)
+  })
+
   it('preserves target options and their overrides without accepting arbitrary option families', () => {
     const options = ['-fno-lto', '-mbmi2', '-mxsave', '-mavx512f', '-mavx512dq', '-mavx512bw',
       '-mavx512vl', '-mavx512vnni', '-mvpclmulqdq', '-mtune=cascadelake', '-mno-bmi2', '-mtune=x86-64']

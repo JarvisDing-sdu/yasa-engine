@@ -49,6 +49,7 @@ interface Location {
 export interface AstNode {
   castKind?: string
   yasaSequenceElement?: 'array' | 'vector' | 'basic_string'
+  yasaReturnsLValue?: true
   id?: string
   kind?: string
   name?: string

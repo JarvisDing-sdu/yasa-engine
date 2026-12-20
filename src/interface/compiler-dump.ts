@@ -3,7 +3,9 @@ import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
 import { execFile } from 'child_process'
+import { once } from 'events'
 import { promisify } from 'util'
+import { deepJsonChunks } from '../util/deep-json'
 import { Command } from 'commander'
 import { readCompilationDatabase, resolveLanguage } from '../engine/parser/c-family/compilation-database'
 import { selectBuildContexts } from '../engine/parser/c-family/build-selection'
@@ -31,6 +33,48 @@ interface DumpSession {
   dependencyCache: DependencyDigestCache
   versions: CompilerVersionCache
   native?: NativeExtractorSession
+}
+
+// Native serialization is fast for ordinary units. Avoid constructing a
+// single string for very wide initializer lists. Deep trees may also hit
+// the native recursion limit, even below the size threshold.
+function* dumpChunks(ast: any, large: boolean): Generator<string> {
+  if (!large) {
+    try {
+      const json = JSON.stringify(ast)
+      if (json === undefined) throw new Error('Unable to serialize AST')
+      yield json
+      return
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error
+    }
+  }
+  yield* deepJsonChunks(ast)
+}
+
+async function writeDump(ast: any, large: boolean, report?: string) {
+  let writeMs = 0
+  const fd = report ? fs.openSync(report, 'wx') : undefined
+  try {
+    for (const chunk of dumpChunks(ast, large)) {
+      const start = performance.now()
+      if (fd !== undefined) fs.writeFileSync(fd, chunk)
+      else if (!process.stdout.write(chunk)) await once(process.stdout, 'drain')
+      writeMs += performance.now() - start
+    }
+    if (fd === undefined) process.stdout.write('\n')
+  } catch (error) {
+    // Never leave a truncated file that could be mistaken for a valid dump.
+    if (fd !== undefined && report) {
+      const file = fs.fstatSync(fd)
+      const current = fs.lstatSync(report, { throwIfNoEntry: false })
+      if (file.dev === current?.dev && file.ino === current.ino) fs.unlinkSync(report)
+    }
+    throw error
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+  }
+  return Math.round(writeMs)
 }
 
 export async function dumpEntry(context: BuildContext, session: DumpSession, report?: string) {
@@ -123,8 +167,11 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
   }
   const locatedAt = Date.now()
   const pending: any[] = [ast]
-  const seen = new WeakSet<object>()
+  // The root already keeps the whole tree alive. A traversal-local Set
+  // avoids the WeakSet insertion cliff on multi-million-object initializers.
+  const seen = new Set<object>()
   const hasContinuations = sourceMap.some(segment => segment.continuations)
+  let locatedNodes = 0
   let previousLine: number | undefined
   let start: ReturnType<typeof mapOrigin> = null
   while (pending.length) {
@@ -136,6 +183,7 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
       continue
     }
     if (node.type && node.loc?.start) {
+      locatedNodes++
       const line = node.loc.start.line
       if (line !== previousLine || hasContinuations) {
         start = mapOrigin(sourceMap, line, node.loc.start.column)
@@ -157,6 +205,7 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
       if (child && typeof child === 'object') pending.push(child)
     }
   }
+  seen.clear()
   ast._meta.compilerDump = { compilationDatabase: database, entryId: entry.entryId, sourceFile: source,
     argv: entry.argv, directory: entry.directory, coverage: 'single_configuration', originalColumnKnown: false,
     environment: Object.keys(context.environment).length ? 'build_profile' : 'current_process',
@@ -172,20 +221,15 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
   const { addNodeHash } = require('../util/ast-util')
   const hashAt = Date.now()
   addNodeHash(ast, undefined, undefined, { skipPlainSourceLocations: true })
-  const { stringifyJsonWithFallback } = require('../util/deep-json')
   const serializeAt = Date.now()
-  const json = stringifyJsonWithFallback(ast)
-  if (typeof json !== 'string') throw new Error('Unable to serialize AST')
-  const writeAt = Date.now()
-  if (report) fs.writeFileSync(report, json, { flag: 'wx' })
-  else process.stdout.write(json + '\n')
+  const writeMs = await writeDump(ast, locatedNodes >= 131072, report)
   // These stages follow compiler preparation. Keep its totalMs comparable to
   // earlier manifests, and keep observational timings out of the tree itself.
   if (timings) Object.assign(timings, {
     dumpLocationMs: hashAt - locatedAt,
     dumpHashMs: serializeAt - hashAt,
-    dumpSerializeMs: writeAt - serializeAt,
-    dumpWriteMs: Date.now() - writeAt,
+    dumpSerializeMs: Math.max(0, Date.now() - serializeAt - writeMs),
+    dumpWriteMs: writeMs,
   })
   return { status: ast._meta.compilerDump.status, diagnostics: ast._meta.parseErrors?.length || 0,
     conversionDiagnostics: ast._meta.clangBackend?.unsupported,

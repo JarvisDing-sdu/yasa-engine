@@ -196,6 +196,24 @@ describe('experimental Clang AST to UAST', function () {
     assert.ok(!find('declaration') && !find('ordinary')._meta.clangCoroutine)
   })
 
+  it('only proves the step of a C++ integer loop whose counter cannot escape or change', () => {
+    const unit = dumpCpp('counter-safety', `
+      void change(int&); void step();
+      void copy(int n) {
+        for (int i=0; i<2; ++i) step();
+        for (int i=0; i<n; ++i) step();
+        for (int i=0; i<2; ++i) change(i);
+        for (int i=0; i<2; ++i) { int& alias = i; ++alias; }
+        for (int i=0; i<2; ++i) i = 3;
+      }
+    `, 'c++17', [], true)
+    const counters = walk(unit, 'ForStatement').map(loop => loop._meta.clangIntCounter)
+    assert.strictEqual(counters[0].step, 1)
+    assert.strictEqual(counters[1], undefined)
+    assert.strictEqual(counters.length, 5)
+    for (const item of counters.slice(2)) assert.strictEqual(item?.step, undefined)
+  })
+
   it('keeps the attributed statement location and the actual loop kind', () => {
     const tree = dumpCpp('loop-hints', [
       'void step(int); void loop(int n) {',
@@ -362,7 +380,7 @@ describe('experimental Clang AST to UAST', function () {
   })
 
   it('keeps every unresolved overload in source-based order even if PCH lookup enumerates them differently', () => {
-    const raw = 'int pick(int); int pick(long); double pick(double); pick(x);'
+    const raw = 'int pick(int); int pick(long); double pick(double); template<class T> int pick(T); pick(x);'
     const converter = new ClangUastConverter({ language: 'cpp', sourcefile: 'pick.hpp', raw, sourceMap: [] })
     const candidates = ['int', 'long', 'double'].map(id => ({ kind: 'FunctionDecl', name: 'pick', id }))
     for (const c of candidates) {
@@ -381,6 +399,10 @@ describe('experimental Clang AST to UAST', function () {
     const [a, b, c] = candidates
     assert.deepStrictEqual(lookup([c, a, b]), [c, b, a])
     assert.deepStrictEqual(lookup([b, c, a]), [c, b, a])
+    const template = { kind: 'FunctionTemplateDecl', name: 'pick', id: 'template' }
+    converter.visit({ ...template, range: { begin: { offset: raw.indexOf('template') },
+      end: { offset: raw.indexOf('pick(T)'), tokLen: 7 } }, inner: [] })
+    assert.deepStrictEqual(lookup([b, template, a, c]), [template, c, b, a])
     const unknown = { ...a, id: 'imported' }
     assert.deepStrictEqual(lookup([a, unknown, c]), [a, unknown, c])
   })
@@ -2380,6 +2402,26 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 3)
   })
 
+  it('keeps the integral promotion of a boolean index, never a float or a narrowed key', () => {
+    const tree = dumpCpp('boolean-index', `
+      struct Slots { int data[2]; int& operator[](int i) { return data[i]; } };
+      void set(Slots& s, bool key, int i, double d) {
+        s[key] = 1;
+        s[!key] = 2;
+        s[i++ == 1] = 3;
+        s[d] = 4;
+        s[static_cast<unsigned char>(i)] = 5;
+      }
+    `, 'c++17', [], true)
+    const set = walk(tree, 'FunctionDefinition').find(n => n.id?.name === 'set')
+    const calls = walk(set, 'AssignmentExpression').map(n => n.left)
+    assert.deepStrictEqual(calls.map(n => n._meta.clangIndexedReference), ['data','data','data',undefined,undefined])
+    assert.deepStrictEqual(calls.map(n => n.arguments[0]._meta?.clangBooleanIndex), [true,true,true,undefined,undefined])
+    assert.strictEqual(walk(set, 'UnaryExpression').filter(n => n.operator === '++').length, 1)
+    assert.strictEqual(tree._meta.clangBackend.unsupported.index_conversion_semantics, 2)
+    assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, 2)
+  })
+
   it('uses a target width proof for one index conversion without erasing an earlier narrowing', () => {
     const raw = `struct Slots { int data[4]; int& operator[](long i){return data[i];} };
       void set(Slots& slots, unsigned short u, int i) {
@@ -2484,9 +2526,13 @@ describe('experimental Clang AST to UAST', function () {
     const fn = walk(ast,'FunctionDefinition').find(f => f.id?.name === 'write')
     const writes = walk(fn, 'AssignmentExpression').map(a => a.left)
     assert.deepStrictEqual(writes.map(w => w._meta.clangIndexedReference),
-      [undefined, undefined, undefined, undefined, 'data', 'data', undefined, undefined])
+      [undefined, undefined, undefined, 'data', 'data', 'data', undefined, undefined])
     assert.deepStrictEqual(writes.slice(0,4).map(w => w.arguments[0].type), Array(4).fill('CastExpression'))
-    assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 6)
+    // bool -> int has an exact result, unlike the narrowing and floating-point cases.
+    assert.deepStrictEqual(writes.map(w => !!w.arguments[0]._meta?.clangBooleanIndex),
+      [false, false, false, true, false, false, false, false])
+    assert.strictEqual(writes[3].arguments[0].expression.value, true)
+    assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 5)
   })
 
   it('binds array ownership and forwarding operators only with a proven unshifted raw index', () => {
@@ -3344,6 +3390,37 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(ast._meta.clangBackend.unsupported.base_or_delegating_constructor, 1)
   })
 
+  it('binds only direct scalar element lvalues, preserving the evaluated index and excluding temporary copies', () => {
+    const ast = dumpCpp('local-element-bindings', `
+      struct Cells {
+        int data[3];
+        int& ref(int i) { return data[i]; }
+        int copy(int i) { return data[i]; }
+        int& other(int i);
+      };
+      void save(Cells &v, int *p, int i, volatile int *q) {
+        auto &direct = p[i++];
+        auto &method = v.ref(i);
+        auto value = p[i];
+        const int &temporary = v.copy(i);
+        const double &converted = p[i];
+        auto &unproved = v.other(i);
+        auto &observed = q[i];
+        static int &persistent = p[i];
+        direct = method;
+      }`)
+    const save = walk(ast, 'FunctionDefinition').find(f => f.id.name === 'save')
+    const locals = walk(save.body, 'VariableDeclaration')
+    assert.strictEqual(locals.length, 8)
+    assert.deepStrictEqual(locals.filter(v => v._meta.clangElementReference).map(v => v.id.name), ['direct', 'method'])
+    assert.strictEqual(locals[0].init.type, 'MemberAccess')
+    assert.strictEqual(walk(save.body, 'UnaryExpression').filter(n => n.operator === '++').length, 1)
+    assert.strictEqual(locals[1].init.type, 'CallExpression')
+    const [write] = walk(save.body, 'AssignmentExpression')
+    assert.strictEqual(write.left._meta.clangDeclarationId, locals[0].id._meta.clangDeclarationId)
+    assert.strictEqual(write.right._meta.clangDeclarationId, locals[1].id._meta.clangDeclarationId)
+  })
+
   it('keeps local lvalue references on the original scalar storage without merging copies or shadowed names', () => {
     const ast = dumpCpp('scalar-references', `
       int use(int input) {
@@ -3509,6 +3586,37 @@ describe('experimental Clang AST to UAST', function () {
     assert.ok(walk(run, 'AssignmentExpression').every(node => node.left.type === 'CallExpression'))
   })
 
+  it('proves a derived accessor over a stateless base without aliasing virtual, hidden or indirect fields', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    const ast = dumpCpp('interface-accessor', `
+      struct Interface { virtual void tag() = 0; virtual int& lookup() = 0; };
+      template<class T> struct Wrapper : Interface {
+        T value;
+        T& direct();
+        void tag() override {}
+        int& lookup() override { return value; }
+        T& effect() { tag(); return value; }
+      };
+      template<class T> T& Wrapper<T>::direct() { return this->value; }
+      struct Values { int value; };
+      struct Shadow : Values { int value; int& select() { return value; } };
+      struct Other : Interface { int &ref; int& select() { return ref; } };
+      struct Virtual : virtual Interface { int own; int& select() { return own; } };
+      void store(Wrapper<int>& w, Shadow& h, Other& a, Virtual& v) {
+        w.direct() = 1;
+        w.lookup() = 2;
+        w.effect() = 3;
+        h.select() = 4;
+        a.select() = 5;
+        v.select() = 6;
+      }`, 'c++17', [], true)
+    const body = walk(ast, 'FunctionDefinition').find(fn => fn.id?.name === 'store')
+    const writes = walk(body, 'AssignmentExpression')
+    assert.deepStrictEqual(writes.map(a => a.left._meta.clangStoragePath),
+      [['value'], undefined, undefined, undefined, undefined, undefined])
+    assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 5)
+  })
+
   it('binds an exact returned field while leaving indirect, virtual and effectful methods unresolved', () => {
     const ast = dumpCpp('named-location', `
       void record();
@@ -3535,6 +3643,123 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(walk(body, 'ReturnStatement')[0].argument._meta.clangStoragePath, undefined)
     assert.strictEqual(walk(ast,'CallExpression').filter(n => n.callee.name === 'record').length, 1)
     assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 4)
+  })
+
+  it('keeps a live pointer subscript distinct from an owned array or a shifted address', () => {
+    const source = `
+      template<class T> struct View {
+        T *ptr;
+        T& cell(int position) const;
+        T& moved(int i) { return ptr[i+i]; }
+        T& nested(int i) { return (ptr+1)[i]; }
+        T& bounded(unsigned char i) { return ptr[i]; }
+        T& resets(int i) { ptr = nullptr; return ptr[i]; }
+      };
+      template<class T> T& View<T>::cell(int position) const { return ptr[position]; }
+      int next();
+      void store(View<int>& a, View<int>& b, int i) {
+        a.cell(next()) = b.cell(i);
+        a.moved(i) = 2; a.nested(i) = 3; b.bounded(i) = 4; b.resets(i) = 5;
+      }
+    `
+    for (const native of ['auto','off'] as const) {
+      const tree = dumpLanguage('named-view-' + native, source, 'cpp', 'c++17', [], true, native)
+      const use = walk(tree, 'FunctionDefinition').find(fn => fn.id.name === 'store')
+      const writes = walk(use, 'AssignmentExpression')
+      assert.strictEqual(writes.length, 5)
+      const first = writes[0]
+      assert.deepStrictEqual([first.left, first.right].map(call =>
+        [call.callee.object.name, call._meta.clangIndexedReference]), [['a','ptr'],['b','ptr']])
+      assert.strictEqual(walk(use,'CallExpression').filter(c => c.callee.name === 'next').length, 1)
+      for (const w of writes.slice(1))
+        assert.ok(!w.left._meta.clangStoragePath && !w.left._meta.clangIndexedReference)
+      assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, 4)
+    }
+  })
+
+  it('requires a verified vector element for both spellings of a subscript accessor', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    const tree = dumpCpp('vector-subscript-accessor', `
+      #include <vector>
+      struct Similar { double& operator[](int); };
+      struct Buffer {
+        std::vector<double> values;
+        std::vector<double>& external;
+        Similar similar;
+        double& at(int i);
+        double& operator[](int i) { return values.operator[](i); }
+        double& shifted(int i) { return values[i+1]; }
+        double& other(int i) { return external[i]; }
+        double& named(int i) { return similar.operator[](i); }
+        double& truncated(int i) { return values[(unsigned char)i]; }
+      };
+      int next();
+      void store(Buffer& a, int i) {
+        a[next()] = a.at(i);
+        a.shifted(i) = 1; a.other(i) = 2; a.named(i) = 3; a.truncated(i) = 4;
+      }
+      double& Buffer::at(int i) { return values[i]; }
+      void late(Buffer& b, int i) { b.at(i) = b[i]; }
+    `, 'c++17', [], true)
+    const use = walk(tree,'FunctionDefinition').find(fn => fn.id.name === 'store')
+    const writes = walk(use,'AssignmentExpression')
+    assert.strictEqual(writes.length, 5)
+    for (const call of [writes[0].left, writes[0].right]) {
+      assert.deepStrictEqual(call._meta.clangStoragePath, ['values','<std::vector.elements>',0])
+      assert.ok(call.callee._meta.clangDirectMethod)
+    }
+    const late = walk(tree,'FunctionDefinition').find(fn => fn.id.name === 'late')
+    assert.deepStrictEqual(walk(late,'CallExpression').map(c => c._meta.clangStoragePath),
+      [['values','<std::vector.elements>',0],['values','<std::vector.elements>',0]])
+    assert.strictEqual(walk(use,'CallExpression').filter(c => c.callee.name === 'next').length, 1)
+    for (const w of writes.slice(1))
+      assert.ok(!w.left._meta.clangStoragePath && !w.left._meta.clangIndexedReference)
+    assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, 4)
+  })
+
+  it('resolves an inherited subscript by field identity and the actual reference result', function () {
+    if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
+    const ast = dumpCpp('inherited-subscript', `
+      template<class T> struct Base {
+        using view = const T&;
+        const T* data;
+        Base(T* p) : data(p) {}
+        view operator[](int i) const { return data[i]; }
+      };
+      template<class T> struct View : Base<T> {
+        using slot = T&;
+        View(T* p) : Base<T>(p) {}
+        slot operator[](int i) { return const_cast<slot>(Base<T>::data[i]); }
+        const T& operator[](int i) const { return Base<T>::data[i]; }
+      };
+      struct Copy {
+        using slot = int;
+        int* data;
+        slot operator[](int i) { return data[i]; }
+      };
+      struct Shadow : Base<int> {
+        int* data;
+        int& operator[](int i) { return const_cast<int&>(Base<int>::data[i]); }
+      };
+      struct V : virtual Base<int> {
+        int& operator[](int i) { return const_cast<int&>(data[i]); }
+      };
+      void store(View<int>& w, const View<int>& r, const Base<int>& b, Copy& c, Shadow& s, V& v) {
+        w[1] = r[0]; w[0] = b[1]; (void)c[0]; s[0] = 4; v[1] = 5;
+      }
+      int probe(int* p) { View<int> w(p); return w[0]; }
+    `, 'c++17', [], true)
+    const view = walk(ast,'ClassDefinition').find(c => c.id.name === 'View<int>')
+    assert.deepStrictEqual(view.supers.map((s: any) => s.name), ['Base<int>'])
+    assert.ok(walk(view,'CallExpression').some(c => c.callee._meta?.clangBaseConstructor === 'Base<int>'))
+    const use = walk(ast,'FunctionDefinition').find(fn => fn.id.name === 'store')
+    const accesses = walk(use,'CallExpression').filter(c => c.callee.property?.name === 'operator[]')
+    assert.strictEqual(accesses.length, 7)
+    const names = accesses.filter(c => c._meta.clangIndexedReference === 'data')
+      .map(c => c.callee.object.name).sort()
+    assert.deepStrictEqual(names, ['b','r','w','w'])
+    assert.ok(accesses.every(c => !c._meta.clangStoragePath))
+    assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 2)
   })
 
   it('projects checked vector access through a same-object const overload by declaration ID', function () {
@@ -3714,26 +3939,37 @@ describe('experimental Clang AST to UAST', function () {
     const ast = dumpCpp('uncertain-index', `
       int tick(); extern int external[3];
       struct Rack {
-        int slots[3], (&ref)[3], *ptr;
+        int slots[3], (&ref)[3], *ptr, *&borrowed;
         int& offset(int n) { return slots[n + 1]; }
         int& effect(int i) { static_cast<void>(tick()); return slots[i]; }
         int& aliased(int i) { return ref[i]; }
         int& indirect(int i) { return ptr[i]; }
+        int& rebound(int i) { return borrowed[i]; }
         int& different(int i) { return external[i]; }
         virtual int& late(int i) { return slots[i]; }
         int& narrow(unsigned char i) { return slots[i]; }
         int& fixed(int) { return slots[0]; }
+        int& runtime(int i) { return slots[i + tick()]; }
+        int& converted(int i) { return slots[static_cast<unsigned char>(i) + 1]; }
         int copy(int i) { return slots[i]; }
       };
       int use(Rack& v, int index) {
         v.offset(1) = 1; v.effect(1) = 2; v.aliased(1) = 3; v.indirect(1) = 4;
         v.different(1) = 5; v.late(1) = 6; v.narrow(index) = 7; v.fixed(index) = 8;
+        v.rebound(1) = 9;
+        v.runtime(1) = 10; v.converted(index) = 11;
         return v.copy(1);
       }`)
     const use = walk(ast, 'FunctionDefinition').find(fn => fn.id?.name === 'use')
-    assert.strictEqual(walk(use, 'AssignmentExpression').length, 8)
-    assert.ok(walk(use, 'CallExpression').every(n => !n._meta.clangStoragePath))
-    assert.strictEqual(walk(ast, 'CallExpression').filter(n => n.callee.name === 'tick').length, 1)
+    const calls = walk(use, 'CallExpression')
+    assert.strictEqual(walk(use, 'AssignmentExpression').length, 11)
+    assert.deepStrictEqual(calls.filter(c => c._meta.clangStoragePath)
+      .map(c => [c.callee.property.name, c._meta.clangStoragePath]), [
+      ['offset', ['slots', { argument: 0, offset: 1 }]], ['fixed', ['slots', { constant: 0 }]],
+    ])
+    assert.deepStrictEqual(calls.filter(c => c._meta.clangIndexedReference)
+      .map(c => [c.callee.property.name, c._meta.clangIndexedReference]), [['indirect', 'ptr']])
+    assert.strictEqual(walk(ast, 'CallExpression').filter(n => n.callee.name === 'tick').length, 2)
     assert.strictEqual(ast._meta.clangBackend.unsupported.assignment_location_semantics, 8)
   })
 
