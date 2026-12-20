@@ -132,11 +132,29 @@ export function countedLoopTest(loop: any, round: number): number | undefined {
   })
 }
 
-// The engine visits at most two rounds. Don't commit pointer motion from a
-// speculative iteration, or pretend that two rounds exhausted a longer loop.
+// A general loop is sampled twice. The value pass can exhaust a small,
+// single-level loop when the Clang counter proves its exact trip count.
 export function fitsLoopBudget(loop: any): boolean {
   return !!loop?._meta?.clangIntCounter?.step &&
     (countedLoopTest(loop, 0) === 0 || countedLoopTest(loop, 1) === 0 || countedLoopTest(loop, 2) === 0)
+}
+
+export const maxExactIterations = 8
+
+export function exactIterations(loop: any): number | undefined {
+  const counter = loop?._meta?.clangIntCounter
+  if (loop?.type !== 'ForStatement' || !counter?.id ||
+      !Number.isInteger(counter.initial) || !Number.isInteger(counter.bound) ||
+      Math.abs(counter.bound) > 32767 || ![1, -1].includes(counter.step) ||
+      loop.update?.type !== 'UnaryExpression' ||
+      loop.update.argument?._meta?.clangDeclarationId !== counter.id ||
+      loop.update.operator !== (counter.step === 1 ? '++' : '--') ||
+      !['<', '<=', '>', '>=', '==', '!='].includes(loop.test?.operator)) return
+  for (let i = 0; i <= maxExactIterations; i++) {
+    const test = countedLoopTest(loop, i)
+    if (test === 0) return i
+    if (test !== 1) return
+  }
 }
 
 export const maxTailSteps = 8

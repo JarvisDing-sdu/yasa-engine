@@ -2346,6 +2346,11 @@ class Analyzer extends BaseAnalyzer {
     }
      */
     const test = this.processInstruction(scope, node.test, state)
+    return this.processConditionalBranches(scope, node, state, test)
+  }
+
+  /** As for if/switch, keep the evaluated test separate from the branch choice. */
+  protected processConditionalBranches(scope: ScopeType, node: ConditionalExpression, state: State, test: any): SymbolValueType {
     // const rscope = scope;
     const rscope = MemState.cloneScope(scope, state)
     const substates = MemState.forkStates(state)

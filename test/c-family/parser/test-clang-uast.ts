@@ -2010,6 +2010,38 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(assignment.right.arguments[0].name, 'value')
   })
 
+  it('locates each constructor field write at its initializer without borrowing an expression ID', () => {
+    const source = [
+      'struct Sample {',
+      '  int first;',
+      '  int second = 42;',
+      '  Sample(int x) :',
+      '    first(x) {}',
+      '  Sample(const Sample &s) :',
+      '    first(s.second),',
+      '    second(s.first) {}',
+      '};',
+      'int run(int n) { Sample a(n), b(a); return b.first; }',
+    ].join('\n')
+    for (const mode of ['auto', 'off'] as const) {
+      const name = 'constructor-origins-' + mode
+      const ast = dumpLanguage(name, source, 'cpp', 'c++17', [], true, mode)
+      const writes = walk(ast, 'FunctionDefinition').filter(f => f._meta.isConstructor && f.id.name === 'Sample')
+        .flatMap(f => walk(f, 'AssignmentExpression'))
+      assert.deepStrictEqual(writes.map(a => [a.left.property.name, a._meta.originalLocation?.start.line]),
+        [['first', 5], ['second', 3], ['first', 7], ['second', 8]])
+      for (const write of writes) {
+        const meta = write._meta
+        assert.strictEqual(meta.originalLocation.sourcefile, path.join(directory, name + '.cpp'))
+        assert.strictEqual(meta.originalColumnKnown, false)
+        assert.strictEqual(meta.clang.kind, 'CXXCtorInitializer')
+        assert.ok(!meta.clang.id || meta.clang.id !== write.right._meta.clang.id)
+        assert.deepStrictEqual(write.loc.start, write.right.loc.start)
+        assert.ok(write.left.property._meta.clangDeclarationId)
+      }
+    }
+  })
+
   it('preserves evaluated allocation operands while recording lifetime-model gaps', () => {
     const source = path.join(directory, 'allocation.cpp')
     fs.writeFileSync(source, `
@@ -2717,6 +2749,35 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, native ? 1 : 3)
   })
 
+  it('checks the system owner and actual element before modeling explicit sequence methods from plain JSON', () => {
+    const tree = dumpLanguage('sequence-plain-json', `
+      #include <array>
+      #include <vector>
+      #include <string>
+      struct Box { int item; };
+      struct Other { char *&at(unsigned long); char *&operator[](unsigned long); };
+      namespace mine { template<class T> struct vector { T& at(unsigned long); }; }
+      void f(std::vector<char*>& a, const std::vector<char*>& view, std::array<int,3>& b,
+             std::string& s, std::vector<bool>& proxy, std::vector<Box>& objects,
+             Other& other, mine::vector<char*>& local) {
+        a.at(1)=view.at(0);
+        a.operator[](2)=nullptr;
+        b.at(0)=1;
+        s.at(0)='b';
+        proxy.at(0)=true;
+        objects.at(0).item=2;
+        other.at(0)=other.operator[](1);
+        local.at(0)=nullptr;
+      }`, 'cpp', 'c++17', [], true, 'off')
+    const calls = walk(tree, 'CallExpression').filter(c => c._meta.clangStdSubscript)
+    calls.sort((a, b) => a.loc.start.line - b.loc.start.line || a.loc.start.column - b.loc.start.column)
+    assert.deepStrictEqual(calls.map(c => [c.callee.object.name, c.callee.property.name, c._meta.clangStdSubscript]), [
+      ['a','at','vector'], ['view','at','vector'], ['a','operator[]','vector'],
+      ['b','at','array'], ['s','at','basic_string'],
+    ])
+    assert.ok(calls.every(c => c._meta.clangIndexedReference === '<std::' + c._meta.clangStdSubscript + '.elements>'))
+  })
+
   it('matches standard checked access to the selected scalar and pointer specializations only', function () {
     if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()
     const tree = dumpCpp('sequence-elements', `
@@ -3419,6 +3480,121 @@ describe('experimental Clang AST to UAST', function () {
     const [write] = walk(save.body, 'AssignmentExpression')
     assert.strictEqual(write.left._meta.clangDeclarationId, locals[0].id._meta.clangDeclarationId)
     assert.strictEqual(write.right._meta.clangDeclarationId, locals[1].id._meta.clangDeclarationId)
+  })
+
+  it('distinguishes scalar storage from snapshots and conversion temporaries in both Clang exports', () => {
+    const code = `
+      struct Item { char *slot; };
+      char *value();
+      void read(char *const &live, char *&slot, char *snapshot, int &&moved) {}
+      void example(char *p, char **q, Item &box, char *volatile &changing) {
+        auto &field=box.slot;
+        auto &next=field;
+        auto &indirect=*q;
+        auto &parenthesized=(box.slot);
+        auto copy=box.slot;
+        const auto &live=box.slot;
+        char *const &temporary=value();
+        char *volatile &device=changing;
+        const long &converted=42;
+        read(p,p,p,0);
+        read(value(),p,p,0);
+      }`
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('bound-storage-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const [read, example] = walk(tree, 'FunctionDefinition')
+      assert.deepStrictEqual(read.parameters.map((v: any) =>
+        [!!v._meta.clangWritableReference, !!v._meta.clangReadOnlyReference]),
+        [[false,true], [true,false], [false,false], [false,false]])
+      const locals = walk(example.body, 'VariableDeclaration')
+      assert.deepStrictEqual(locals.filter(v => v._meta.clangStorageReference).map(v => v.id.name),
+        ['field','next','indirect','parenthesized','live'])
+      const calls = walk(example.body, 'CallExpression').filter(c => c.callee.name === 'read')
+      assert.deepStrictEqual(calls.map(c => !!c.arguments[0]._meta.clangReadOnlyLvalue), [true,false])
+      assert.strictEqual(walk(example.body, 'CallExpression').filter(c => c.callee.name === 'value').length, 2)
+    }
+  })
+
+  it('keeps ordinary constructors separate from a compiler-selected trivial copy', () => {
+    const code = `
+      struct Holder {
+        int n;
+        explicit Holder(int a):n(a){}
+        explicit Holder(int *p):n(*p){}
+      };
+      struct Tailored { int n; Tailored(const Tailored& other):n(0){} };
+      struct Vol { volatile int v; };
+      void read(int *p, Tailored custom, Vol v){
+        Holder a(12), b(p), c=b;
+        Tailored d=custom;
+        Vol e=v;
+      }`
+    for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('constructed-copy-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const fn = walk(tree,'FunctionDefinition').find(f => f.id?.name === 'read')
+      const init = (name: string) => walk(fn.body, 'VariableDeclaration').find(n => n.id.name === name).init._meta
+      assert.ok(init('a').clangConstructorSymbol && init('b').clangConstructorSymbol)
+      assert.notStrictEqual(init('a').clangConstructorSymbol, init('b').clangConstructorSymbol)
+      assert.strictEqual(init('c').clangTrivialCopy, 'copy')
+      for (const name of ['a','b','d','e']) assert.strictEqual(init(name).clangTrivialCopy, undefined)
+    }
+  })
+
+  it('identifies only proven implicit copies and moves of scalar aggregates', () => {
+    const code = `
+      struct Simple { char *x, *y; };
+      struct Complex { Simple child; };
+      struct HasRef { int &x; };
+      struct User { char *p; User(const User &v):p(nullptr){} };
+      struct Base { int n; };
+      struct Derived : Base { int n; };
+      union Overlap { int n; char *p; };
+      Simple forward_value(Simple input){return input;}
+      void use(Simple s, Complex c, HasRef r, User u, Derived d, Overlap o) {
+        Simple copy=s; Complex nested=c; HasRef alias=r; User custom=u; Derived inherited=d; Overlap shared=o;
+        forward_value(s);
+      }`
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('implicit-snapshot-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const fn = (name: string) => walk(tree,'FunctionDefinition').find(v => v.id?.name === name)
+      const locals = walk(fn('use').body,'VariableDeclaration')
+      assert.strictEqual(locals.length,6)
+      assert.deepStrictEqual(locals.filter(v => v.init?._meta.clangTrivialCopy).map(v => v.id.name), ['copy'])
+      assert.strictEqual(locals[0].init.type, 'NewExpression')
+      const [call] = walk(fn('use').body, 'CallExpression')
+      assert.strictEqual(call.arguments[0]._meta.clangTrivialCopy, 'copy')
+      assert.strictEqual(walk(fn('forward_value').body, 'NewExpression')[0]._meta.clangTrivialCopy, 'move')
+    }
+  })
+
+  it('binds a returned subscript by parameter declarations and keeps other returning calls unresolved', () => {
+    const code = `
+      char *&slot(int, char **);
+      char *get(int i, char **p) { return p[i]; }
+      char *&choose(int i, char **p) { return i ? p[1] : p[0]; }
+      char *&shifted(int i, char **p) { return p[i+1]; }
+      void use(char **p) {
+        int n=0;
+        char *&cell=slot(n++,p);
+        slot(1,p)=get(0,p);
+        choose(n,p)=nullptr;
+        shifted(n,p)=nullptr;
+      }
+      char *&slot(int k, char **v) { return v[k]; }`
+    for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('return-index-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const fn = (name: string) => walk(tree, 'FunctionDefinition').find(v => v.id?.name === name)
+      assert.strictEqual(fn('get').returnType.type, 'PointerType')
+      assert.strictEqual(fn('slot').returnType._meta.clangReference, 'lvalue')
+      const use = fn('use')
+      const calls = walk(use.body,'CallExpression')
+      assert.strictEqual(calls.length, 5)
+      assert.deepStrictEqual(calls.filter(c => c._meta.clangArrayResult).map(c => c.callee.name), ['slot','slot'])
+      assert.deepStrictEqual(calls[0]._meta.clangArrayResult,{base:1,index:0})
+      assert.ok(walk(use.body, 'VariableDeclaration').find(v => v.id.name === 'cell')._meta.clangElementReference)
+      assert.strictEqual(walk(use.body, 'UnaryExpression').filter(v => v.operator === '++').length, 1)
+      assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, 2)
+    }
   })
 
   it('keeps local lvalue references on the original scalar storage without merging copies or shadowed names', () => {

@@ -15,7 +15,7 @@ describe('Engine consumption of Clang-produced UAST', function () {
   after(() => fs.rmSync(root, { recursive: true, force: true }))
 
   const scan = (name: string, code: string | Record<string, string>, cpp: boolean, callgraphOnly = false,
-                expectedStatus = 'complete', rules?: unknown[], extraFlags: string[] = []): any => {
+                expectedStatus = 'complete', rules?: unknown[], extraFlags: string[] = [], native: 'auto' | 'off' = 'auto'): any => {
     const directory = path.join(root, name)
     const input = path.join(directory, 'input')
     fs.mkdirSync(input, { recursive: true })
@@ -40,6 +40,7 @@ describe('Engine consumption of Clang-produced UAST', function () {
     if (rules) fs.writeFileSync(ruleFile, JSON.stringify(rules))
     const child = spawnSync(process.execPath, ['--import', 'tsx', 'src/main.ts', '--sourcePath', input,
       '--language', 'c-cpp', '--compileCommands', database, '--buildProfile', profile, '--astBackend', 'clang',
+      ...(native === 'off' ? ['--nativeExtractor', 'off'] : []),
       ...(rules ? ['--ruleConfigFile', ruleFile] : []),
       '--dumpAllCG', ...(callgraphOnly ? ['--callgraphOnly'] : []), '--report', report], { cwd: engine, encoding: 'utf8', timeout: 120_000 })
     assert.strictEqual(child.status, expectedStatus === 'complete' ? 0 : 2, child.stdout + child.stderr)
@@ -461,7 +462,7 @@ int main(void){${body}}`, false)
   // Neutral value labels exercise the existing checker independently of any library model.
   function checkValueFlow(name: string, source: string, cpp = true, status: 'complete' | 'partial' = 'complete',
                           declarations = 'char *mark_value(void); void observe_value(const char *);',
-                          headers?: Record<string, string>, extraFlags: string[] = []) {
+                          headers?: Record<string, string>, extraFlags: string[] = [], native: 'auto' | 'off' = 'auto') {
     const code = (cpp ? 'extern "C" { ' + declarations + ' }' : declarations) + '\n' + source
     const rule = {
       checkerIds: ['taint_flow_c_cpp_input'],
@@ -469,7 +470,7 @@ int main(void){${body}}`, false)
       sinks: { FuncCallTaintSink: [{ fsig: 'observe_value', args: ['0'], attribute: 'ValueObservation' }] },
     }
     const input = headers ? { ...headers, [cpp ? 'main.cpp' : 'main.c']: code } : code
-    const { sarif } = scan(name, input, cpp, false, status, [rule], extraFlags)
+    const { sarif } = scan(name, input, cpp, false, status, [rule], extraFlags, native)
     const expected: number[] = []
     code.split('\n').forEach((line, index) => {
       if (!index || !line.includes('observe_value(')) return
@@ -480,6 +481,244 @@ int main(void){${body}}`, false)
       item.locations[0].physicalLocation.region.startLine))
     assert.deepStrictEqual(actual.sort((a: number, b: number) => a - b), expected, name)
   }
+
+  it('reads references returned by a separate unit and distinguishes a returned value', () => {
+    const header = 'char *&lookup(int, char **); char *snapshot(int, char **); void update(char *&, char *);'
+    checkValueFlow('linked-reference', `
+      #include "cells.h"
+      int main() {
+        char *a[3]={nullptr,nullptr,nullptr};
+        int n=1;
+        auto &saved=lookup(n++,a);
+        update(saved,mark_value());
+        auto copy=snapshot(1,a);
+        observe_value(a[0]); // clear
+        observe_value(a[1]); // marked
+        observe_value(a[n]); // clear
+        update(lookup(1,a),nullptr);
+        observe_value(saved); // clear
+        observe_value(copy); // marked
+        observe_value(a[1]); // clear
+      }`, true, 'complete', undefined, {
+      'cells.h': header,
+      'lookup.cpp': '#include "cells.h"\nchar *&lookup(int i,char **a){return a[i];} char *snapshot(int i,char **a){return a[i];}',
+      'set.cpp': '#include "cells.h"\nvoid update(char *&x,char *v){x=v;}',
+    })
+  })
+
+  it('uses the same vector position for checked, explicit and bracketed reads in both Clang exports', () => {
+    for (const mode of ['auto','off'] as const) checkValueFlow('sequence-keys-' + mode, `
+      #include <vector>
+      void put(char *&x,char *v) { x=v; }
+      int main() {
+        std::vector<char*> x(3), y(3);
+        int i=1;
+        put(x.at(i++), mark_value());
+        auto &cell=x.operator[](1);
+        observe_value(cell); // marked
+        observe_value(x[1]); // marked
+        observe_value(y.at(1)); // clear
+        observe_value(x[i]); // clear
+        y.at(0)=cell;
+        put(cell,nullptr);
+        observe_value(x.at(1)); // clear
+        observe_value(y[0]); // marked
+        observe_value(y[1]); // clear
+      }`, true, 'complete', undefined, undefined, [], mode)
+  })
+
+  it('chooses only the proven pointer argument and preserves writes to the other array', () => {
+    for (const cpp of [false,true]) checkValueFlow('chosen-pointer-' + cpp, `
+      char **pick(int n,char **a,char **b){return n ? a : b;}
+      int main(void){
+        char *a[2]={0,0}, *b[2]={0,0};
+        int index=0;
+        char **x=pick(index,a,b);
+        x[1]=mark_value();
+        observe_value(a[1]); // clear
+        observe_value(b[1]); // marked
+        index=1;
+        char **y=pick(index,a,b);
+        y[0]=x[1];
+        x[1]=0;
+        observe_value(a[0]); // marked
+        observe_value(a[1]); // clear
+        observe_value(b[0]); // clear
+        observe_value(b[1]); // clear
+        observe_value(y[0]); // marked
+        return 0;
+      }`,cpp)
+  })
+
+  it('updates every index in a proven descending or ascending loop without conflating the arrays', () => {
+    for (const cpp of [false,true]) checkValueFlow('exact-iterations-' + cpp, `
+      int main(void){
+        char *a[4]={0,0,0,0},*b[4]={0,0,0,0},*c[4]={0,0,0,0};
+        a[0]=mark_value();
+        a[2]=mark_value();
+        for(int i=0;i<4;++i) b[i]=a[3-i];
+        for(int i=3;i>=0;i--) c[3-i]=b[i];
+        for(int i=0;i<0;++i) c[i]=0;
+        observe_value(b[0]); // clear
+        observe_value(b[1]); // marked
+        observe_value(b[2]); // clear
+        observe_value(b[3]); // marked
+        observe_value(c[0]); // marked
+        observe_value(c[1]); // clear
+        observe_value(c[2]); // marked
+        observe_value(c[3]); // clear
+        return 0;
+      }`,cpp)
+  })
+
+  it('copies a scalar class with ordinary constructors independently from its source', () => {
+    checkValueFlow('implicit-class-snapshot', `
+      struct Holder {
+        char *p;
+        explicit Holder(char *x):p(x){}
+        explicit Holder(char **x):p(*x){}
+      };
+      int main() {
+        char *p=mark_value();
+        Holder first(&p), second=first;
+        p=nullptr;
+        first.p=nullptr;
+        observe_value(second.p); // marked
+        observe_value(first.p); // clear
+        observe_value(p); // clear
+        second.p=nullptr;
+        observe_value(second.p); // clear
+      }`)
+  })
+
+  it('uses one evaluated integer key across addressing, updates and pointer offsets in C and C++', () => {
+    for (const cpp of [false,true]) checkValueFlow('index-identity-' + cpp, `
+      char **cell(char **p, int i){return &p[i+1];}
+      int main(void){
+        char *a[6]={0,0,0,0,0,0};
+        int i=1;
+        unsigned u=1;
+        a[(i+1)*2]=mark_value();
+        char **p=&a[2*i+2];
+        observe_value(*p); // marked
+        observe_value(p[-i]); // clear
+        a[u+2u]=mark_value();
+        observe_value(p[-i]); // marked
+        p+=-i;
+        *p=0;
+        observe_value(a[3]); // clear
+        observe_value(*cell(a,3)); // marked
+        char **old=p;
+        p+=-1;
+        *p=mark_value();
+        observe_value(*old); // clear
+        observe_value(a[2]); // marked
+      }`, cpp)
+  })
+
+  it('selects the exact reference slot even for equal old values, duplicated arguments and nested forwarding', () => {
+    checkValueFlow('reference-slots', `
+      struct Box { char *field; };
+      void put(char *&out, char *v){out=v;}
+      void relay(char *&out, char *v){auto &r=out;put(r,v);}
+      void swap_slots(char *&a, char *&b){auto saved=a; a=b; b=saved;}
+      int main(){
+        Box a{}, b{};
+        relay(a.field,mark_value());
+        auto &x=a.field;
+        auto &alias=x;
+        put(b.field,x);
+        swap_slots(b.field,b.field);
+        put(alias,nullptr);
+        observe_value(a.field); // clear
+        observe_value(b.field); // marked
+        swap_slots(a.field,b.field);
+        observe_value(alias); // marked
+        observe_value(b.field); // clear
+        char **p=&a.field;
+        auto &where=*p;
+        p=&b.field;
+        put(*p,alias);
+        where=nullptr;
+        observe_value(a.field); // clear
+        observe_value(b.field); // marked
+      }`)
+  })
+
+  it('keeps a live const reference but preserves independent scalar snapshots and temporaries', () => {
+    checkValueFlow('const-readback', `
+      char *copy(char *v){return v;}
+      char *read_after(char *&out, char *const &live, char *v){out=v;return live;}
+      int main(){
+        char *xs[3]={};
+        int i=0;
+        char *const &r=xs[i++];
+        auto saved=r;
+        xs[0]=mark_value();
+        char *const &temp=copy(r);
+        observe_value(r); // marked
+        observe_value(saved); // clear
+        observe_value(xs[i]); // clear
+        observe_value(read_after(xs[0],xs[0],nullptr)); // clear
+        observe_value(r); // clear
+        observe_value(temp); // marked
+        observe_value(read_after(xs[1],xs[1],mark_value())); // marked
+        observe_value(xs[i]); // marked
+        observe_value(r); // clear
+      }`)
+  })
+
+  it('preserves the returned cell across direct writes, aliases and reference arguments without repeating the index', () => {
+    checkValueFlow('result-location', `
+      char *&slot(int i, char **p) { return p[i]; }
+      void put(char *&s, char *v){s=v;}
+      int main(){
+        char *x[4]={}, *y[4]={};
+        int i=0;
+        slot(i++,x)=mark_value();
+        auto &r=slot(i++,x);
+        put(slot(i++,y),r);
+        put(r,x[0]);
+        observe_value(x[0]); // marked
+        observe_value(x[1]); // marked
+        observe_value(x[2]); // clear
+        observe_value(y[2]); // clear
+        slot(i,y)=r;
+        r=nullptr;
+        observe_value(x[1]); // clear
+        observe_value(y[3]); // marked
+      }`)
+  })
+
+  it('takes independent aggregate snapshots in calls and returns and executes user copy bodies', () => {
+    checkValueFlow('copy-behavior', `
+      struct Pair { char *a, *b; };
+      Pair flip(Pair p){char *s=p.a; p.a=p.b; p.b=s; return p;}
+      struct Custom {
+        char *v;
+        Custom(char *x):v(x){}
+        Custom(const Custom &):v(nullptr){}
+      };
+      int main(){
+        Pair x{}, y{};
+        x.a=mark_value();
+        y=x;
+        Pair z=flip(y);
+        observe_value(z.a); // clear
+        observe_value(z.b); // marked
+        y.a=nullptr;
+        observe_value(x.a); // marked
+        observe_value(y.a); // clear
+        observe_value(z.b); // marked
+        Pair q=z;
+        z.b=nullptr;
+        observe_value(q.b); // marked
+        observe_value(z.b); // clear
+        Custom first(x.a), second(first);
+        observe_value(first.v); // marked
+        observe_value(second.v); // clear
+      }`)
+  })
 
   it('uses concrete source lines in C and C++ without guessing a constant for a column', function () {
     if (!process.env.YASA_NATIVE_TEST_HELPER) this.skip()

@@ -116,6 +116,20 @@ class CppAnalyzer extends CAnalyzer {
   private callerScope?: any
   private readonly referenceBindings = new WeakMap<object, Map<string, Binding>>()
 
+  private referenceTarget(scope: any, expr: any, state: any): Binding | undefined {
+    if (expr?.type === 'Identifier') return this.resolveBinding(scope, expr)
+    const loc = this.evaluatedLocation(expr, state)
+    if (!loc) return
+    if (!loc.member) return this.resolveBinding(loc.scope, loc.node)
+    return { scope: loc.scope, name: loc.node.name || '', element: loc.node }
+  }
+
+  private bindReference(scope: any, id: string, target: Binding) {
+    const bindings = this.referenceBindings.get(scope) || new Map<string, Binding>()
+    bindings.set(id, target)
+    this.referenceBindings.set(scope, bindings)
+  }
+
   override executeCall(node: any, fclos: any, state: any, scope: any, callInfo: CallInfo): any {
     const previous = this.callerScope
     this.callerScope = scope
@@ -138,15 +152,14 @@ class CppAnalyzer extends CAnalyzer {
     if (!this.callerScope || node?.type !== 'CallExpression') return
     for (const bound of state.callInfo?.boundCall?.params || []) {
       const param = params[bound.index]
-      if (!param?._meta?.clangWritableReference || bound.argIndexes.length !== 1) continue
+      if (bound.argIndexes.length !== 1) continue
       const argument = node.arguments?.[bound.argIndexes[0]]
+      if (!param?._meta?.clangWritableReference &&
+          !(param?._meta?.clangReadOnlyReference && argument?._meta?.clangReadOnlyLvalue)) continue
       const id = param.id?._meta?.clangDeclarationId
-      if (!id || argument?.type !== 'Identifier') continue
-      const target = this.resolveBinding(this.callerScope, argument)
-      if (!target) continue
-      const bindings = this.referenceBindings.get(frame) || new Map<string, Binding>()
-      bindings.set(id, target)
-      this.referenceBindings.set(frame, bindings)
+      if (!id || !argument) continue
+      const target = this.referenceTarget(this.callerScope, argument, state)
+      if (target) this.bindReference(frame, id, target)
     }
   }
 
@@ -343,14 +356,22 @@ class CppAnalyzer extends CAnalyzer {
   override processVariableDeclaration(scope: any, node: any, state: any): any {
     node = this.localizeAnonymous(node)
     const id = node.id?._meta?.clangDeclarationId
+    if (id && node.init && (node._meta?.clangStorageReference ||
+        node._meta?.reference === 'lvalue' && node.init._meta?.clangLvalueCall)) {
+      this.referenceBindings.get(scope)?.delete(id)
+      return this.withLocations([node.init], () => {
+        const value = super.processVariableDeclaration(scope, node, state)
+        const target = this.referenceTarget(scope, node.init, state)
+        if (target) this.bindReference(scope, id, target)
+        return value
+      })
+    }
     if (id && node._meta?.clangElementReference && node.init) {
       // A frame can be reused. Never inherit a previous iteration's target.
       this.referenceBindings.get(scope)?.delete(id)
       const { value, storage, index } = this.declareElement(scope, node, state)
       if (storage && index) {
-        const bindings = this.referenceBindings.get(scope) || new Map<string, Binding>()
-        bindings.set(id, { scope: storage, name: node.id.name, element: index })
-        this.referenceBindings.set(scope, bindings)
+        this.bindReference(scope, id, { scope: storage, name: node.id.name, element: index })
       }
       return value
     }
@@ -588,6 +609,14 @@ class CppAnalyzer extends CAnalyzer {
           _meta: { ...node.callee._meta, qualifier: '', globalQualified: true },
         },
       }
+    }
+    // Record operands during normal argument evaluation. Only onParamsBound
+    // knows whether the selected overload accepts a writable reference.
+    if (this.languageId === 'cpp' && node.arguments?.length) {
+      const locations = node.arguments.filter((arg: any) => arg?.type === 'MemberAccess' ||
+        arg?.type === 'DereferenceExpression' || arg?._meta?.clangIndexedReference ||
+        arg?._meta?.clangStoragePath || arg?._meta?.clangArrayResult || arg?._meta?.clangLvalueCall)
+      if (locations.length) return this.withLocations(locations, () => super.processCallExpression(scope, node, state))
     }
     return super.processCallExpression(scope, node, state)
   }

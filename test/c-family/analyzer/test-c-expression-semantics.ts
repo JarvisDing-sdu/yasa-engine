@@ -4,7 +4,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { after, before, describe, it } from 'mocha'
-import { countedLoopTest, fitsLoopBudget, foldConstant, maxTailSteps, proveTailSteps } from '../../../src/engine/analyzer/c-family/c/c-const-eval'
+import { countedLoopTest, exactIterations, fitsLoopBudget, foldConstant, maxExactIterations, maxTailSteps, proveTailSteps } from '../../../src/engine/analyzer/c-family/c/c-const-eval'
 import CFamilyAnalyzer = require('../../../src/engine/analyzer/c-family/c-family-analyzer')
 const Analyzer = require('../../../src/engine/analyzer/common/analyzer')
 
@@ -110,6 +110,84 @@ describe('C expression and storage semantics', function () {
     assert.deepEqual(seen, ['yield','await','payload'])
   })
 
+  it('prunes a scalar conditional only for a proven read and never repeats the test', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    analyzer.flow = {}
+    const read = (type: string) => ({
+      type: 'Identifier', name: 'which', _meta: { clang: { kind: 'DeclRefExpr', type }, clangDeclarationId: 'n' },
+    })
+    const lit = (value: number | boolean) => ({ type: 'Literal', value })
+    const n = read('int')
+    assert.equal(analyzer.conditionalChoice(n, lit(-1), {}), true)
+    assert.equal(analyzer.conditionalChoice(read('const unsigned int'), lit(0), {}), false)
+    for (const expr of [read('volatile int'), read('float'), read('char'), read('int *'), { type: 'Identifier' },
+      { ...n, _meta: { ...n._meta, cFamilySymbol: 'global' } }, { type: 'CastExpression', expression: n }])
+      assert.equal(analyzer.conditionalChoice(expr, lit(1), {}), undefined)
+    for (const value of [undefined, { type: 'UnionValue' }, lit(65536), lit(1.5),
+      { ...lit(0), taint: { isTainted: true } }, { ...lit(1), taint: { isTaintedRec: true } }])
+      assert.equal(analyzer.conditionalChoice(n, value, {}), undefined)
+    assert.equal(analyzer.conditionalChoice(read('unsigned int'), lit(-1), {}), undefined)
+    assert.equal(analyzer.conditionalChoice(n, lit(0), { einfo: { loop_stack: [{}] } }), undefined)
+    analyzer.flow.uncertainWrites = new Set(['n'])
+    assert.equal(analyzer.conditionalChoice(n, lit(0), {}), undefined)
+    analyzer.flow.uncertainWrites.clear()
+    const other = read('long'), chosen = read('short')
+    const calls: any[] = []
+    analyzer.processInstruction = (_: any, expr: any) => {
+      calls.push(expr)
+      if (expr === n) return lit(0)
+      assert.equal(expr, chosen)
+      return lit(28)
+    }
+    const node = { test: n, consequent: other, alternative: chosen, _meta: { clang: { kind: 'ConditionalOperator' } } }
+    assert.equal(analyzer.processConditionalExpression({}, node, {}).value, 28)
+    assert.deepEqual(calls, [n, chosen])
+  })
+
+  it('bounds evaluated index arithmetic and preserves labelled, wrapping and target-specific results', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    analyzer.processInstruction = () => { throw new Error('an index was replayed') }
+    const lit = (value: number) => ({ type: 'Literal', value })
+    const binary = (left: any, operator: string, right: any, type = 'int') => ({
+      qid: 'test.index', type: 'BinaryExpression', operator, left, right, _meta: { clang: { kind: 'BinaryOperator', type } },
+    })
+    const sum = binary(lit(1), '+', lit(2))
+    const product = binary(sum, '*', lit(3))
+    assert.equal(analyzer.cellIndex(product, product).value, 9)
+    const negative = binary(lit(1), '-', lit(2))
+    assert.equal(analyzer.cellIndex(negative, negative).value, -1)
+    const large = binary(lit(20000), '+', lit(20000))
+    const marked = { ...lit(2), taint: { isTaintedRec: true } }
+    for (const input of [
+      binary(lit(0), '-', lit(1), 'unsigned int'), binary(lit(-1), '+', lit(2), 'unsigned long'),
+      binary(large, '-', lit(20000)), binary(lit(2), '/', lit(1)), binary(lit(0), '+', marked),
+      binary(sum, '*', lit(1), 'double'), binary({ type: 'Identifier', name: 'i' }, '-', lit(2)),
+      binary({ ...lit(1), _meta: { clang: { type: 'volatile int' } } }, '+', lit(2)),
+      binary({ ...sum, taint: { isTaintedRec: true } }, '+', lit(2)),
+    ]) assert.equal(analyzer.cellIndex(input, input), input)
+  })
+
+  it('restores pending locations across re-entry, duplicate targets and an exceptional return', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    const expr = { type: 'MemberAccess' }, first = {}, other = {}
+    const key = { type: 'Literal', value: 0 }
+    analyzer.withLocations([expr], () => {
+      analyzer.withLocations([expr], () => {
+        analyzer.rememberElement(expr, other, key)
+        assert.equal(analyzer.evaluatedLocation(expr, {}).scope, other)
+      })
+      assert.equal(analyzer.evaluatedLocation(expr, {}), undefined)
+      analyzer.rememberElement(expr, first, key)
+      assert.throws(() => analyzer.withLocations([expr, expr], () => {
+        analyzer.rememberElement(expr, other, key)
+        throw new Error('test unwind')
+      }), /test unwind/)
+      assert.equal(analyzer.evaluatedLocation(expr, {}).scope, first)
+    })
+    assert.equal(analyzer.evaluatedLocation(expr, {}), undefined)
+    assert.equal(analyzer.evaluatedLocations, undefined)
+  })
+
   it('leaves an unknown or labelled boolean index symbolic and evaluates it only once', () => {
     const analyzer = Object.create(CFamilyAnalyzer.prototype)
     let visits = 0
@@ -178,6 +256,15 @@ describe('C expression and storage semantics', function () {
     assert.equal(countedLoopTest(modified, 1), undefined)
     assert.deepEqual(fn('bounds').body.body.map(fitsLoopBudget),
       [true, true, false, false, false, true, true, false])
+    assert.deepEqual(fn('bounds').body.body.map(exactIterations),
+      [0, 1, undefined, undefined, undefined, 1, 2, 3])
+    const loop = fn('bounds').body.body.at(-1)
+    const changed = (assign: object) => ({ ...loop, _meta: { clangIntCounter: { ...loop._meta.clangIntCounter, ...assign } } })
+    assert.equal(exactIterations(changed({ bound: maxExactIterations })), maxExactIterations)
+    for (const change of [{ id: 'other' }, { bound: maxExactIterations + 1 }, { initial: NaN },
+        { bound: 65536 }, { step: 0 }, { step: -1 }, { step: 2 }])
+      assert.equal(exactIterations(changed(change)), undefined)
+    assert.equal(exactIterations({ ...loop, update: { ...loop.update, operator: '--' } }), undefined)
     Object.defineProperty(readOnly.body, 'runtimeState', { enumerable: true, get() { throw Error('unexpected state traversal') } })
     assert.equal(countedLoopTest(readOnly, 1), 0)
   })

@@ -536,9 +536,13 @@ function createAstParser(state: AstReaderState): JsonParser {
         }
       }
       if (value.kind === 'CXXMethodDecl') {
-        if (value.name === 'operator[]' && !value.yasaSequenceElement) state.consumer.observeLibraryMethod?.(value)
-        else if (parent.value?.name === 'basic_string' || value.yasaSequenceElement)
+        // Plain Clang JSON omits the extractor's sequence proof. Retain only
+        // the declaring specialization and namespace for relevant methods.
+        if (parent.value?.name === 'basic_string' || value.yasaSequenceElement ||
+            (value.name === 'at' || value.name === 'operator[]') &&
+              (parent.value?.name === 'vector' || parent.value?.name === 'array'))
           state.consumer.observeLibraryMethod?.(value, parent.value, declarationScope(this.stack).scopeNames)
+        else if (value.name === 'operator[]') state.consumer.observeLibraryMethod?.(value)
       }
       // Header subtrees are released incrementally. A type predicate needs just
       // its operands and their substitution/qualification wrappers, not a header AST.

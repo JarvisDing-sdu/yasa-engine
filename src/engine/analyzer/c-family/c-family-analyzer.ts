@@ -157,8 +157,11 @@ class CFamilyAnalyzer extends CppAnalyzer {
     const symbol = base ? node._meta.clangConstructorSymbol : node._meta?.clangDirectMethod
     if (symbol) {
       const resolved = member?.ast?.fdef?._meta?.clang?.mangledName
-      const mismatch = !!resolved && resolved !== symbol
-      const bound = this.directMethod(symbol, node.loc?.sourcefile, base ? this.thisFClos : receiver, mismatch)
+      // An aggregate created by an initializer list can have fields but no
+      // method table. Clang still selected one concrete, same-unit body
+      // (for example a generated copy assignment). Never guess by name.
+      const local = resolved ? resolved !== symbol : !base && member?.vtype !== 'fclos' && receiver?.vtype === 'object'
+      const bound = this.directMethod(symbol, node.loc?.sourcefile, base ? this.thisFClos : receiver, local)
       if (bound) return bound
     }
     return super.bindMemberReceiver(member, receiver, node)
