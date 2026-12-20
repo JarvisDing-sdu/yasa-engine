@@ -101,7 +101,7 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
   if (backend === 'clang') {
     const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-clang-ast-'))
     try {
-      const { convertCompilerTree, constantsFor } =
+      const { convertCompilerTree, constantsFor, scalarLayoutFor } =
         require('../engine/parser/c-family/c-family-ast-builder') as typeof CBuilder
       const prepared = await preprocessUnit(
         context,
@@ -148,6 +148,7 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
           languageVersion: context.standard || undefined,
           validated: true,
           resolveConstants: constantsFor(prepared),
+          resolveScalarLayout: () => scalarLayoutFor(prepared),
         })
       }
       compilerStderr = ['preprocess.stderr', frontend?.actual === 'native' ? 'native.stderr' : 'declarations.stderr']

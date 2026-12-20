@@ -6,7 +6,7 @@ type Probe = () => Promise<VersionOutput>
 
 // Resolve like execFile, including relative PATH entries. A script may delegate to
 // another compiler using mutable configuration outside the declared environment.
-function executableKey(driver: string, cwd: string, env: NodeJS.ProcessEnv): unknown[] | undefined {
+export function executableKey(driver: string, cwd: string, env: NodeJS.ProcessEnv): unknown[] | undefined {
   if (process.platform !== 'darwin' && process.platform !== 'linux') return
   if (!driver.includes('/') && env.PATH === undefined) return
   const directories = driver.includes('/') ? [''] : env.PATH!.split(path.delimiter)

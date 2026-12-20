@@ -8,6 +8,7 @@ import { readCompilerDeclarations } from '../../../src/engine/parser/c-family/co
 import { decodeLineMarkers } from '../../../src/engine/parser/c-family/source-map'
 import { ClangUastConverter, convertClangAstFile } from '../../../src/engine/parser/c-family/clang-uast'
 import { signedIndexWidth } from '../../../src/engine/parser/c-family/indexed-reference'
+import { parseScalarLayout, scalarLayoutFor } from '../../../src/engine/parser/c-family/scalar-layout'
 
 const engine = path.resolve(__dirname, '../../..')
 const fixtures = path.join(__dirname, '../fixtures/clang')
@@ -3567,7 +3568,7 @@ describe('experimental Clang AST to UAST', function () {
     }
   })
 
-  it('binds a returned subscript by parameter declarations and keeps other returning calls unresolved', () => {
+  it('distinguishes direct, selected and displaced returned elements without substituting a fixed index', () => {
     const code = `
       char *&slot(int, char **);
       char *get(int i, char **p) { return p[i]; }
@@ -3593,7 +3594,276 @@ describe('experimental Clang AST to UAST', function () {
       assert.deepStrictEqual(calls[0]._meta.clangArrayResult,{base:1,index:0})
       assert.ok(walk(use.body, 'VariableDeclaration').find(v => v.id.name === 'cell')._meta.clangElementReference)
       assert.strictEqual(walk(use.body, 'UnaryExpression').filter(v => v.operator === '++').length, 1)
-      assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, 2)
+      for (const [name, origin] of [['choose', 'conditional'], ['shifted', 'element']]) {
+        assert.strictEqual(fn(name)._meta.clangReferenceResult, origin)
+        const call = calls.find(c => c.callee.name === name)
+        assert.strictEqual(call._meta.clangReferenceResult, origin)
+        assert.strictEqual(call._meta.clangLvalueCall, true)
+        assert.strictEqual(call._meta.clangArrayResult, undefined)
+      }
+      assert.strictEqual(walk(fn('choose').body, 'ConditionalExpression').length, 1)
+      assert.strictEqual(walk(fn('shifted').body, 'BinaryExpression').filter(n => n.operator === '+').length, 1)
+      assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, undefined)
+    }
+  })
+
+  it('binds constructors through record aliases and concrete member templates by declaration', () => {
+    const code = `
+      enum Mode { Primary, Secondary };
+      template<Mode Which> struct Layer {
+        template<class T> struct View {
+          T *ptr;
+          View(T *p) : ptr(p) {}
+          T &cell(int i) { return ptr[i]; }
+        };
+        template<class V> void fill(V &v) { v.cell(0) = 6; }
+      };
+      using First = Layer<Primary>::View<int>;
+      using Second = Layer<Secondary>::View<int>;
+      struct Expose : Layer<Primary> { using Layer::fill; };
+      struct Generic { template<class T> Generic(T *) {} };
+      using Alias = Generic;
+      void demo(int *a, int *b) {
+        First x(a);
+        Second y(b);
+        Alias z(a);
+        Expose obj;
+        obj.fill(x);
+        obj.fill(y);
+      }
+    `
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('bound-record-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const definitions = walk(tree, 'FunctionDefinition')
+      const demo = definitions.find(v => v.id?.name === 'demo')
+      const vars = walk(demo.body, 'VariableDeclaration')
+      const ctor = (name: string) => vars.find(v => v.id.name === name).init._meta.clangConstructorSymbol
+      assert.ok(ctor('x') && ctor('y'))
+      assert.notStrictEqual(ctor('x'), ctor('y'))
+      assert.strictEqual(ctor('z'), undefined)
+      for (const key of ['x', 'y']) {
+        const body = definitions.filter(v => v._meta?.isConstructor && v._meta.clang?.mangledName === ctor(key))
+        assert.strictEqual(body.length, 1)
+      }
+      const calls = walk(demo.body, 'CallExpression').filter(v => v.callee?.property?.name === 'fill')
+      assert.strictEqual(calls.length, 2)
+      const selected = calls.map(c => c._meta?.clangSameUnitMethod)
+      assert.ok(selected[0] && selected[1] && selected[0] !== selected[1])
+      for (const call of calls) {
+        assert.strictEqual(call.callee._meta.clangDirectMethod, call._meta.clangSameUnitMethod)
+        assert.strictEqual(definitions.filter(v =>
+          v._meta?.clangSameUnitMethodDefinition === call._meta.clangSameUnitMethod).length, 1)
+      }
+    }
+  })
+
+  it('distinguishes a proven row from a byte view and declines unrelated storage', () => {
+    const code = `
+      int *outside;
+      int &row(int *p,int x,int y,int w) { return p[x+y*w]; }
+      int &via(int *p,int x,int y,int w) { int *s=p+y*w; int *t=s+x; return *t; }
+      int &bytes(char *p,int n) { int *t=(int*)(p+n); return *t; }
+      int &direct(unsigned char *p,int n) { return *reinterpret_cast<int*>(p+n*sizeof(int)); }
+      int &other(int *p) { int *q=outside; return *q; }
+      int &changed(int *p,int &x) { int *q=p+x++; return *q; }
+      int &cut(int *p,int x) { int *q=p+(unsigned char)x; return *q; }
+      int &skipped(int *p,int *s) { int *q=p; int *r=s; return *r; }
+      int &noisy(int *p,volatile int x) { int *q=p+x; return *q; }
+      int &drop(const char *p) { int *q=(int*)p; return *q; }
+      void update(int *p,char *b,int n) {
+        row(p,n,1,3)=2; via(p,n,1,3)=3; bytes(b,n)=4;
+      }`
+    for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('offset-proof-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const meta = (name: string) => walk(tree, 'FunctionDefinition').find(f => f.id.name === name)._meta
+      assert.strictEqual(meta('row').clangReferenceResult, 'element')
+      assert.strictEqual(meta('via').clangReferenceResult, 'pointee')
+      assert.strictEqual(meta('via').clangReturnedPointee, 'typed')
+      for (const name of ['direct', 'bytes']) {
+        assert.strictEqual(meta(name).clangReturnedPointee, 'byte-view')
+        assert.strictEqual(meta(name).clangReferenceResult, undefined)
+      }
+      for (const name of ['other','changed','cut','skipped','noisy','drop']) {
+        assert.strictEqual(meta(name).clangReturnedPointee, undefined, name)
+        assert.strictEqual(meta(name).clangReferenceResult, undefined, name)
+      }
+      assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, 1)
+    }
+  })
+
+  it('retains byte units only for an associated field with compatible pointer assignment', () => {
+    const code = `
+      typedef unsigned char Unit;
+      struct Row { Unit *data; int step; };
+      struct Twin { Unit *data; };
+      struct Block { unsigned short *data; };
+      int *locate(struct Row r) { return (int*)(r.data+(&r)->step); }
+      int *unknown(struct Twin r) { return (int*)(r.data+1); }
+      int *words(struct Block r) { return (int*)(r.data+2); }
+      void setup(struct Row *r, unsigned char *p) { r->data=p; }
+      struct Row *address(struct Row *r) { return r; }
+    `
+    for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('field-unit-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const named = (name: string) => walk(tree, 'FunctionDefinition').find(f => f.id.name === name)
+      const cast = (name: string) => walk(named(name), 'CastExpression').find(c => c._meta.clang.type === 'int *')
+      assert.strictEqual(cast('locate')._meta.clangByteAlias, 'Unit *')
+      for (const name of ['unknown','words']) {
+        assert.strictEqual(cast(name)._meta.clangByteAlias, undefined)
+        assert.strictEqual(cast(name)._meta.clangElementBytes, undefined)
+      }
+      assert.strictEqual(walk(named('locate'), 'ReferenceExpression')[0]._meta.clangDirectReceiver, true)
+    }
+  })
+
+  it('distinguishes ordinary field updates from bitfields, volatile fields and overloaded address-of', () => {
+    const code = `
+      struct Fields { int count; unsigned int bits:3; volatile int state; };
+      struct View { Fields *operator&(); };
+      int run(Fields &f, View &v) {
+        f.bits++; ++f.state; --f.count;
+        Fields *address=&f;
+        return (&f)->count + (&v)->count + address->count;
+      }
+    `
+    for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('field-write-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const updates = walk(tree, 'UnaryExpression').filter(n => n._meta?.clangIntegerFieldUpdate)
+      assert.deepStrictEqual(updates.map(n => n.argument.property.name), ['count'])
+      assert.strictEqual(walk(tree, 'ReferenceExpression').filter(n => n._meta?.clangDirectReceiver).length, 1)
+      assert.ok(walk(tree, 'CallExpression').some(n => n._meta?.clang?.kind === 'CXXOperatorCallExpr'))
+    }
+  })
+
+  it('retains integer aliases per expression across nested scopes without losing qualifiers', () => {
+    const code = `
+      typedef unsigned int Count;
+      typedef Count Index;
+      typedef volatile long Sample;
+      typedef double Rate;
+      int choose(int *data, Index n, Sample signal, Rate rate) {
+        int a=data[n-1];
+        {
+          typedef long Index;
+          Index k=1;
+          a+=data[k-1];
+        }
+        a+=(int)(rate+rate);
+        return a+(int)signal;
+      }
+    `
+    for (const lang of ['c','cpp'] as const) for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('integer-scope-' + mode, code, lang, lang === 'c' ? 'c11' : 'c++17', [], true, mode)
+      const arithmetic = walk(tree,'BinaryExpression')
+      const sub = arithmetic.filter(e => e.operator === '-').map(e => e._meta.clang)
+      assert.deepEqual(sub.map(c => c.type), ['Index','Index'])
+      assert.deepEqual(sub.map(c => c.integerType).sort(), ['long','unsigned int'])
+      const ids = walk(tree,'Identifier')
+      assert.ok(ids.some(i => i.name === 'signal' && i._meta?.clang?.integerType === 'volatile long'))
+      assert.ok(ids.some(i => i.name === 'rate' && i._meta?.clang?.type === 'Rate'))
+      assert.ok(ids.every(i => i.name !== 'rate' || !i._meta?.clang?.integerType))
+    }
+  })
+
+  it('keeps literal tables compact and retains narrowing casts that can change values', () => {
+    const code = `
+      static const unsigned short words[]={127,128,32768,65535u};
+      static const unsigned char bytes[]={128,255};
+      static const short values[]={128,32767};
+      unsigned char truncate(unsigned n) { unsigned char b=n; return b; }
+      unsigned char over(void) { return 256; }
+      int get(void) { return words[1]+bytes[1]+values[0]; }
+    `
+    for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('literal-bounds-' + mode, code, 'c', 'c11', [], true, mode)
+      const decls = walk(tree, 'VariableDeclaration')
+      for (const [name, values] of [['words',[127,128,32768,65535]],['bytes',[128,255]],['values',[128,32767]]]) {
+        const entries = decls.find(d => d.id.name === name).init.properties
+        assert.ok(entries.every((item: any) => item.value.type === 'Literal'))
+        assert.deepStrictEqual(entries.map((item: any) => item.value.value), values)
+      }
+      const casts = walk(tree, 'CastExpression').filter(c => c._meta.clang.type === 'unsigned char')
+      assert.strictEqual(casts.length, 2)
+      assert.ok(casts.some(c => c.expression.value === 256))
+    }
+  })
+
+  it('separates compiler data models for the same source and ignores user size macros', async function () {
+    const driver = spawnSync('clang', ['--version'], { encoding: 'utf8' })
+    const read = (flag: string) => scalarLayoutFor({ compilerId: driver.stdout, context: {
+      argv: ['clang',flag,'-D__SIZEOF_LONG__=2','-c','a.c'], language: 'c',
+      directory, sourceFile: path.join(directory,'a.c'),
+    } } as any)
+    const target = await read('--target=x86_64-unknown-linux-gnu')
+    if (!target) this.skip() // A wrapper cannot establish a stable driver identity.
+    assert.strictEqual(target.bytes.get('long'), 8)
+    const small = await read('--target=i386-unknown-linux-gnu')
+    assert.strictEqual(small?.bytes.get('long'), 4)
+    assert.strictEqual(await read('--target=x86_64-unknown-linux-gnu'), target)
+    assert.strictEqual(await read('-unknown-flag'), undefined)
+    assert.strictEqual(parseScalarLayout('#define __CHAR_BIT__ 8\n'), undefined)
+    assert.strictEqual(parseScalarLayout('#define __clang__ 1\n#define __CHAR_BIT__ 8\n#define __CHAR_BIT__ 16\n'), undefined)
+  })
+
+  it('keeps sizeof, byte widths and unsigned narrowing distinct in the C tree', () => {
+    const code = `void store(char *p, unsigned long n, int v) {
+      unsigned char small=n;
+      *(long*)(p+small)=v;
+      *(int*)(p+sizeof(int))=(unsigned char)n;
+    }`
+    for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('scalar-layout-' + mode, code, 'c', 'c11', [], true, mode)
+      const casts = walk(tree, 'CastExpression')
+      const widths = casts.map(c => c._meta.clangIntegerCast).filter(c => c?.unsigned).map(c => c.bits)
+      const sizes = walk(tree, 'CallExpression').filter(c => c.callee.name === 'sizeof')
+      assert.strictEqual(sizes.length, 1)
+      const bytes = sizes[0]._meta.clangSizeBytes
+      if (!bytes) {
+        assert.ok(casts.every(c => !c._meta.clangElementBytes && !c._meta.clangIntegerCast))
+        continue
+      }
+      assert.strictEqual(widths.length, 2)
+      assert.strictEqual(widths[0], widths[1])
+      assert.strictEqual(casts.find(c => c._meta.clang.type === 'int *')._meta.clangElementBytes, bytes)
+      assert.ok(casts.find(c => c._meta.clang.type === 'long *')._meta.clangElementBytes >= bytes)
+    }
+  })
+
+  it('requires a proven reference origin and separates an alias from a converted temporary', () => {
+    const code = `
+      struct Box { int first, second; };
+      int &same(int &n);
+      int &relay(int &x) { return same(x); }
+      int &same(int &n) { return n; }
+      int &member(Box &b) { return b.second; }
+      int &deref(int *p) { return *p; }
+      int &one(int *p) { return p[1]; }
+      int &external(int &);
+      int &unknown(int &a) { return external(a); }
+      int &cycle(int &);
+      int &again(int &a) { return cycle(a); }
+      int &cycle(int &a) { return again(a); }
+      int &narrow(int *p,int i) { return p[(unsigned char)i]; }
+      int &changing(int *p,int &k) { ++k; return p[k]; }
+      int &other(int &n) { static int saved=n; return saved; }
+      void use(int &n, Box &b, int *p) {
+        const int &live=relay(n);
+        const long &copy=relay(n);
+        relay(n)=0; member(b)=1; deref(p)=2; one(p)=3;
+        external(n)=4; unknown(n)=5; cycle(n)=6; narrow(p,n)=7; changing(p,n)=8; other(n)=9;
+      }`
+    for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('origins-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const use = walk(tree, 'FunctionDefinition').find(v => v.id?.name === 'use')
+      const locals = walk(use.body, 'VariableDeclaration')
+      assert.strictEqual(locals.find(v => v.id.name === 'live')._meta.clangStorageReference, true)
+      assert.strictEqual(locals.find(v => v.id.name === 'copy')._meta.clangStorageReference, undefined)
+      const targets = walk(use.body, 'AssignmentExpression').map(n => n.left)
+      assert.deepStrictEqual(targets.map(t => t._meta.clangReferenceResult), [
+        'forward', 'field', 'pointee', 'element', undefined, undefined, undefined, undefined, undefined, undefined,
+      ])
+      for (const t of targets.slice(4)) assert.strictEqual(t._meta.clangArrayResult, undefined)
+      assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, 6)
     }
   })
 
@@ -4447,6 +4717,41 @@ describe('experimental Clang AST to UAST', function () {
     const params = walk(tree,'VariableDeclaration').filter(n => n._meta?.isParameter)
     assert.ok(params.some(p => p.init?._meta?.clang?.kind === 'SourceLocExpr'))
     assert.ok(params.every(p => !walk(p.init,'Literal').some(l => l._meta?.clang?.kind === 'SourceLocExpr')))
+  })
+
+  it('uses the presumed line and original marker spelling for direct source builtins only', () => {
+    const code = `#define CURRENT() __builtin_LINE()
+#line 401 "stage/../named.c"
+unsigned first(void) { return CURRENT(); }
+const char *where(void) { return __builtin_FILE(); }
+unsigned col(void) { return __builtin_COLUMN(); }
+`
+    for (const language of ['c','cpp'] as const) for (const mode of ['auto','off'] as const) {
+      const tree = dumpLanguage('presumed-' + mode, code, language, language === 'c' ? 'c11' : 'c++17', [], true, mode)
+      const value = (name: string) => walk(walk(tree, 'FunctionDefinition').find(f => f.id.name === name), 'ReturnStatement')[0].argument
+      assert.strictEqual(value('first').value, 401)
+      assert.strictEqual(value('first')._meta.clangSourceLocation, 'line')
+      assert.strictEqual(value('where').value, 'stage/../named.c')
+      assert.strictEqual(value('where')._meta.clangSourceLocation, 'file')
+      assert.strictEqual(value('col').type, 'Noop')
+      assert.strictEqual(tree._meta.clangBackend.unsupported.SourceLocExpr, 1)
+    }
+  })
+
+  it('does not substitute the declaration line for an unknown caller in CLI JSON', () => {
+    const tree = dumpLanguage('deferred-source', `
+      unsigned f(unsigned n=__builtin_LINE()) { return n; }
+      struct S { unsigned line=__builtin_LINE(); S() {} };
+      unsigned test() {
+        struct Local { unsigned line=__builtin_LINE(); Local() {} };
+        Local value;
+        S s;
+        return f()+s.line+value.line;
+      }`, 'cpp', 'c++17', [], true, 'off')
+    const sites = (kind: string) => walk(tree, kind).filter(x => x._meta?.clang?.kind === 'SourceLocExpr')
+    assert.ok(sites('Noop').length >= 2)
+    assert.strictEqual(sites('Literal').length, 0)
+    assert.ok(tree._meta.clangBackend.unsupported.SourceLocExpr >= 2)
   })
 
   it('restores inherited defaults, constructor defaults and in-class field initializers', () => {

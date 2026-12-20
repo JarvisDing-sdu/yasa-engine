@@ -176,7 +176,11 @@ class CFamilyAnalyzer extends CppAnalyzer {
     // A qualified class name can be unavailable in the caller's runtime scope.
     // Keep the caller's class if its qualified name identifies the same owner.
     const symbol = node._meta?.clangConstructorSymbol
-    const owner = symbol && this.externalDefinitions.get(symbol)?.closure.parent
+    // Inline constructors can belong to a qualified name or alias that
+    // is unavailable by name here. Reject an ambiguous same-unit binding.
+    const local = symbol && this.graphMethods.get(node.loc?.sourcefile)?.get(symbol)
+    const match = local === undefined && symbol ? this.externalDefinitions.get(symbol) : local
+    const owner = match?.definition?._meta?.isConstructor && match.closure.parent
     if (owner?.ast?.cdef && owner.ast.cdef._meta.qualifiedName !== fdef?._meta?.qualifiedName) {
       return super.buildNewObject(owner.ast.cdef, owner, state, node, scope, callInfo)
     }

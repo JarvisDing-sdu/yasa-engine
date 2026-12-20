@@ -221,14 +221,7 @@ export function decodeLineMarkers(
   return { text: lines.join('\n'), sourceMap }
 }
 
-/**
- * Compiler line markers do not establish original token columns.
- * @param map
- * @param line
- * @param column Optional 1-based UTF-16 column in the generated line.
- * @returns {SourceOrigin | null} Original line without an unproven token column.
- */
-export function mapOrigin(map: SourceSegment[], line: number, column?: number): SourceOrigin | null {
+function segmentAt(map: SourceSegment[], line: number): SourceSegment | undefined {
   let lo = 0
   let hi = map.length - 1
   while (lo <= hi) {
@@ -236,17 +229,22 @@ export function mapOrigin(map: SourceSegment[], line: number, column?: number): 
     const segment = map[mid]
     if (line < segment.generatedStartLine) hi = mid - 1
     else if (line > segment.generatedEndLine) lo = mid + 1
-    else {
-      let original = segment.origin.line + line - segment.generatedStartLine
-      const cuts = segment.continuations?.[line]
-      if (cuts && column !== undefined) for (const [start, physical] of cuts) {
-        if (column < start) break
-        original = physical
-      }
-      return { ...segment.origin, line: original }
-    }
+    else return segment
   }
-  return null
+}
+
+/** Map a generated line and optional 1-based UTF-16 column to a source
+ * line. Compiler line markers do not establish original token columns. */
+export function mapOrigin(map: SourceSegment[], line: number, column?: number): SourceOrigin | null {
+  const segment = segmentAt(map, line)
+  if (!segment) return null
+  let original = segment.origin.line + line - segment.generatedStartLine
+  const cuts = segment.continuations?.[line]
+  if (cuts && column !== undefined) for (const [start, physical] of cuts) {
+    if (column < start) break
+    original = physical
+  }
+  return { ...segment.origin, line: original }
 }
 
 /** Use byte offsets from Clang against the original, unmodified UTF-8 text. */
@@ -290,6 +288,22 @@ export class RawCoordinates {
     }
     this.previousLine = Math.max(hi, 0)
     return hi + 1
+  }
+
+  /** Clang rereads the literal marker spelling in .i/.ii. A normalized
+   * path or the physical line of a continued macro can differ from it. */
+  presumedSite(map: SourceSegment[], offset: number): { file: string; line: number } | undefined {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= this.bytes.length) return
+    const generated = this.lineAt(offset)
+    const segment = segmentAt(map, generated)
+    if (!segment || segment.origin.system || segment.generatedStartLine < 2) return
+    const index = segment.generatedStartLine - 2
+    const raw = this.bytes.toString('utf8', this.starts[index], this.starts[index + 1])
+    const marker = /^#[ \t]+(\d+)[ \t]+"((?:\\[\\"]|[^"\\\r\n])*)"(?:[ \t]+[1-4])*[ \t]*\r?\n$/.exec(raw)
+    if (!marker || Number(marker[1]) !== segment.origin.line) return
+    const line = segment.origin.line + generated - segment.generatedStartLine
+    const file = decodeMarkerFilename(marker[2])
+    if (line > 0 && line <= 2147483647 && file && !file.startsWith('<') && !file.includes('\ufffd')) return { file, line }
   }
 
   private columnOffset(line: number, offset: number): number {

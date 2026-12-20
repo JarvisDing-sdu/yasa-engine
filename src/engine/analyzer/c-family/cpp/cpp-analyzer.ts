@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 import CAnalyzer = require('../c/c-analyzer')
+import type { CLocation } from '../c/storage-location'
 import type { CallInfo } from '../../common/call-args'
 import { applyCppLibraryModel } from './builtins/cpp-builtins'
 
@@ -13,6 +14,7 @@ interface Binding {
   scope: any
   name: string
   element?: any
+  choices?: CLocation[]
 }
 interface UsingEntry {
   usingNamespace?: string
@@ -118,8 +120,9 @@ class CppAnalyzer extends CAnalyzer {
 
   private referenceTarget(scope: any, expr: any, state: any): Binding | undefined {
     if (expr?.type === 'Identifier') return this.resolveBinding(scope, expr)
-    const loc = this.evaluatedLocation(expr, state)
+    const loc = this.evaluatedTarget(expr, state)
     if (!loc) return
+    if (Array.isArray(loc)) return { scope, name: '', choices: loc }
     if (!loc.member) return this.resolveBinding(loc.scope, loc.node)
     return { scope: loc.scope, name: loc.node.name || '', element: loc.node }
   }
@@ -356,8 +359,7 @@ class CppAnalyzer extends CAnalyzer {
   override processVariableDeclaration(scope: any, node: any, state: any): any {
     node = this.localizeAnonymous(node)
     const id = node.id?._meta?.clangDeclarationId
-    if (id && node.init && (node._meta?.clangStorageReference ||
-        node._meta?.reference === 'lvalue' && node.init._meta?.clangLvalueCall)) {
+    if (id && node.init && node._meta?.clangStorageReference) {
       this.referenceBindings.get(scope)?.delete(id)
       return this.withLocations([node.init], () => {
         const value = super.processVariableDeclaration(scope, node, state)
@@ -537,7 +539,15 @@ class CppAnalyzer extends CAnalyzer {
       s = s.parent, depth++
     ) {
       const alias = this.referenceBindings.get(s)?.get(node._meta?.clangDeclarationId)
-      if (alias) return alias
+      if (alias) {
+        if (this.watchingLocation(node)) {
+          // Capture the caller's binding, never the name of the callee's
+          // parameter. The same formal can refer to a different cell next time.
+          this.rememberLocation(node, alias.choices || { scope: alias.scope, member: !!alias.element,
+            node: alias.element || { type: 'Identifier', name: alias.name, loc: node.loc, _meta: {} } })
+        }
+        return alias
+      }
       if (owns(s, node.name)) return { scope: s, name: node.name }
       const block = [...this.lexicalBlocks].reverse().find((b) => b.parent === s.parent)
       const declared =
@@ -630,6 +640,7 @@ class CppAnalyzer extends CAnalyzer {
    */
   override processIdentifier(scope: any, node: any, state: any): any {
     const binding = this.resolveBinding(scope, node)
+    if (binding?.choices) return this.readChoices(binding.choices, state, node)
     if (binding?.element) return this.readIndexedCell(binding.scope, binding.element, state)
     return super.processIdentifier(binding?.scope || scope, binding ? { ...node, name: binding.name } : node, state)
   }
@@ -645,6 +656,10 @@ class CppAnalyzer extends CAnalyzer {
    */
   override saveVarInScope(scope: any, node: any, value: any, state: any, oldVal: any = null): any {
     const binding = this.resolveBinding(scope, node)
+    if (binding?.choices) {
+      this.writeTarget(binding.choices, value, state, node)
+      return value
+    }
     if (binding?.element) return this.saveVarInScopeRec(binding.scope, binding.element, value, state)
     return super.saveVarInScope(
       binding?.scope || scope,

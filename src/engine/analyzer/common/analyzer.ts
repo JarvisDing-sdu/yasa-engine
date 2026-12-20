@@ -2171,6 +2171,12 @@ class Analyzer extends BaseAnalyzer {
     return result
   }
 
+  /** A language can refine a compound result after both operands have run.
+   * Storage, checker callbacks and the expression itself must see the same value. */
+  protected compoundAssignmentResult(_node: AssignmentExpression, value: BinaryExprValue, _state: State): any {
+    return value
+  }
+
   /**
    * "left = right", "left *= right", etc.
    * @param scope
@@ -2291,14 +2297,15 @@ class Analyzer extends BaseAnalyzer {
         const hasTags = (val.left && val.left.taint?.isTaintedRec) || (val.right && val.right.taint?.isTaintedRec)
         if (hasTags) val.taint?.mergeFrom([val.left, val.right])
 
-        this.saveVarInScope(scope, node.left, val, state)
+        const assigned = this.compoundAssignmentResult(node, val, state)
+        this.saveVarInScope(scope, node.left, assigned, state)
 
         if (this.checkerManager && this.checkerManager.checkAtAssignment) {
           const lscope = this.getDefScope(scope, node.left)
           this.checkerManager.checkAtAssignment(this, scope, node, state, {
             lscope,
             lvalue: oldVal,
-            rvalue: val,
+            rvalue: assigned,
             pcond: state.pcond,
             binfo: state.binfo,
             entry_fclos: this.entry_fclos,
@@ -2308,7 +2315,7 @@ class Analyzer extends BaseAnalyzer {
           })
           // this.recordSideEffect(lscope, node.left, val.left);
         }
-        return val
+        return assigned
       }
       default: {
         // 其他操作符暂不支持，返回 UndefinedValue

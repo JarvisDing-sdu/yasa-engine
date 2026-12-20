@@ -1,6 +1,8 @@
 import { serialize, deserialize, getHeapStatistics } from 'v8'
 import retainLibraryBodies from './library-bodies'
 import { ClangUastConverter } from './clang-uast'
+import { scalarLayoutFor } from './scalar-layout'
+export { scalarLayoutFor }
 import * as fs from 'fs'
 import * as path from 'path'
 import { compilerConstantResolver, nativeConstantResolver } from './compiler-constants'
@@ -48,6 +50,7 @@ export async function convertCompilerTree(
   const context = unit.context
   const converter = new ClangUastConverter({
     raw,
+    resolveScalarLayout: () => scalarLayoutFor(unit),
     sourceMap: unit.sourceMap,
     sourcefile,
     originalSourcefile: context.sourceFile, language: context.language, languageVersion: context.standard || undefined,
@@ -321,6 +324,7 @@ export async function parsePreparedUnit(
         raw, sourceMap: prepared.sourceMap, sourcefile: moduleFile, originalSourcefile: context.sourceFile,
         language: context.language, languageVersion: context.standard || undefined, retainedRanges: prepared.libraryBodies,
         validated: true, resolveConstants: constantsFor(prepared),
+        resolveScalarLayout: () => scalarLayoutFor(prepared),
       })
       timings.clangUastMs = Date.now() - conversionStarted
     } else {
