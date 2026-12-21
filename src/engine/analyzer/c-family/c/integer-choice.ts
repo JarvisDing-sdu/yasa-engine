@@ -46,11 +46,24 @@ function pureSelection(expr: any, uncertain?: Set<string>): boolean {
   return valid(expr)
 }
 
-function operand(expr: any, value: any, uncertain?: Set<string>): number[] | undefined {
+function operand(expr: any, value: any, uncertain?: Set<string>, unsignedInts?: WeakSet<object>): number[] | undefined {
   const type = integerTypeOf(expr)
   if (!/^(?:const )?(?:unsigned )?(?:short|int|long|long long)$/.test(type)) return
   if (expr.type === 'Literal') {
     if (expr._meta?.clang?.kind !== 'IntegerLiteral' || expr.value !== value?.value || value?.vtype !== 'primitive') return
+  } else if (expr.type === 'MemberAccess') {
+    const owner = expr.object?._meta
+    const field = expr.property?._meta?.clangDeclarationId
+    if (expr.computed || expr._meta?.clang?.kind !== 'MemberExpr' || expr.object?.type !== 'Identifier' ||
+        !field || !owner?.clangDeclarationId || owner.cFamilySymbol || /\bvolatile\b/.test(integerTypeOf(expr.object)) ||
+        uncertain?.has(owner.clangDeclarationId) || uncertain?.has(owner.clangDeclarationId + '.' + field) ||
+        value?.vtype !== 'primitive') return
+  } else if (expr.type === 'CallExpression') {
+    // Use the return value from this call only. Never re-execute the callee
+    // or specialize a library model, an indirect call or a symbolic result.
+    const symbol = expr.callee?._meta?.cFamilySymbol
+    if (expr._meta?.clang?.kind !== 'CallExpr' || symbol?.kind !== 'function' || symbol.library ||
+        value?.vtype !== 'primitive') return
   } else if (expr.type === 'ConditionalExpression') {
     if (!pureSelection(expr, uncertain)) return
   } else if (expr.type === 'AssignmentExpression') {
@@ -60,6 +73,12 @@ function operand(expr: any, value: any, uncertain?: Set<string>): number[] | und
         !localInteger(expr.left, uncertain) || integerTypeOf(expr.left) !== 'int' ||
         value?.vtype !== 'primitive') return
   } else if (!localInteger(expr, uncertain)) return
+  // A result constructed using the actual unsigned-int width is also
+  // comparable outside the portable small-integer range. Do not infer
+  // this from the magnitude or spelling of an arbitrary abstract value.
+  if (unsignedInts?.has(value) && /^(?:const )?unsigned int$/.test(type) && unlabelled(value) &&
+      value.type === 'Literal' && value.vtype === 'primitive' && Number.isSafeInteger(value.value) &&
+      value.value >= 0) return [value.value]
   const numbers = integerChoices(value)
   if (numbers && (!type.includes('unsigned') || numbers.every(n => n >= 0))) return numbers
 }
@@ -74,14 +93,14 @@ const relations: ReadonlyMap<string, Relation> = new Map([
 /** Restrict a branch only if every possible pair agrees. In the absence
  * of a shared immutable input the full Cartesian product is conservative. */
 export function comparisonChoice(expr: any, result: any, uncertain?: Set<string>,
-                                 guards?: WeakMap<object, IndexCondition>): boolean | undefined {
+                                 guards?: WeakMap<object, IndexCondition>, unsignedInts?: WeakSet<object>): boolean | undefined {
   if (expr?.type !== 'BinaryExpression' || expr._meta?.clang?.kind !== 'BinaryOperator' ||
       !['int', 'bool'].includes(expr._meta.clang.type) || result?.type !== 'BinaryExpression' ||
       result.operator !== expr.operator || !unlabelled(result)) return
   const compare = relations.get(expr.operator)
   if (!compare) return
-  const left = operand(expr.left, result.left, uncertain)
-  const right = operand(expr.right, result.right, uncertain)
+  const left = operand(expr.left, result.left, uncertain, unsignedInts)
+  const right = operand(expr.right, result.right, uncertain, unsignedInts)
   if (!left || !right) return
   // Conversions between signed and unsigned types can change a negative
   // value. A nonnegative small integer is representable in either type.

@@ -1,7 +1,36 @@
 import * as assert from 'assert'
+import { userAngleInclude } from '../../../src/engine/parser/c-family/compiler-preprocess'
 import { decodeLineMarkers, mapOrigin, normalizeMarkerPaths, projectText, RawCoordinates } from '../../../src/engine/parser/c-family/source-map'
 
 describe('compiler source provenance', () => {
+  it('restores only literal dependencies resolved in a shared, explicit user directory', () => {
+    const accept = (flags: string[], spelling = 'pkg/item.h', parent = '/src/inc/pkg/wrapper.h', dest = '/src/inc/pkg/item.h') =>
+      userAngleInclude(flags, '/src')(parent, spelling, dest)
+    for (const flags of [['-Iinc'], ['-I', 'inc'], ['-I/src/inc']]) assert.equal(accept(flags), true)
+    for (const flags of [
+      [], ['-iquote', 'inc'], ['-include', '-Iinc'], ['-Xclang', '-Iinc'], ['-Iinc', '-isysteminc'],
+      ['-Iinc', '-isystem', 'inc/pkg'], ['-idirafter', 'inc', '-I', 'inc'],
+    ]) assert.equal(accept(flags), false)
+    for (const spelling of ['item.h', 'pkg/../pkg/item.h', '/src/inc/pkg/item.h', './pkg/item.h', 'pkg//item.h'])
+      assert.equal(accept(['-Iinc'], spelling), false)
+    assert.equal(accept(['-Iinc'], 'pkg/item.h', '/src/inc2/pkg/wrapper.h'), false)
+    assert.equal(accept(['-Iinc'], 'pkg/item.h', undefined, '/sdk/inc/pkg/item.h'), false)
+    const raw = '# 1 "main.c"\n# 1 "inc/pkg/wrapper.h" 1\n# 2 "inc/pkg/wrapper.h" 3\n# 1 "inc/pkg/item.h" 1 3\nint x;'
+    const system = (include: string, has = true, markers = raw) => {
+      const { sourceMap } = decodeLineMarkers(markers, '/src', undefined, {
+        read: () => Buffer.from('#pragma GCC system_header\n' + include),
+        has: () => has, userAngleInclude: userAngleInclude(['-Iinc'], '/src'),
+      })
+      return mapOrigin(sourceMap, 5)?.system
+    }
+    const include = '#include <pkg/item.h>'
+    assert.equal(system(include), false)
+    assert.equal(system(include, false), true)
+    assert.equal(system(include, true, raw.replace('" 1\n', '" 1 3\n')), true)
+    for (const source of ['#include NEXT', '#include_next <pkg/item.h>', include + '\n#line 5 "foo.h"'])
+      assert.equal(system(source), true)
+  })
+
   it('recovers only the unchanged suffix after a multiline invocation, at UTF-16 boundaries', () => {
     const file = '/src/main.cpp'
     const head = '  check("📄")'

@@ -158,6 +158,34 @@ export function compilerArguments(context: BuildContext, preprocessed = false): 
   return args
 }
 
+// A diagnostic-only system_header pragma propagates into nested <...> includes.
+// Require the resolved dependency and its parent to share an explicit -I root.
+// A system search directory takes precedence even if also supplied via -I.
+export function userAngleInclude(args: string[], cwd: string) {
+  const users = new Set<string>()
+  const systems = new Set<string>()
+  for (let i = 0; i < args.length; ++i) {
+    const arg = args[i]
+    const flag = /^(-I|-isystem|-idirafter)(.*)$/.exec(arg)
+    if (!flag) {
+      if (preprocessValues.has(arg) || arg === '-Xclang') ++i
+      continue
+    }
+    const target = flag[2] || args[++i]
+    if (target && !target.startsWith('=') && target !== '-')
+      (flag[1] === '-I' ? users : systems).add(path.resolve(cwd, target))
+  }
+  const below = (root: string, file: string) => file.startsWith(root + path.sep)
+  return (parent: string, spelling: string, resolved: string): boolean => {
+    if (path.isAbsolute(spelling) || spelling.split('/').some(part => !part || part === '.' || part === '..')) return false
+    for (const root of systems) if (below(root, resolved)) return false
+    for (const root of users) {
+      if (below(root, parent) && path.join(root, spelling) === resolved) return true
+    }
+    return false
+  }
+}
+
 /**
  * Make dependency escaping is independent of shell quoting.
  * @param text Compiler dependency output in Make syntax.
@@ -326,10 +354,11 @@ async function prepareOnce(
     const rawFile = path.join(directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i')
     const depFile = path.join(directory, 'dependencies.d')
     const beforeFile = path.join(directory, 'dependencies-before.d')
+    const preprocessArgs = compilerArguments(context)
     const dependencyStarted = Date.now()
     await run(
       [
-        ...compilerArguments(context),
+        ...preprocessArgs,
         '-x',
         context.language === 'cpp' ? 'c++' : 'c',
         '-M',
@@ -352,7 +381,7 @@ async function prepareOnce(
     const preprocessStarted = Date.now()
     await run(
       [
-        ...compilerArguments(context),
+        ...preprocessArgs,
         '-x',
         context.language === 'cpp' ? 'c++' : 'c',
         '-E',
@@ -381,6 +410,7 @@ async function prepareOnce(
     }
     const decoded = decodeLineMarkers(raw, context.directory, primary, {
       has: file => before.has(file),
+      userAngleInclude: userAngleInclude(preprocessArgs, context.directory),
       read(file) {
         if (!before.has(file)) return
         let buffer: Buffer | undefined

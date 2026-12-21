@@ -9,6 +9,14 @@ import { safeArguments } from '../../../src/engine/parser/c-family/compiler-expo
 const engine = path.resolve(__dirname, '../../..')
 
 describe('compiler export options', () => {
+  it('retains floating point model and x86 feature flags without accepting extra arguments', () => {
+    const flags = ['-ffp-model=precise', '-mlzcnt', '-mf16c', '-mfpmath=sse', '-mno-f16c', '-mno-lzcnt']
+    assert.deepStrictEqual(safeArguments([...flags]), flags)
+    for (const arg of ['-ffp-model=', '-ffp-model=precise,extra', '-ffp-model=precise-more',
+      '-mlzcnt2', '-mno-lzcnt,x', '-mf16cX', '-mfpmath=sse,387', '-mfpmath=unknown', '-mfpmath=sse\n'])
+      assert.throws(() => safeArguments([arg]), /Unsupported compiler option/, arg)
+  })
+
   it('preserves individual floating-point switches and rejects altered spellings', () => {
     const flags = ['-fassociative-math', '-fno-signed-zeros', '-fno-trapping-math', '-freciprocal-math',
       '-fno-associative-math', '-fsigned-zeros', '-ftrapping-math', '-fno-reciprocal-math']

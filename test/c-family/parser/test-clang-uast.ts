@@ -4712,6 +4712,95 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(tree._meta.clangBackend.unsupported.CXXDefaultInitExpr,undefined)
   })
 
+  it('bounds count parameters only for unmodified, unaliased declarations and a single step', () => {
+    const code = `
+      void forward(int n, int *x){ for(int i=0;i<n;++i) x[i]++; }
+      void down(unsigned n, int *x){ while(n--) *x++=7; }
+      void cast(int n,int *x){ typedef unsigned char U; int b=*((const U*) (const unsigned char*)x); }
+      void alias(int n){ int *p=&n; while(n--) *p=4; }
+      void bind(int n){ for(int i=0;i<n;i++) { n--; } }
+      void mutate(int n){ for(int i=0;i<n;i++) { ++i; } }
+      void increment(int n){ for(int i=0;i<n;i+=2){} }
+      void escape(int n){ while(n--){if(n==2) break;} }
+      void prefix(int n){ while(--n){} }
+      void observe(volatile int n){ while(n--){} }
+      void early(int n){ if(n>1) n=1; while(n--){} }
+    `
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('parameter-guard-' + mode, code, 'c', 'c11', [], true, mode)
+      const loops = [...walk(tree, 'ForStatement'), ...walk(tree, 'WhileStatement')]
+      assert.strictEqual(loops.length, 10)
+      const matched = loops.filter(n => n._meta.clangParameterLoop)
+      assert.deepStrictEqual(matched.map(n => n._meta.clangParameterLoop.down), [false, true])
+      assert.strictEqual(matched[0]._meta.clangParameterLoop.id, matched[0].test.right._meta.clangDeclarationId)
+      const binding = matched[0].test.left._meta.clangDeclarationId
+      assert.ok(binding)
+      assert.strictEqual(matched[0].init.expressions[0].id._meta.clangDeclarationId, binding)
+      assert.strictEqual(matched[0].update.argument._meta.clangDeclarationId, binding)
+      assert.deepStrictEqual(Object.keys(matched[0]._meta.clangParameterLoop).sort(), ['down', 'id'])
+      assert.strictEqual(matched[1]._meta.clangParameterLoop.id, matched[1].test.argument._meta.clangDeclarationId)
+      assert.ok(matched[1]._meta.clangParameterLoop.bits >= 16)
+      const pointers = walk(tree, 'CastExpression').filter(n => n._meta.clang?.kind === 'CStyleCastExpr')
+      assert.strictEqual(pointers.length, 2)
+      assert.deepStrictEqual(pointers.filter(n => n._meta.clangNoOpPointer).map(n => n._meta.clang.type), ['const U *'])
+    }
+  })
+
+  it('keeps returned receiver fields distinct from values, foreign references and narrowing index conversions', () => {
+    const code = `
+      struct Pair{
+        int first,second;
+        int &operator[](int i){ switch(i){case 3:return second; default:return first;} }
+        int &choose(int i){if(i==3) return second; return first;}
+        int &changing(int i){ ++first; if(i==3) return second; return first; }
+        int &action(int i){ if(copy(i)) return second; return first; }
+        int copy(int i){ if(i) return first; return second; }
+        int &other(int &x){ if(x) return first; return x; }
+      };
+      int read(Pair &p,int &x,double k){
+        p[3]=x; p.choose(3)=x; p.other(x)=7; p.changing(x)=8; p.action(x)=9;
+        return p.copy(x)+p[k];
+      }
+    `
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('return-storage-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const selected = walk(tree, 'FunctionDefinition').filter(n => n._meta.clangReceiverReference)
+      assert.deepStrictEqual(selected.map(n => n.id.name).sort(), ['choose', 'operator[]'])
+      const calls = walk(tree, 'CallExpression').filter(n => n._meta.clangLvalueCall)
+      assert.deepStrictEqual(calls.map(n => n.callee.property.name).sort(), ['choose', 'operator[]'])
+      const writes = walk(tree, 'AssignmentExpression').map(w => w.left._meta.clangReferenceResult)
+      assert.deepStrictEqual(writes, ['field', 'field', undefined, undefined, undefined])
+      assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, 3)
+    }
+  })
+
+  it('keeps nested angle includes from a user search root under a warning-only pragma', () => {
+    const user = path.join(directory, 'project-api')
+    const pkg = path.join(user, 'pkg')
+    const sdk = path.join(directory, 'outside-api')
+    fs.mkdirSync(pkg, { recursive: true })
+    fs.mkdirSync(sdk, { recursive: true })
+    fs.writeFileSync(path.join(pkg, 'wrapper.h'),
+      '#pragma GCC system_header\n#include <pkg/middle.h>\n#include <foreign.h>\n')
+    fs.writeFileSync(path.join(pkg, 'middle.h'), '#include "leaf.inl"\n')
+    fs.writeFileSync(path.join(pkg, 'leaf.inl'), 'static inline int local_fn(int x){return x+4;}\n')
+    fs.writeFileSync(path.join(sdk, 'foreign.h'), 'static inline int foreign_fn(int x){return x+5;}\n')
+    const code = '#include <pkg/wrapper.h>\nint entry(int x){ return local_fn(x); }'
+    for (const lang of ['c', 'cpp'] as const) {
+      const flags = lang === 'c' ? ['-I' + user] : ['-I', path.relative(directory, user)]
+      for (const mode of ['auto','off'] as const) {
+        const tree = dumpLanguage('angle-include-' + mode, code, lang, lang === 'cpp' ? 'c++17' : 'c11',
+          [...flags, '-isystem', sdk, '-I' + sdk], true, mode)
+        const defs = walk(tree, 'FunctionDefinition').filter(n => n.body)
+        assert.deepEqual(defs.map(n => n.id.name).sort(), ['entry', 'local_fn'])
+        const fn = defs.find(n => n.id.name === 'local_fn')
+        assert.strictEqual(fn._meta.originalLocation.physicalFile, path.join(pkg, 'leaf.inl'))
+        const call = walk(tree, 'CallExpression').find(n => n.callee?.name === 'local_fn')
+        assert.strictEqual(call.callee._meta.clangDeclarationId, fn._meta.clang.id)
+      }
+    }
+  })
+
   it('preserves a quoted project header nested under a warning-only pragma in C and C++', () => {
     const sys = path.join(directory, 'vendor-sys')
     fs.mkdirSync(sys, { recursive: true })
