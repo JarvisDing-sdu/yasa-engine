@@ -18,6 +18,9 @@ const SKIP_KEYS = new Set(['loc', '_meta', 'parent', 'varType', 'returnType', 'a
 export class CTypeIndex {
   /** Does the source consequent contain a return or throw? Indexed before runtime annotations. */
   readonly branchExits = new WeakMap<object, boolean>()
+  // A by-value parameter used exclusively as an operand of built-in
+  // comparisons cannot change between those tests in this invocation.
+  readonly stableComparisons = new WeakSet<object>()
 
   /** struct/union 名 → 字段类型（同名定义取第一个） */
   private structs = new Map<string, FieldTypes>()
@@ -31,6 +34,7 @@ export class CTypeIndex {
    */
   annotate(unit: any): void {
     let exits = 0
+    const compared = new Map<string, object[]>()
     const scopes: Array<Map<string, any>> = [new Map()]
     const define = (name: string | undefined, type: any) => {
       if (name && type) scopes[scopes.length - 1].set(name, type)
@@ -42,7 +46,7 @@ export class CTypeIndex {
       }
       return undefined
     }
-    const walk = (node: any): void => {
+    const walk = (node: any, parent?: any): void => {
       if (!node || typeof node !== 'object') return
       if (Array.isArray(node)) {
         node.forEach(walk)
@@ -73,7 +77,12 @@ export class CTypeIndex {
           return
         case 'FunctionDefinition':
           scopes.push(new Map())
-          for (const p of node.parameters || []) define(p?.id?.name, p?.varType)
+          for (const p of node.parameters || []) {
+            define(p?.id?.name, p?.varType)
+            const param = p?._meta?.clang
+            if (param?.kind === 'ParmVarDecl' && param.id && /^(?:const )?int$/.test(param.type))
+              compared.set(param.id, [])
+          }
           walk(node.body)
           scopes.pop()
           return
@@ -90,6 +99,14 @@ export class CTypeIndex {
           define(node.id?.name, node.varType)
           return
         case 'Identifier': {
+          const id = node._meta?.clangDeclarationId
+          const tests = id && compared.get(id)
+          if (tests) {
+            if (parent?.type === 'BinaryExpression' && parent._meta?.clang?.kind === 'BinaryOperator' &&
+                ['<', '<=', '==', '!=', '>=', '>'].includes(parent.operator) && parent.left === node)
+              tests.push(parent)
+            else compared.delete(id) // includes address-taking, references and writes
+          }
           const t = lookup(node.name)
           if (t) {
             node._meta = node._meta || {}
@@ -103,11 +120,14 @@ export class CTypeIndex {
           return
         default:
           for (const key in node) {
-            if (!SKIP_KEYS.has(key) && Object.prototype.hasOwnProperty.call(node, key)) walk(node[key])
+            if (!SKIP_KEYS.has(key) && Object.prototype.hasOwnProperty.call(node, key)) walk(node[key], node)
           }
       }
     }
     walk(unit?.body)
+    for (const tests of compared.values()) {
+      if (tests.length > 1) for (const test of tests) this.stableComparisons.add(test)
+    }
   }
 
   /**

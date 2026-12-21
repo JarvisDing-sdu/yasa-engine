@@ -548,7 +548,14 @@ class CppAnalyzer extends CAnalyzer {
         }
         return alias
       }
-      if (owns(s, node.name)) return { scope: s, name: node.name }
+      if (owns(s, node.name)) {
+        // An aggregate initializer stores fields in a temporary object,
+        // not a lexical block. In S s{&x}, a field named x must not
+        // redirect the saved address when it is dereferenced later.
+        if (s.vtype === 'scope' && s.ast?.node?._meta?.initializerList &&
+            node._meta?.clang?.kind === 'DeclRefExpr' && node._meta.clangDeclarationId) continue
+        return { scope: s, name: node.name }
+      }
       const block = [...this.lexicalBlocks].reverse().find((b) => b.parent === s.parent)
       const declared =
         block &&

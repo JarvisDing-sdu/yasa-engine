@@ -179,7 +179,8 @@ function loadForkedValue(fvalue: any, state: any): any {
 function writeValueMemState(fields: any, id: any, value: any, state: any, scope: any): void {
   // BVT scheme
   if (state && unionAlgo === UnionAlgorithmOpt.BVT)
-    return StateBVT.writeValue(fields, id, value, state.brs, state.br_index, scope, state.cLocalCallbackBranch === true)
+    return StateBVT.writeValue(fields, id, value, state.brs, state.br_index, scope,
+      state.cLocalCallbackBranch === true, state.expressionArm === true)
 
   // normal processing
   fields[id] = value

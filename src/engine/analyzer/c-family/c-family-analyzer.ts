@@ -164,6 +164,10 @@ class CFamilyAnalyzer extends CppAnalyzer {
       const bound = this.directMethod(symbol, node.loc?.sourcefile, base ? this.thisFClos : receiver, local)
       if (bound) return bound
     }
+    // Reading a data member that points at an object must not rebind
+    // that object's this pointer to the container (box.ptr->increment()).
+    // Keep binding the actual method when it is looked up on the object.
+    if (member?.vtype === 'object' && node._meta?.clang?.kind === 'MemberExpr') return member
     return super.bindMemberReceiver(member, receiver, node)
   }
 
@@ -425,6 +429,16 @@ class CFamilyAnalyzer extends CppAnalyzer {
    */
   override processVariableDeclaration(scope: any, node: any, state: any): any {
     const symbol = node?._meta?.cFamilySymbol
+    // In-class constant initializers are evaluated in class scope, whereas
+    // a qualified reference uses the compiler's link-domain key, even after
+    // template substitution. Expose the same immutable value at both sites.
+    if (scope?.vtype === 'class' && symbol?.kind === 'variable' && symbol.global && !symbol.staticLocal &&
+        node._meta.storage?.includes('static') && node.id?.name === symbol.key &&
+        /^const (?:bool|int|long|long long|unsigned int)$/.test(node._meta.clang?.type) && node.init) {
+      const value = super.processVariableDeclaration(scope, node, state)
+      this.saveVarInCurrentScope(this.topScope, node.id, value, state)
+      return value
+    }
     if (!symbol?.staticLocal) return super.processVariableDeclaration(scope, node, state)
     const { name } = node.id
     if (Object.prototype.hasOwnProperty.call(this.topScope.value, name)) return this.topScope.value[name]

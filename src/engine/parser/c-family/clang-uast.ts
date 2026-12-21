@@ -552,6 +552,7 @@ export class ClangUastConverter {
     signature: string; fields: Array<{ name: string; type: string; value: DefaultValue }>
   }>()
   private readonly enumValues = new Map<string, string>()
+  private readonly enumTypes = new Set<string>()
   private readonly unnamedParameters = new Map<string, string>()
   private readonly labels = new Map<string, string>()
   private readonly records = new Map<string, { ast: any; scopes: string[]; inTemplate?: boolean }>()
@@ -1511,10 +1512,13 @@ export class ClangUastConverter {
     const adjacent = /^([^()]*[*&])\((?![*&])/.exec(functionType)
     const returnType = node.kind === 'CXXConstructorDecl' || node.kind === 'CXXDestructorDecl'
       ? 'void' : trailingReturn >= 0 ? functionType.slice(trailingReturn + 4) : adjacent?.[1] ?? functionType.split(' (')[0]
-    // Prove the location of a returned element from the selected definition.
+    // Clang nests instantiated functions next to their dependent pattern.
+    // Use both the linkage name and template arguments to exclude the pattern.
+    const concrete = cpp && node.kind === 'FunctionDecl' && !node.variadic &&
+      (!context.inTemplate || (node.mangledName && children.some(c => c.kind === 'TemplateArgument')))
     // Require a single built-in subscript on two distinct by-value parameters.
     // No substitution of a call, pointer conversion or side-effecting index.
-    if (cpp && !context.inTemplate && node.kind === 'FunctionDecl' && node.id && !node.variadic &&
+    if (concrete && node.id &&
         /[^&]&$/.test(returnType) && body.kind === 'CompoundStmt' && body.inner?.length === 1 &&
         body.inner[0].kind === 'ReturnStmt') {
       const result = arrayOperand(body.inner[0].inner?.[0])
@@ -1626,7 +1630,7 @@ export class ClangUastConverter {
       parameters.map(child => this.variable(child, context)),
       this.type(returnType), functionBody, node.storageClass ? [node.storageClass] : [],
     ), node)
-    if (cpp && !context.inTemplate && node.kind === 'FunctionDecl' && node.id && !node.variadic &&
+    if (concrete && node.id &&
         /[^&]&$/.test(returnType) && body.kind === 'CompoundStmt' && body.inner?.length &&
         body.inner.at(-1)?.kind === 'ReturnStmt' && body.inner.at(-1)?.inner?.length === 1) {
       const local = this.localPointee(body, parameters)
@@ -1780,7 +1784,22 @@ export class ClangUastConverter {
     }
     // Older JSON producers omit override identities.
     const key = method.name + '|' + method.type?.qualType
-    return slots.has(key) ? key : undefined
+    if (slots.has(key)) return key
+    if (!method.inner?.some(child => child.kind === 'OverrideAttr')) return
+    // A compiler-checked override can spell f(const T) as f(T). Restrict the
+    // fallback to plain by-value parameters in a flat parameter list. Neither
+    // the pointee of const T* nor the trailing const on a method may change.
+    const signature = (s: string) => s.replace(/^([^()<>]*\()([^()<>]*)(\)[^()<>]*)$/,
+      (_, start: string, args: string, end: string) =>
+        start + args.split(', ').map(p => p.replace(/^const ([\w: ]+)$/, '$1')).join(', ') + end)
+    const wanted = signature(key)
+    let match: string | undefined
+    for (const candidate of slots.keys()) {
+      if (!candidate.startsWith(method.name + '|') || signature(candidate) !== wanted) continue
+      if (match) return
+      match = candidate
+    }
+    return match
   }
 
   private memberLayout(node: Ast, external = false): Array<string | undefined> {
@@ -1917,7 +1936,9 @@ export class ClangUastConverter {
         mangledName: candidate.mangledName, type: candidate.type } : undefined
       const simpleMembers = (node.inner || []).filter(child => child.kind === 'FieldDecl').every(field => {
         const type = canonicalType(field).replace(/(?:\[\d+\])+$/, '').trim()
-        return isArithmetic(type) || /[*&]$/.test(type)
+        // cv-qualified pointers and named enums do not have member destructors.
+        return isArithmetic(type) || /[*&]$/.test(withoutTopConst(type)) ||
+          this.enumTypes.has(type.replace(/^const /, ''))
       })
       const children = node.inner || []
       const data = children.filter(child => child.kind === 'FieldDecl')
@@ -2310,6 +2331,8 @@ export class ClangUastConverter {
   }
 
   private enumeration(node: Ast, context: Context): any {
+    if (this.options.language === 'cpp' && node.name && !context.inFunction && !context.inTemplate)
+      this.enumTypes.add([...context.scopes, node.name].join('::'))
     const declarations = this.enumEntries(node).map(({ child, value, expression }) => {
       const numeric = Number(value)
       let literal: any
@@ -4168,6 +4191,12 @@ export class ClangUastConverter {
           cast._meta.clangIntegralToBoolean = true
           return cast
         }
+        if (node.castKind === 'IntegralCast' && children.length === 1 && canonicalType(children[0]) === 'bool' &&
+            canonicalType(node) === 'int') {
+          const cast = this.attach(UAST.castExpression(this.expression(children[0], context), this.type('int')), node)
+          cast._meta.clangBooleanToInteger = true
+          return cast
+        }
         // An intervening store in a narrower integer must not disappear
         // between a byte count and the pointer arithmetic that consumes it.
         if (node.castKind === 'IntegralCast' && children.length === 1 && needsIntegerCast(node, children[0])) {
@@ -5014,7 +5043,10 @@ export class ClangUastConverter {
         }
       }
       if (field && conversion) {
-        call.arguments[0] = { ...UAST.castExpression(index, this.type(conversion)), loc: index.loc }
+        // The general bool promotion already supplied the cast. The index
+        // annotation belongs on that same node, not a second conversion.
+        call.arguments[0] = booleanIndex && index._meta?.clangBooleanToInteger
+          ? index : { ...UAST.castExpression(index, this.type(conversion)), loc: index.loc }
         if (booleanIndex) {
           call.arguments[0]._meta = { ...call.arguments[0]._meta, clangBooleanIndex: true }
         } else if (signedBits) {

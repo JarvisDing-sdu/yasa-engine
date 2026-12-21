@@ -4,6 +4,15 @@
  * 用于折叠 `if (1 - 1)`、`0 && x`、`while (0)` 这类编译期可确定的条件。
  */
 
+/** Apply the target width supplied by Clang. Constant folding and normal
+ * evaluation must agree before a condition can skip an operand. */
+export function convertInteger(n: number | undefined, layout?: { bits: number; unsigned: boolean }): number | undefined {
+  if (n === undefined || !Number.isSafeInteger(n) || typeof layout?.unsigned !== 'boolean') return
+  const { bits, unsigned } = layout
+  if (bits !== 8 && bits !== 16 && bits !== 32) return
+  return Number(unsigned ? BigInt.asUintN(bits, BigInt(n)) : BigInt.asIntN(bits, BigInt(n)))
+}
+
 /**
  * @param node - 表达式 AST
  * @returns 常量值；无法在编译期确定时返回 undefined
@@ -21,6 +30,7 @@ export function foldConstant(node: any): number | undefined {
     }
     case 'CastExpression': {
       const value = foldConstant(node.expression)
+      if (node._meta?.clangIntegerCast) return convertInteger(value, node._meta.clangIntegerCast)
       return node._meta?.clangIntegralToBoolean && value !== undefined ? Number(value !== 0) : value
     }
     case 'Sequence': {
