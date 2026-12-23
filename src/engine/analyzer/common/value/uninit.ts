@@ -1,4 +1,5 @@
 import { SentinelValue } from './sentinel-value'
+import { FIXED_VALUE } from './symbols'
 
 interface UninitializedValueOptions {
   sid?: string
@@ -20,7 +21,7 @@ export class UninitializedValue extends SentinelValue {
    * @param ast - AST 节点（可选）
    */
   constructor(upperQid: string = '', sid: string = '<uninitializedValue>', ast?: any) {
-    super('uninitialized', upperQid, { sid })
+    super('uninitialized', upperQid, sid, FIXED_VALUE)
     // ast 通过基类的 accessor 赋值（不重新声明）
     if (ast !== undefined) {
       this.ast = ast

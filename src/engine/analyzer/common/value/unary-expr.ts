@@ -1,4 +1,5 @@
 import { ExprValue } from './expr-value'
+import { FIXED_VALUE } from './symbols'
 import { ValueRef } from './value-ref'
 import type Unit from './unit'
 
@@ -25,13 +26,7 @@ export class UnaryExprValue extends ExprValue {
 
   constructor(upperQid: string, operator: string, argument: Unit | null, ast: any, loc: any, isSuffix: boolean = true) {
     const sid = `<operatorExp_${operator}_${loc?.start?.line}_${loc?.start?.column}_${loc?.end?.line}_${loc?.end?.column}>`
-    super(upperQid, {
-      sid,
-      exprKind: 'unary',
-      type: 'UnaryExpression',
-      ast,
-      loc,
-    })
+    super(upperQid, sid, FIXED_VALUE, 'unary', 'UnaryExpression', loc, ast)
     this.operator = operator
     this.isSuffix = isSuffix
     Object.defineProperty(this, '_argumentRef', { value: this._makeValueRefDirect(argument), writable: true, enumerable: false, configurable: true })

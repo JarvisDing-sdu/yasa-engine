@@ -1,4 +1,5 @@
 import Unit = require('./unit')
+import { FIXED_VALUE } from './symbols'
 import { TaintRecord } from './taint-record'
 import { auditCloneEvent } from './unit-audit'
 
@@ -74,7 +75,23 @@ export class ValueBase extends Unit {
    * @param opts - Options
    */
   constructor(vtype: string, upperQid: string, opts: any)
-  constructor(vtype: string, upperQidOrOpts?: string | any, opts?: any) {
+  constructor(vtype: string, upperQid: string, sid: string, tag: typeof FIXED_VALUE, type?: string, loc?: any, ast?: any, value?: any)
+  constructor(
+    vtype: string, upperQidOrOpts?: any, opts?: any, tag?: typeof FIXED_VALUE,
+    type?: string, loc?: any, ast?: any, value?: any
+  ) {
+    if (tag === FIXED_VALUE && typeof upperQidOrOpts === 'string') {
+      if (typeof opts === 'string') {
+        const sid = opts
+        const qid = upperQidOrOpts && sid && !sid.startsWith(upperQidOrOpts) ? `${upperQidOrOpts}.${sid}` : sid
+        super(FIXED_VALUE, vtype, sid, qid, type, loc, ast, value)
+        return
+      }
+      // Untyped callers can omit sid. Preserve name/value inference and
+      // missing-identity diagnostics in the ordinary options constructor.
+      opts = type === undefined ? { sid: opts } : { sid: opts, value, type, loc, ast }
+    }
+
     let upperQid: string = ''
     let finalOpts: any
 

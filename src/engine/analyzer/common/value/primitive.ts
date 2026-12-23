@@ -1,4 +1,5 @@
 import { DataValue } from './data-value'
+import { FIXED_VALUE } from './symbols'
 
 // For example, a compiler size expression can have a known type but no modeled value.
 export function isUnknownNumericIndex(node: any): boolean {
@@ -46,14 +47,7 @@ export class PrimitiveValue extends DataValue {
     // 不自动推断 literalType，保持调用者传入的值（可以是 null/undefined）
     const finalLiteralType = literalType ?? null
     
-    super('primitive', upperQid, {
-      sid,
-      value,
-      type: type || 'Literal',
-      literalType: finalLiteralType,
-      loc,
-      ast: ast || null,
-    })
+    super('primitive', upperQid, sid, FIXED_VALUE, type || 'Literal', loc, ast || null, value)
     
     this.literalType = finalLiteralType
     this.type = type || 'Literal'

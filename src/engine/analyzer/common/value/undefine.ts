@@ -1,4 +1,5 @@
 import { SentinelValue } from './sentinel-value'
+import { FIXED_VALUE } from './symbols'
 
 interface UndefinedValueOptions {
   sid?: string
@@ -18,7 +19,7 @@ export class UndefinedValue extends SentinelValue {
    * @param sid - 符号 ID（可选，默认 '<undefinedValue>'）
    */
   constructor(upperQid: string = '', sid: string = '<undefinedValue>') {
-    super('undefine', upperQid, { sid })
+    super('undefine', upperQid, sid, FIXED_VALUE)
   }
 
   /**

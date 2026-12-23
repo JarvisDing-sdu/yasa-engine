@@ -1,4 +1,5 @@
 import { SentinelValue } from './sentinel-value'
+import { FIXED_VALUE } from './symbols'
 
 /**
  * VoidValue - 无返回值
@@ -16,9 +17,6 @@ export class VoidValue extends SentinelValue {
    * 无参数，sid/qid 固定为 '<void>'
    */
   constructor() {
-    super('void', {
-      sid: '<void>',
-      qid: '<void>',
-    })
+    super('void', '', '<void>', FIXED_VALUE)
   }
 }

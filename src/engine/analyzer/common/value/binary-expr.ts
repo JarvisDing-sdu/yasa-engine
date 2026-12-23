@@ -1,4 +1,5 @@
 import { ExprValue } from './expr-value'
+import { FIXED_VALUE } from './symbols'
 import { ValueRef } from './value-ref'
 import type Unit from './unit'
 
@@ -43,13 +44,7 @@ export class BinaryExprValue extends ExprValue {
 
   constructor(upperQid: string, operator: string, left: Unit | null, right: Unit | null, ast: any, loc: any, arithAssign: boolean = false) {
     const sid = `<operatorExp_${operator}_${loc?.start?.line}_${loc?.start?.column}_${loc?.end?.line}_${loc?.end?.column}>`
-    super(upperQid, {
-      sid,
-      exprKind: 'binary',
-      type: 'BinaryExpression',
-      ast,
-      loc,
-    })
+    super(upperQid, sid, FIXED_VALUE, 'binary', 'BinaryExpression', loc, ast)
     this.operator = operator
     this.arithAssign = arithAssign
     Object.defineProperty(this, '_leftRef', { value: this._makeValueRefDirect(left), writable: true, enumerable: false, configurable: true })

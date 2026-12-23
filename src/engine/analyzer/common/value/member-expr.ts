@@ -1,4 +1,5 @@
 import { ExprValue } from './expr-value'
+import { FIXED_VALUE } from './symbols'
 import { ValueRef } from './value-ref'
 import type Unit from './unit'
 
@@ -42,13 +43,7 @@ export class MemberExprValue extends ExprValue {
   constructor(upperQid: string, object: Unit | null, property: Unit | null, computed: boolean, ast: any, loc: any) {
     const propStr = computed ? '[...]' : `.${property?.name || property?.sid || '?'}`
     const sid = `<memberExp${propStr}_${loc?.start?.line}_${loc?.start?.column}>`
-    super(upperQid, {
-      sid,
-      exprKind: 'member',
-      type: 'MemberAccess',
-      ast,
-      loc,
-    })
+    super(upperQid, sid, FIXED_VALUE, 'member', 'MemberAccess', loc, ast)
     this.computed = computed
     Object.defineProperty(this, '_objectRef', { value: this._makeValueRefDirect(object), writable: true, enumerable: false, configurable: true })
     Object.defineProperty(this, '_propertyRef', { value: this._makeValueRefDirect(property), writable: true, enumerable: false, configurable: true })

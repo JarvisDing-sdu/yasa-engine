@@ -1,4 +1,5 @@
 import { ValueBase } from './value-base'
+import { FIXED_VALUE } from './symbols'
 import { ValueRef } from './value-ref'
 import type Unit from './unit'
 
@@ -22,8 +23,20 @@ export abstract class ExprValue extends ValueBase {
   exprKind: string | undefined
   _rstRef!: ValueRef | null
 
-  constructor(upperQidOrOpts?: string | ExprValueOptions, opts?: ExprValueOptions) {
-    const finalOpts = typeof upperQidOrOpts === 'string' ? (opts || {}) : (upperQidOrOpts || {})
+  constructor(upperQidOrOpts?: string | ExprValueOptions, opts?: ExprValueOptions)
+  constructor(upperQid: string, sid: string, tag: typeof FIXED_VALUE, exprKind: string, type: string, loc: any, ast: any)
+  constructor(
+    upperQidOrOpts?: string | ExprValueOptions, opts?: ExprValueOptions | string, tag?: typeof FIXED_VALUE,
+    exprKind?: string, type?: string, loc?: any, ast?: any
+  ) {
+    if (tag === FIXED_VALUE && typeof upperQidOrOpts === 'string' && typeof opts === 'string') {
+      super('symbol', upperQidOrOpts, opts, FIXED_VALUE, type, loc, ast)
+      this._rstRef = null
+      this.exprKind = exprKind
+      return
+    }
+    if (tag === FIXED_VALUE) opts = { sid: opts as string, exprKind, type, loc, ast }
+    const finalOpts = (typeof upperQidOrOpts === 'string' ? (opts || {}) : (upperQidOrOpts || {})) as ExprValueOptions
 
     if (typeof upperQidOrOpts === 'string') {
       super('symbol', upperQidOrOpts, finalOpts)

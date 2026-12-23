@@ -16,6 +16,57 @@ function expectedUUID(input: string): string {
 }
 
 describe('SymbolTableManager UUID cache', () => {
+  it('keeps native Units, prototype clones and proxies independent on the same UUID', () => {
+    const Unit = require('../src/engine/analyzer/common/value/unit')
+    const table = new SymbolTableManager()
+    const source = new Unit({ vtype: 'object', sid: 'f', qid: 'f', _skipRegister: true })
+    const ownKeys = Reflect.ownKeys(source)
+    const uuid = table.register(source)
+    assert.equal(uuid, expectedUUID('_Unit_f'))
+    assert.deepEqual(Reflect.ownKeys(source), ownKeys)
+    const clone = source.clone()
+    const proxy = new Proxy(source, {})
+    for (const value of [clone, source, proxy, clone, source]) {
+      assert.equal(table.register(value), uuid)
+      assert.equal(table.get(uuid), value)
+    }
+    clone._qid = 'g'
+    assert.equal(table.register(clone), expectedUUID('_Unit_g'))
+    assert.equal(table.get(uuid), source)
+    assert.equal(table.calculateUUID(source, '_clone'), expectedUUID('_Unit_f_clone'))
+    assert.equal(table.calculateUUID(source), uuid)
+    table.clear()
+    table.register(source)
+    assert.equal(table.get(uuid), source)
+  })
+
+  it('tracks live node identity and handles collisions during a native Unit setter', () => {
+    const Unit = require('../src/engine/analyzer/common/value/unit')
+    const table = new SymbolTableManager()
+    const make = () => new Unit({ vtype: 'object', sid: 'local', qid: 'local', _skipRegister: true })
+    const a = make(), b = make()
+    const ast = { node: { _meta: { nodehash: 'one' } } }
+    Object.defineProperty(a, 'ast', { value: ast })
+    Object.defineProperty(b, 'ast', { value: ast })
+    assert.equal(table.calculateUUID(a), expectedUUID('one_Unit_local'))
+    ast.node._meta.nodehash = 'two'
+    const uuid = table.register(a)
+    assert.equal(uuid, expectedUUID('two_Unit_local'))
+    let once = true
+    Object.defineProperty(a, 'uuid', { get: () => uuid, set: () => {
+      if (!once) return
+      once = false
+      table.register(b)
+    } })
+    table.register(a)
+    assert.equal(table.get(uuid), a)
+    table.register(b)
+    assert.equal(table.get(uuid), b)
+    table.getMap().delete(uuid)
+    table.register(b)
+    assert.equal(table.get(uuid), b)
+  })
+
   it('keeps indexed member reads live across collisions, table switches and raw map edits', () => {
     const first = new SymbolTableManager()
     const second = new SymbolTableManager()
@@ -122,6 +173,17 @@ describe('SymbolTableManager UUID cache', () => {
     const id = symbols.register(unit)
     reenter = true
     symbols.register(unit)
+    assert.equal(symbols.get(id), unit)
+    symbols.register(replacement)
+    assert.equal(symbols.get(id), replacement)
+  })
+
+  it('invalidates a nested registration on an initially empty slot', () => {
+    const symbols = new SymbolTableManager()
+    const unit = new TestUnit()
+    const replacement = new TestUnit()
+    Object.defineProperty(unit, 'uuid', { set() { symbols.register(replacement) } })
+    const id = symbols.register(unit)
     assert.equal(symbols.get(id), unit)
     symbols.register(replacement)
     assert.equal(symbols.get(id), replacement)

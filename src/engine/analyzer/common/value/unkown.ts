@@ -1,4 +1,5 @@
 import { SentinelValue } from './sentinel-value'
+import { FIXED_VALUE } from './symbols'
 
 interface UnknownValueOptions {
   sid?: string
@@ -17,7 +18,7 @@ export class UnknownValue extends SentinelValue {
    * @param sid - 符号 ID（可选，默认 '<unknownValue>'）
    */
   constructor(upperQid: string = '', sid: string = '<unknownValue>') {
-    super('unknown', upperQid, { sid })
+    super('unknown', upperQid, sid, FIXED_VALUE)
   }
 
   /**

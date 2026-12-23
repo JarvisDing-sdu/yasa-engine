@@ -54,15 +54,4 @@ export abstract class DataValue extends ValueBase {
    * 运行时类型信息（DataValue 必需）
    */
   declare rtype: RType
-
-  constructor(vtype: string, upperQidOrOpts?: string | any, opts?: any) {
-    // 抽象基类构造函数：支持两种调用方式
-    // 1. super(vtype, upperQid, opts) - 子类常用
-    // 2. super(vtype, opts) - 可选
-    if (typeof upperQidOrOpts === 'string') {
-      super(vtype, upperQidOrOpts, opts)
-    } else {
-      super(vtype, upperQidOrOpts)
-    }
-  }
 }

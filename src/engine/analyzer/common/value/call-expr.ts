@@ -1,4 +1,5 @@
 import { ExprValue } from './expr-value'
+import { FIXED_VALUE } from './symbols'
 import { ValueRef } from './value-ref'
 import type Unit from './unit'
 
@@ -26,13 +27,7 @@ export class CallExprValue extends ExprValue {
 
   constructor(upperQid: string, callee: Unit | null, args: (Unit | null)[], ast: any, loc: any, expression?: Unit | null) {
     const sid = `<callExp_${loc?.start?.line}_${loc?.start?.column}>`
-    super(upperQid, {
-      sid,
-      exprKind: 'call',
-      type: 'FunctionCall',
-      ast,
-      loc,
-    })
+    super(upperQid, sid, FIXED_VALUE, 'call', 'FunctionCall', loc, ast)
     Object.defineProperty(this, '_calleeRef', { value: this._makeValueRefDirect(callee), writable: true, enumerable: false, configurable: true })
     Object.defineProperty(this, '_argumentRefs', { value: (args || []).map((v: Unit | null) => this._makeValueRefDirect(v)), writable: true, enumerable: false, configurable: true })
 

@@ -1,12 +1,12 @@
 import { yasaError } from "../../../util/format-util"
 import type { SymbolPosition } from './value/value-ref-map'
+import type { SymbolIdentity as UUIDEntry } from './value/symbols'
+import Unit = require('./value/unit')
 
 const { md5 } = require('../../../util/hash-util')
 const { yasaWarning } = require('../../../util/format-util')
 
-// Registration tokens are table-specific and carry no references back to the table or its Units.
-type UUIDEntry = { uuid: string; nodeHash?: string; typeName?: string; qid?: string; registered?: object }
-const cachedUUIDs = new WeakMap<object, UUIDEntry>()
+const cachedUUIDs = Unit.symbolIdentities
 // Short identities recur across freshly allocated Units, especially undefined and void values.
 const shortUUIDs = new Map<string, string>()
 
@@ -35,7 +35,7 @@ class SymbolTableManager {
   private [bindings]: Map<string, any> // 符号表：使用 UUID 作为 key 存储 Unit 对象
 
   private [bindingListeners]?: Set<BindingListener>
-  private [registrationState]?: { map: Map<string, any>; token: object }
+  private [registrationState]?: { map: Map<string, any>; token: object; revision: number }
   private [readIndex]?: { token: object; positions: Map<string, number>; values: any[] }
 
   /**
@@ -43,7 +43,7 @@ class SymbolTableManager {
    */
   constructor() {
     this[bindings] = new Map()
-    this[registrationState] = { map: this[bindings], token: {} }
+    this[registrationState] = { map: this[bindings], token: {}, revision: 0 }
     // Context caches and the temporary registry access symbolMap directly.
     Object.defineProperty(this, 'symbolMap', {
       enumerable: true,
@@ -106,7 +106,7 @@ class SymbolTableManager {
     const cached = cachedUUIDs.get(unit)
     if (cached && cached.nodeHash === nodeHash && cached.typeName === typeName && cached.qid === qid) return cached
     const uuid = uuidForIdentity([nodeHash, typeName, qid].join('_'))
-    const entry = { nodeHash, typeName, qid, uuid }
+    const entry = { nodeHash, typeName, qid, uuid, registered: undefined }
     cachedUUIDs.set(unit, entry)
     return entry
   }
@@ -134,6 +134,7 @@ class SymbolTableManager {
     const state = this[registrationState]
     const token = state?.map === this[bindings] ? state?.token : undefined
     const known = token !== undefined && entry?.registered === token
+    const revision = state?.revision
     const existing = known ? unit : this[bindings].get(uuid)
     if (existing && existing !== unit) {
       if (existing.vtype !== unit.vtype || existing.constructor?.name !== unit.constructor?.name) {
@@ -147,12 +148,16 @@ class SymbolTableManager {
     // 注册到符号表
     // The setter can re-enter the table, reset it, or expose its mutable backing Map.
     if (known && entry?.registered === token && this[registrationState]?.token === token && state?.map === this[bindings]) return uuid
-    const overwritten = this[bindings].get(uuid)
+    // Reuse the collision check only while we still own this version of
+    // the table. A reentrant setter or raw map exposure forces a fresh read.
+    const overwritten = token && this[registrationState]?.token === token && state?.revision === revision
+      ? existing : this[bindings].get(uuid)
     if (existing !== unit || overwritten !== unit) {
       if (overwritten && typeof overwritten === 'object') {
         const old = cachedUUIDs.get(overwritten)
         if (old?.uuid === uuid) old.registered = undefined
       }
+      if (state) state.revision++
       this[bindings].set(uuid, unit)
       const reads = this[readIndex]
       const index = reads?.positions.get(uuid)
@@ -221,6 +226,7 @@ class SymbolTableManager {
       }
       const removed = this[bindings].delete(uuid)
       if (this[readIndex]?.positions.has(uuid)) this[readIndex] = undefined
+      if (removed && this[registrationState]) this[registrationState]!.revision++
       if (removed && this[bindingListeners]) this.notifyBindingChange(uuid)
     }
   }

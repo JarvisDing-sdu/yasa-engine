@@ -5,6 +5,7 @@ import { ScopeCtx } from './scope-ctx'
 import { AstRefList } from './ast-ref-list'
 import { TaintRecord } from './taint-record'
 import { auditCloneEvent } from './unit-audit'
+import { FIXED_VALUE, type SymbolIdentity } from './symbols'
 
 const _ = require('lodash')
 const { Errors } = require('../../../../util/error-code')
@@ -18,9 +19,27 @@ function isDataflowInstrumentationEnabled(): boolean {
 }
 
 
+// Object.create clones and plain objects can also reach the symbol table.
+// They do not have the private field, even with Unit.prototype in their chain.
+const detachedIdentities = new WeakMap<object, SymbolIdentity>()
+
 class Unit {
   // Allows subclass properties assigned via constructor opts
   [key: string]: any
+
+  // Keep the hot entry on the actual instance, outside enumerable properties,
+  // snapshots and copies. A clone must never inherit another object's token.
+  #symbolIdentity?: SymbolIdentity
+
+  static readonly symbolIdentities = {
+    get(value: object): SymbolIdentity | undefined {
+      return #symbolIdentity in value ? value.#symbolIdentity : detachedIdentities.get(value)
+    },
+    set(value: object, entry: SymbolIdentity): void {
+      if (#symbolIdentity in value) value.#symbolIdentity = entry
+      else detachedIdentities.set(value, entry)
+    },
+  }
 
   // ===== Public fields =====
   vtype: string = ''
@@ -44,7 +63,34 @@ class Unit {
   _packageScopeRef: ValueRef | null = null
   _isConstructing: boolean = false
 
-  constructor(opts: Record<string, any>) {
+  constructor(opts: Record<string, any>)
+  constructor(tag: typeof FIXED_VALUE, vtype: string, sid: string, qid: string, type?: string, loc?: any, ast?: any, value?: any)
+  constructor(
+    opts: Record<string, any> | typeof FIXED_VALUE, kind?: string, sid?: string, qid?: string,
+    type?: string, loc?: any, ast?: any, raw?: any
+  ) {
+    if (opts === FIXED_VALUE) {
+      // Match normal setter order and registration time. Sentinels have no
+      // loc/type keys, whereas an expression always owns both, even without loc.
+      this.vtype = kind!
+      if (raw !== undefined) this.raw_value = raw
+      if (ast !== undefined) this.ast = ast
+      this._isConstructing = true
+      this.sid = sid!
+      this.qid = qid!
+      if (type !== undefined) {
+        this.loc = loc
+        this.type = type
+      }
+      this._isConstructing = false
+      this.#finishConstruction()
+      return
+    }
+    this.#initializeOptions(opts)
+    this.#finishConstruction(opts)
+  }
+
+  #initializeOptions(opts: Record<string, any>): void {
     const { vtype, _field, value } = opts
     if (opts.qid === undefined || opts.sid === undefined) {
       if (opts._qid === undefined || opts._sid === undefined) {
@@ -150,16 +196,18 @@ class Unit {
     if ('_skipRegister' in opts) this._skipRegister = opts._skipRegister
 
     this._isConstructing = false
+  }
 
+  #finishConstruction(opts?: Record<string, any>): void {
     // 调用点只服务增量数据流；未开启数据库时保持发布行为不变。
-    if ('_callsite' in opts) {
+    if (opts && '_callsite' in opts) {
       this._callsite = opts._callsite
     } else if (isDataflowInstrumentationEnabled()) {
       const { getCurrentCallsiteId } = require('../entrypoint/current-entrypoint')
       this._callsite = getCurrentCallsiteId()
     }
 
-    if (!opts._skipRegister) {
+    if (!opts?._skipRegister) {
       this.calculateAndRegisterUUID()
     }
   }
