@@ -11,7 +11,8 @@ import { CSummaryPool } from './c/c-summary-pool'
 import { solveSummaries, type FunctionSummary, type SummaryCall } from './c/c-function-summary'
 import replayAmbiguous from './c/c-summary-demand'
 import { isCLayout } from '../../parser/c-family/c-graph-layout'
-import type { TranslationProject } from '../../parser/c-family/translation-project'
+import { parseTranslationProject, type TranslationProject } from '../../parser/c-family/translation-project'
+import type { BuildOptions, BuildProject } from '../../parser/c-family/build-project'
 
 const Parser = require('../../parser/parser')
 const EntryPoint = require('../common/entrypoint/entrypoint')
@@ -57,7 +58,7 @@ function readOnlyExpression(node: any): boolean {
   }
 }
 
-/** One instance contains exactly one selected link domain. */
+/** The project parses once. Each worker owns the semantics of one link domain. */
 class CFamilyAnalyzer extends CppAnalyzer {
   protected override languageId: string = 'cpp'
 
@@ -375,16 +376,40 @@ class CFamilyAnalyzer extends CppAnalyzer {
   }
 
   /**
+   * Register the worker's bound units before interpretation.
+   * @param directory Source root for progress reporting.
+   * @returns {Promise<void>} Completes after the last module has been registered.
+   */
+  override async preProcess(directory: string): Promise<void>
+  /**
+   * Parse a build with domain consumers installed so binding can overlap analysis.
+   * @param directory Project source root.
+   * @param build Build options, including the report and streaming hooks.
+   * @returns {Promise<BuildProject>} Compiler products for the project report.
+   */
+  override async preProcess(directory: string, build: BuildOptions): Promise<BuildProject>
+  /**
+   * Bound units take precedence even if a worker inherits compilation flags.
+   * @param directory Project source root.
+   * @param build Build options supplied by the host.
+   * @returns {Promise<BuildProject | void>} Project products or completed worker registration.
+   */
+  override async preProcess(directory: string, build?: BuildOptions): Promise<BuildProject | void> {
+    const options = build ?? this.options
+    // Never fall back to the standalone C++ directory parser for an unconfigured worker.
+    if (this.options.cFamilyUnits !== undefined || (!options.compileCommands && !options.buildProfile)) {
+      return this.scanModules(directory)
+    }
+    return Parser.parseProject(directory, options, this.sourceCodeCache)
+  }
+
+  /**
    * Register each already-prepared translation unit in its own module.
-   * @param directory
+   * @param directory Source directory for progress reporting.
    */
   override async scanModules(directory: string): Promise<void> {
     this.recordProgress('scan-start', { directory })
-    const parsed: TranslationProject = await Parser.parseProject(
-      directory,
-      { ...this.options, language: 'c-cpp' },
-      this.sourceCodeCache
-    )
+    const parsed: TranslationProject = parseTranslationProject(this.options, this.sourceCodeCache)
     // CTypeIndex keeps the first typedef and record per name. Drop only
     // subsequent inert declarations from this private reader before parent
     // links retain their entire layout. Preserve executable declarations.

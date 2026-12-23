@@ -30,6 +30,20 @@ describe('Compiler-bound C/C++ projects through Parser.parseProject', () => {
     await assert.rejects(Parser.parseProject('.', { language: 'c-cpp' }), /Missing prepared C-family units/)
   })
 
+  it('rejects an unconfigured worker before falling back to a C++ directory scan', async () => {
+    const analyzer = Object.assign(Object.create(Analyzer.prototype), {
+      options: { language: 'cpp' },
+      sourceCodeCache: new Map(),
+    })
+    const original = Parser.parseProject
+    Parser.parseProject = () => assert.fail('worker attempted a standalone directory scan')
+    try {
+      await assert.rejects(analyzer.preProcess('src'), /Missing prepared C-family units/)
+    } finally {
+      Parser.parseProject = original
+    }
+  })
+
   it('preserves bound identities, source ranges, cache sharing and language per unit', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-translation-'))
     try {
@@ -110,6 +124,16 @@ describe('Compiler-bound C/C++ projects through Parser.parseProject', () => {
     assert.strictEqual(second, true)
   })
 
+  it('does not compile a second time if a worker inherits the original build paths', async () => {
+    const parsed: TranslationProject = await Parser.parseProject('.', {
+      language: 'c',
+      compileCommands: 'should-not-read.json',
+      buildProfile: 'should-not-read.json',
+      cFamilyUnits: [projected],
+    })
+    assert.strictEqual((await parsed.modules().next()).value!.moduleFile, projected.moduleFile)
+  })
+
   it('closes a producer if module processing stops early', async () => {
     let closed = false
     async function* publish() {
@@ -132,7 +156,7 @@ describe('Compiler-bound C/C++ projects through Parser.parseProject', () => {
     assert.strictEqual(closed, true)
   })
 
-  it('routes the inherited preProcess into the project parser exactly once', async () => {
+  it('consumes bound worker input without re-entering the project parser', async () => {
     const original = Parser.parseProject
     const analyzer = Object.assign(Object.create(Analyzer.prototype), {
       options: { language: 'cpp', cFamilyUnits: [projected] },
@@ -143,13 +167,7 @@ describe('Compiler-bound C/C++ projects through Parser.parseProject', () => {
       unitLanguage: new Map(),
     })
     const files: string[] = []
-    const calls: string[] = []
-    Parser.parseProject = (root: string, options: any, cache: any) => {
-      calls.push(options.language)
-      assert.strictEqual(root, 'src')
-      assert.strictEqual(cache, analyzer.sourceCodeCache)
-      return original(root, options, cache)
-    }
+    Parser.parseProject = () => assert.fail('worker attempted to parse the project again')
     analyzer.processModule = (tree: any, file: string) => {
       assert.strictEqual(analyzer.languageId, 'c')
       assert.strictEqual(tree.body[0]._meta.nodehash, 'bound-f')
@@ -157,7 +175,6 @@ describe('Compiler-bound C/C++ projects through Parser.parseProject', () => {
     }
     try {
       await analyzer.preProcess('src')
-      assert.deepStrictEqual(calls, ['c-cpp'])
       assert.deepStrictEqual(files, ['part.c'])
       assert.strictEqual(analyzer.options.language, 'cpp')
     } finally {

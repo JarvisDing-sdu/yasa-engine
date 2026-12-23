@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, import/no-commonjs, @typescript-eslint/no-use-before-define */
 
 import v8 from 'v8'
+import type { OptionValues } from 'commander'
+import { analyzerLanguage, defaultAnalyzer, engineAnalyzer, scanTarget } from './analyzer-registry'
 import { yasaLog, yasaSeparator } from "../util/format-util"
 import { printMemorial } from '../util/memorial'
 
@@ -34,32 +36,6 @@ function validateIncrementalModeLazy(mode: string | undefined): import('../confi
 }
 
 const CALL_SUMMARY_MODES = ['off', 'only-preprocess', 'on'] as const
-
-const analyzerLanguage: Record<string, string> = {
-  EggAnalyzer: 'javascript',
-  JavaScriptAnalyzer: 'javascript',
-  JavaAnalyzer: 'java',
-  SpringAnalyzer: 'java',
-  GoAnalyzer: 'golang',
-  PythonAnalyzer: 'python',
-  PhpAnalyzer: 'php',
-  CAnalyzer: 'c',
-  CppAnalyzer: 'cpp',
-  CFamilyAnalyzer: 'cpp',
-}
-
-const analyzerLoaders = new Map<string, () => any>([
-  ['JavaScriptAnalyzer', () => require('../engine/analyzer/javascript/common/js-analyzer')],
-  ['EggAnalyzer', () => require('../engine/analyzer/javascript/egg/egg-analyzer')],
-  ['JavaAnalyzer', () => require('../engine/analyzer/java/common/java-analyzer')],
-  ['SpringAnalyzer', () => require('../engine/analyzer/java/spring/spring-analyzer')],
-  ['GoAnalyzer', () => require('../engine/analyzer/golang/common/go-analyzer')],
-  ['PythonAnalyzer', () => require('../engine/analyzer/python/common/python-analyzer')],
-  ['PhpAnalyzer', () => require('../engine/analyzer/php/common/php-analyzer')],
-  ['CAnalyzer', () => require('../engine/analyzer/c-family/c/c-analyzer')],
-  ['CppAnalyzer', () => require('../engine/analyzer/c-family/cpp/cpp-analyzer')],
-  ['CFamilyAnalyzer', () => require('../engine/analyzer/c-family/c-family-analyzer')],
-])
 
 type CallSummaryMode = (typeof CALL_SUMMARY_MODES)[number]
 type CallSummaryStageStrategy = 'bypass' | 'skip-only'
@@ -136,31 +112,6 @@ function isDataflowDbMode(mode: string): mode is DataflowDbMode {
 }
 
 /**
- * Inspect routing flags only. Commander parses and validates the actual command.
- * @param args CLI arguments before parsing.
- * @returns {object} The last language selection and the required option set.
- */
-function scanTarget(args: string[]) {
-  let selectedLanguage: string | undefined
-  for (let index = 0; index < args.length && args[index] !== '--'; index++) {
-    if (args[index] === '--language') selectedLanguage = args[++index]
-    else if (typeof args[index] === 'string' && args[index].startsWith('--language=')) {
-      selectedLanguage = args[index].slice('--language='.length)
-    }
-  }
-  const optionEnd = args.indexOf('--')
-  const optionArgs = optionEnd < 0 ? args : args.slice(0, optionEnd)
-  // Route malformed build requests here too. A missing language must never
-  // fall through to the regular scanner's report-directory cleanup.
-  const hasBuildInputs =
-    selectedLanguage === 'c-cpp' || optionArgs.some((arg) => /^--(compileCommands|buildProfile)(=|$)/.test(arg))
-  const compilerDump =
-    (optionArgs.includes('--dumpAST') || optionArgs.includes('--dumpAllAST')) &&
-    (hasBuildInputs || optionArgs.some((arg) => /^--cCompileCommands(=|$)/.test(arg)))
-  return { selectedLanguage, optionArgs, compilerDump, buildProject: hasBuildInputs || compilerDump }
-}
-
-/**
  * the main entry point of the usual scan
  * @param {any} dir - Source directory or file path
  * @param {any[]} args - Command line arguments (default: [])
@@ -170,27 +121,13 @@ function scanTarget(args: string[]) {
  */
 async function execute(dir: any, args: any[] = [], printf?: any, publicCLI = false) {
   const target = scanTarget(args)
-  const { selectedLanguage, optionArgs, buildProject, compilerDump } = target
-  if (publicCLI && !buildProject && (selectedLanguage === 'c' || selectedLanguage === 'cpp')) {
-    const requestsGraph =
-      optionArgs.includes('--dumpCG') ||
-      optionArgs.includes('--dumpAllCG') ||
-      optionArgs.includes('--callgraphOnly') ||
-      optionArgs.some((arg, i) => {
-        let ids: unknown
-        if (arg === '--checkerIds') ids = optionArgs[i + 1]
-        else if (typeof arg === 'string' && arg.startsWith('--checkerIds=')) ids = arg.slice(13)
-        return typeof ids === 'string' && ids.split(',').includes('callgraph')
-      })
-    if (requestsGraph) {
-      console.error(
-        'Use --language c-cpp --compileCommands <file> --buildProfile <file> --callgraphOnly --dumpAllCG for C/C++ project call graphs.'
-      )
-      process.exitCode = 2
-      return
-    }
+  const { project, compilerDump, standaloneError } = target
+  if (publicCLI && standaloneError) {
+    console.error(standaloneError)
+    process.exitCode = 2
+    return
   }
-  if (!buildProject) {
+  if (!project) {
     // 启动 banner：版本 / heap 限制 / 主入口，放在 Begin execution 之前
     yasaSeparator('Yet Another Static Analyzer (YASA)')
     const heapLimitMb = Math.round(v8.getHeapStatistics().heap_size_limit / 1024 / 1024)
@@ -202,22 +139,20 @@ async function execute(dir: any, args: any[] = [], printf?: any, publicCLI = fal
     // 记录整个程序开始时间（端到端时间）
     performanceTracker.start()
   }
-  let result: any
-  let analyzer: any
   try {
-    analyzer = await initAnalyzer(dir, args, printf, target)
+    const analyzer = await initAnalyzer(dir, args, printf, target)
     if (compilerDump) return
-    if (buildProject) {
-      // Each domain runs executeAnalyzer and its output strategies in its own
-      // worker. The coordinator writes the combined report once.
-      result = await analyzer.analyzeProject()
-      process.exitCode = result.status === 'complete' ? 0 : 2
-      const print = typeof printf === 'function' ? printf : console.log
-      print(JSON.stringify(result))
-      return result
+    // Project coordinators own their workers' output. They must not consume a
+    // previous in-process scan's single-file, incremental or dataflow state.
+    if (!project && !prepareEngineRun(analyzer)) return
+    const outcome = analyzer && (await executeAnalyzer(analyzer, Boolean(project)))
+    if (project) {
+      project.publish(outcome, typeof printf === 'function' ? printf : console.log)
+      return outcome
     }
+    return await finishEngineRun(analyzer, outcome, printf)
   } catch (error: any) {
-    if (!buildProject) throw error
+    if (!project) throw error
     if (error.code === 'commander.helpDisplayed' || error.code === 'commander.version') {
       process.exitCode = 0
       return { status: 'help' }
@@ -226,39 +161,66 @@ async function execute(dir: any, args: any[] = [], printf?: any, publicCLI = fal
     process.exitCode = 2
     return { status: 'failed' }
   }
+}
 
+/**
+ * Initialize services owned by this Engine instance.
+ * @param analyzer Selected Engine analyzer, if any.
+ * @returns {boolean} Whether analysis still needs to run.
+ */
+function prepareEngineRun(analyzer: any): boolean {
   if (Config.incrementalRuntime?.cacheDir) {
     const { tryCompleteIncrementalConsumerRun } = loadIncrementalManager()
-    const incrementalConsumerResult = tryCompleteIncrementalConsumerRun(Config.incrementalRuntime, Config.maindir, Config.reportDir)
+    const incrementalConsumerResult = tryCompleteIncrementalConsumerRun(
+      Config.incrementalRuntime,
+      Config.maindir,
+      Config.reportDir
+    )
     if (incrementalConsumerResult.completed) {
       performanceTracker.outputPerformanceReport()
-      return result
+      return false
     }
   }
+  if (analyzer && Config.dataflowDb && Config.reportDir) {
+    const dfStats = require('../engine/analyzer/common/dataflow-edge-stats')
+    dfStats.enableDataflowDb({ mode: Config.dataflowDbMode })
+    dfStats.initSqlite(Config.reportDir, Config.maindirPrefix)
+  }
+  return true
+}
 
+/**
+ * Run output strategies once for the Engine instance that owns the checkers.
+ * @param analyzer Selected Engine analyzer.
+ * @param outcome Analysis result, or a falsy value on failure.
+ * @param printf Optional output function.
+ * @returns {Promise<any>} Collected findings.
+ */
+async function finishEngineRun(analyzer: any, outcome: any, printf?: any) {
+  let result: any
   if (analyzer) {
-    // dataflow 显式模式才加载统计模块；默认全量扫描不加载 SQLite/数据流统计模块。
-    if (Config.dataflowDb && Config.reportDir) {
-      const dfStats = require('../engine/analyzer/common/dataflow-edge-stats')
-      dfStats.enableDataflowDb({
-        mode: Config.dataflowDbMode,
-      })
-      dfStats.initSqlite(Config.reportDir, Config.maindirPrefix)
-    }
-    const processingDir = Config.maindir
-    const exitCode = await executeAnalyzer(analyzer, processingDir)
+    const exitCode = (process.exitCode as number) || (outcome ? ErrorCode.normal : ErrorCode.engine_failure)
     setExitCode(exitCode)
     if (exitCode === 0) {
       try {
         result = await outputAnalyzerResult(analyzer, printf)
         if (Config.incrementalRuntime?.cacheDir) {
           const { completeIncrementalRun } = loadIncrementalManager()
-          completeIncrementalRun(Config.incrementalRuntime, Config.maindir, Config.reportDir, typeof analyzer.getEntryPointMetrics === 'function' ? analyzer.getEntryPointMetrics() : [])
+          completeIncrementalRun(
+            Config.incrementalRuntime,
+            Config.maindir,
+            Config.reportDir,
+            typeof analyzer.getEntryPointMetrics === 'function' ? analyzer.getEntryPointMetrics() : []
+          )
           performanceTracker.collectAnalysisData(analyzer)
         }
       } catch (e: any) {
         const detail = e instanceof Error ? `${e.message}\n${e.stack}` : String(e)
-        handleException(e, `Error occurred in outputAnalyzerResult: ${detail}`, `Error occurred in outputAnalyzerResult`)
+        handleException(
+          e,
+          `Error occurred in outputAnalyzerResult: ${detail}`,
+          `Error occurred in outputAnalyzerResult`
+        )
         setExitCode(ErrorCode.fail_to_generate_report)
       }
     }
@@ -377,26 +339,24 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
   }
   // 标记初始化是否遇到致命错误
   let initError = false
-  let inferredLanguage = false
-  let languageBeforeInference: any
   // 标记是否显式设置了 --intermediate-dir
   let intermediateDirExplicitlySet = false
   // 标记是否显式设置了 --context-environment-dir
   let contextEnvironmentDirExplicitlySet = false
 
-  const { buildProject, compilerDump } = selection
+  const { project, compilerDump } = selection
   // A build coordinator passes the shared options to isolated workers. Only an
   // Engine instance should mutate Config, resolve rules or clean a report.
-  if (!buildProject) {
+  if (!project) {
     resetDataflowCliConfig()
     loadConfig(Config.configFilePath)
   }
   const program = new Command()
-  const engineOptions = buildProject ? undefined : program
+  const engineOptions = project ? undefined : program
   let reportPath = ''
   configureCliHelp(program)
   const scanOption = (flags: string, description: string, apply: (value: any) => void) => {
-    if (buildProject) program.option(flags, description)
+    if (project) program.option(flags, description)
     else program.option(flags, description, apply)
   }
   const analysisOption = (...option: Parameters<typeof scanOption>) => {
@@ -430,8 +390,9 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
     '--language <lang>',
     '指定语言（支持: javascript/typescript/golang/python/java/php/c/cpp/c-cpp）',
     (lang: any) => {
-      const supported = ['javascript', 'typescript', 'js', 'ts', 'go', 'golang', 'python', 'java', 'php', 'c', 'cpp']
-      if (!supported.includes(lang)) {
+      if (['typescript', 'ts', 'js'].includes(lang)) lang = 'javascript'
+      if (lang === 'go') lang = 'golang'
+      if (!defaultAnalyzer(lang)) {
         handleException(
           null,
           'Unknown language!! Only support javascript/typescript/golang/python/java/php/c/cpp',
@@ -440,12 +401,6 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
         initError = true
         setExitCode(ErrorCode.config_error)
         return
-      }
-      if (['typescript', 'ts', 'js', 'javascript'].includes(lang)) {
-        lang = 'javascript'
-      }
-      if (['golang', 'go'].includes(lang)) {
-        lang = 'golang'
       }
       Config.language = lang
     }
@@ -497,7 +452,7 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
   analysisOption('--analyzer <analyzer>', '指定框架', (f: any) => {
     Config.analyzer = f
   })
-  if (!buildProject || compilerDump) {
+  if (!project || compilerDump) {
     scanOption('--single', '单文件模式', () => {
       Config.single = true
     })
@@ -736,8 +691,8 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
     .option('--loadContextEnvironmentId <id>', '加载上下文环境模式', (id: any) => {
       Config.loadContextEnvironmentId = id
     })
-  if (buildProject) {
-    require('./c-family-options').addCfamilyOptions(program, compilerDump)
+  if (project) {
+    project.configure(program, compilerDump)
     program.exitOverride()
   }
   // 处理非选项参数（如直接传入的目录）
@@ -766,8 +721,8 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
   })
 
   // 处理未知选项
-  program.allowUnknownOption(!buildProject)
-  program.allowExcessArguments(!buildProject)
+  program.allowUnknownOption(!project)
+  program.allowExcessArguments(!project)
 
   // echo：与 --version 同型——commander 解析到此选项立即打印并退出，不进入 analyzer
   program.optionsGroup('帮助与版本')
@@ -778,22 +733,60 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
     process.exit(0)
   })
 
-  if (!buildProject && (args.includes('--help') || args.includes('-h'))) {
+  if (!project && (args.includes('--help') || args.includes('-h'))) {
     process.stdout.write(normalizeHelpText(program.helpInformation()))
     process.exit(0)
   }
 
   // 解析命令行参数
   program.parse(args, { from: 'user' })
-  if (compilerDump) {
-    await require('./compiler-dump').exportCompilerAst({ sourcePath, ...program.opts() })
+  if (initError) return null
+  const options = program.opts()
+  if (project && compilerDump) {
+    await project.exportAst({ sourcePath, ...options })
     return null
   }
-  if (buildProject) return require('./c-family-options').initCfamilyProject(sourcePath, program.opts())
 
-  // commander 回调中遇到致命错误，直接返回
-  if (initError) return null
+  const registration =
+    project ??
+    (await prepareEngineAnalyzer(
+      sourcePath,
+      options,
+      reportPath,
+      intermediateDirExplicitlySet,
+      contextEnvironmentDirExplicitlySet
+    ))
+  if (!registration) return registration
+  const config = project ? project.options(sourcePath, options) : Config
+  const Analyzer = registration.load()
+  if (!project) {
+    await Parser.ensureInitialized(Config.language)
+    yasaLog(`Analysis language: ${Config.language}`, 'init')
+    yasaLog(`Analysis analyzer: ${Config.analyzer}`, 'init')
+    logScanInit(performanceTracker)
+  }
+  return new Analyzer(config)
+}
 
+/**
+ * Resolve in-process Engine state and select the registered analyzer. For isolated
+ * scans only the workers perform these steps, keeping the parent untouched.
+ * @param sourcePath Selected root or file.
+ * @param options Parsed language options.
+ * @param reportPath Report directory or AST output path.
+ * @param intermediateDirExplicitlySet Whether incremental output was configured.
+ * @param contextEnvironmentDirExplicitlySet Whether the context directory was configured.
+ * @returns {Promise<object | null | undefined>} Registration, or no analyzer for export and validation exits.
+ */
+async function prepareEngineAnalyzer(
+  sourcePath: string | undefined,
+  options: OptionValues,
+  reportPath: string,
+  intermediateDirExplicitlySet: boolean,
+  contextEnvironmentDirExplicitlySet: boolean
+) {
+  let inferredLanguage = false
+  let languageBeforeInference: any
   if (Config.incrementalCache) {
     if (Config.incrementalDiff && !fs.existsSync(Config.incrementalDiff)) {
       handleException(null, `ERROR: --incrementalDiff not found: ${Config.incrementalDiff}`, `ERROR: --incrementalDiff not found: ${Config.incrementalDiff}`)
@@ -856,14 +849,13 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
       Config.maindirPrefix = maindir.substring(0, maindir.lastIndexOf('/'))
     } catch (e: any) {
       logger.info(e)
-      logger.info(`directory = [${dir}]`)
+      logger.info(`directory = [${sourcePath}]`)
       return
     }
   }
   if (Config.maindir && Config.maindir !== '') {
-    if (Config.analyzer && analyzerLanguage[Config.analyzer]) {
-      Config.language = analyzerLanguage[Config.analyzer]
-    }
+    const explicitLanguage = Config.analyzer && analyzerLanguage(Config.analyzer)
+    if (explicitLanguage) Config.language = explicitLanguage
     if (Config.single && !Config.language) {
       const lang = detectFileLanguage(Config.maindir)
       if (lang) {
@@ -884,7 +876,7 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
     return null
   }
 
-  const { cAstBackend, cCompileCommands, cCompiler, cClangPlugin } = program.opts()
+  const { cAstBackend, cCompileCommands, cCompiler, cClangPlugin } = options
   Config.rawClang = undefined
   if (cAstBackend || cCompileCommands || cCompiler || cClangPlugin) {
     if (Config.language !== 'c' || !['clang', 'tree-sitter'].includes(cAstBackend) ||
@@ -997,86 +989,45 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection 
   // prepare the output and report directories
   cleanReportDir(Config.reportDir)
 
-  let Analyzer: any
-  if (Config.analyzer && Config.analyzer !== '') {
-    Analyzer = analyzerLoaders.get(Config.analyzer)?.()
-    Config.language = (analyzerLanguage as any)[Config.analyzer]
-    if (!Analyzer || Analyzer === '') {
-      handleException(
-        null,
-        'analyzer set failed,now YASA supported EggAnalyzer|JavaScriptAnalyzer|JavaAnalyzer|SpringAnalyzer|GoAnalyzer|PythonAnalyzer|PhpAnalyzer|CAnalyzer|CppAnalyzer',
-        'analyzer set failed,now YASA supported EggAnalyzer|JavaScriptAnalyzer|JavaAnalyzer|SpringAnalyzer|GoAnalyzer|PythonAnalyzer|PhpAnalyzer|CAnalyzer|CppAnalyzer'
-      )
-      return
-    }
-  } else {
-    if (!Config.language || Config.language === '') {
+  if (!Config.analyzer) {
+    if (!Config.language) {
       handleException(null, 'language or analyzer must be set', 'language or analyzer must be set')
       return
     }
-    let f = FrameworkUtil.detectAnalyzer(Config.language, Config.maindir)
-    if (!f || f === '') {
-      logger.info('analyzer detect failed, use default language analyzer')
-      switch (Config.language) {
-        case 'golang':
-          f = 'GoAnalyzer'
-          break
-        case 'javascript':
-          f = 'JavaScriptAnalyzer'
-          break
-        case 'java':
-          f = 'JavaAnalyzer'
-          break
-        case 'python':
-          f = 'PythonAnalyzer'
-          break
-        case 'php':
-          f = 'PhpAnalyzer'
-          break
-        case 'c':
-          f = 'CAnalyzer'
-          break
-        case 'cpp':
-          f = 'CppAnalyzer'
-          break
-        default:
-          handleException(null, 'default analyzer set failed', 'default analyzer set failed')
-          return
-      }
-    }
-    Config.analyzer = f
-    Analyzer = analyzerLoaders.get(Config.analyzer)?.()
+    Config.analyzer = FrameworkUtil.detectAnalyzer(Config.language, Config.maindir) || defaultAnalyzer(Config.language)
   }
-  // C loads Tree-sitter WASM asynchronously, while analyzer internals use
-  // the synchronous parseSingleFile interface. Other languages retain upstream initialization.
-  await Parser.ensureInitialized(Config.language)
-  yasaLog(`Analysis language: ${Config.language}`, 'init')
-  yasaLog(`Analysis analyzer: ${Config.analyzer}`, 'init')
-  logScanInit(performanceTracker)
-  return new Analyzer(Config)
+  const registration = engineAnalyzer(Config.analyzer)
+  if (!registration) {
+    handleException(null, 'Unknown analyzer', `Unknown analyzer: ${Config.analyzer}`)
+    return
+  }
+  Config.language = registration.language
+  return registration
+}
+
+interface ExecutableAnalyzer {
+  analyzeProject(directory?: string): Promise<unknown>
+  analyzeSingleFile(source: string, file: string): Promise<unknown>
 }
 
 /**
- * Execute analyzer
- * @param {any} analyzer - The analyzer instance
- * @param {any} processingDir - Directory to process
- * @returns {Promise<number>} Exit code: 0 for success, 1 for failure
+ * All registered analyzers enter the same project method. An isolated coordinator
+ * uses its own validated source path instead of reading shared Engine state.
+ * @param analyzer Selected analyzer instance.
+ * @param isolated Whether this analyzer owns its project configuration.
+ * @returns {Promise<any>} Analyzer result before output handling.
  */
-async function executeAnalyzer(analyzer: any, processingDir: any): Promise<number> {
+async function executeAnalyzer(analyzer: ExecutableAnalyzer, isolated: boolean): Promise<unknown> {
   try {
-    if (Config.single) {
-      const source = fs.readFileSync(processingDir, 'utf8')
-      const singleFileResult = await analyzer.analyzeSingleFile(source, processingDir)
-      if (!singleFileResult) {
-        return (process.exitCode as number) || ErrorCode.engine_failure
-      }
-    } else if (!(await analyzer.analyzeProject(processingDir))) {
-      return (process.exitCode as number) || ErrorCode.engine_failure
+    if (!isolated && Config.single) {
+      const source = fs.readFileSync(Config.maindir, 'utf8')
+      return await analyzer.analyzeSingleFile(source, Config.maindir)
     }
-    return (process.exitCode as number) || ErrorCode.normal
+    return await analyzer.analyzeProject(isolated ? undefined : Config.maindir)
   } catch (e: any) {
+    if (isolated) throw e
     handleException(e, 'Error occurred in executeAnalyzer!!!!', 'Error occurred in executeAnalyzer!!!!')
-    return ErrorCode.engine_failure
+    return false
   }
 }
 

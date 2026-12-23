@@ -22,7 +22,41 @@ node --import tsx src/main.ts --language c \
 | `--dumpCG --checkerIds callgraph` | Interpret from `main` and configured entry points. Use `--entrypointMode ONLY_CUSTOM` to restrict it to configured roots or `SELF_COLLECT` for `main`. |
 | `--dumpAST` or `--dumpAllAST` | Export the selected ASTs. A build profile is optional for exports. |
 
-Project scans use the Engine command parser and `initAnalyzer(dir, args)`. In the SDK, call `await analyzer.analyzeProject(dir)` to obtain `status` and `manifestPath`. The coordinator selects translation units, prepares the UASTs and binds symbols within each link domain. Each domain runs an isolated `CFamilyAnalyzer`. Its `preProcess` reads an ordered UAST stream through `Parser.parseProject`. The common callgraph checker dispatches the algorithm in `startAnalyze`. The Engine retains its usual interpretation and output phases. The coordinator leaves existing nonempty report directories intact.
+Project scans use the Engine command parser and `initAnalyzer(dir, args)`. In the SDK, call `await analyzer.analyzeProject(dir)` to obtain `status` and `manifestPath`. On a build, [CFamilyAnalyzer.preProcess](../src/engine/analyzer/c-family/c-family-analyzer.ts) calls `Parser.parseProject` once for the entire project. Existing nonempty report directories remain intact.
+
+### Project dispatch
+
+The [analyzer registry](../src/interface/analyzer-registry.ts) owns language defaults, framework analyzers and project selection. The CLI and SDK use the same constructor lookup in `initAnalyzer`. All project scans enter `analyzeProject` through the common dispatcher.
+
+| Request | Registered analyzer |
+| --- | --- |
+| Standalone C or C++ without a build profile | `CAnalyzer` or `CppAnalyzer` |
+| C, C++ or mixed project with compilation database and build profile | `CFamilyAnalyzer` |
+| Link-domain worker with bound translation units | `CFamilyAnalyzer` |
+
+The build flags select `CFamilyAnalyzer` automatically. The CLI also accepts `--analyzer CFamilyAnalyzer` and maps the former project name `--analyzer CFamilyProjectAnalyzer` to the same class for compatibility.
+
+The C-family registration validates incomplete build requests before the ordinary Engine can clean a report directory. The host uses request-local options. [withBuildReport](../src/interface/c-family-runner.ts) installs the graph cache and domain consumers before preprocessing and publishes the combined report afterwards. Each worker initializes its own checker and symbol tables so independent link domains and live SDK analyzers keep separate state.
+
+### Parser entry point
+
+[Parser.parseProject](../src/engine/parser/parser.ts) accepts a C, C++ or mixed build profile. It selects compilation commands, preprocesses each translation unit, converts it to UAST and binds symbols separately within each link domain. A direct caller can read the bound modules after the compiler workers have exited. Use a fresh report directory for each build and keep it until the last reader finishes.
+
+```ts
+const project = await Parser.parseProject(root, {
+  language: 'c', compileCommands, buildProfile, reportDir,
+  workers: 6, backendWorkers: 4, callgraphOnly: true,
+})
+for (const domain of project.domains) {
+  for await (const { moduleFile, ast } of domain.modules()) {
+    console.log(domain.domainId, moduleFile, ast.type)
+  }
+}
+```
+
+The Engine supplies a [domain consumer](../src/engine/parser/c-family/parse-domain.ts) so analysis can overlap binding. In pooled graph-only runs with multiple backend workers and no configured entry points, each multi-unit domain publishes readiness flags in profile order as the compiler workers finish binding. Other runs deliver bound files after that domain finishes. The compiler still builds the symbol index from all prepared units in a domain before publishing any of them.
+
+When a worker receives `cFamilyUnits`, its `preProcess` calls `scanModules` to read bound UASTs lazily through `parseTranslationProject`. Workers never re-enter `Parser.parseProject`. The common callgraph checker selects the algorithm in `startAnalyze`. AST export uses the compiler frontend and ends at conversion. Single-file parsers without build inputs remain available.
 
 The standard `callgraph.json` exposes top-level `nodes` and `edges`. A single domain keeps the original Engine IDs. Multiple domains qualify the IDs and both edge endpoints with the profile/domain pair. For compatibility, `--language c-cpp` without `--cgAlgo` or `--dumpCG` retains the previous `domains[].graph` envelope. Select either representation explicitly with `--graphFormat standard` or `--graphFormat domains`. Both read the same internal graph cache. The project manifest records `cgAlgo` and `graphFormat`. The scan summary exposes `cgAlgorithm` and `totalTimeMs`.
 

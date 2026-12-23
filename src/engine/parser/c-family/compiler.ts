@@ -1,6 +1,6 @@
 import * as fs from 'fs'
 import * as os from 'os'
-import { NativeExtractorSession, type NativeMode } from '../engine/parser/c-family/native-extractor'
+import { NativeExtractorSession, type NativeMode } from './native-extractor'
 
 /** Keep frontend concurrency bounded on large builds and honor explicit overrides. */
 export function compilerWorkers(value?: string): number {

@@ -1,13 +1,13 @@
 import { Worker } from 'node:worker_threads'
 import * as path from 'node:path'
-import type { BuildContext } from '../engine/parser/c-family/build-context'
-import type { CompilerPreparedUnit } from '../engine/parser/c-family/compiler-preprocess'
-import type { FamilyParsedUnit } from '../engine/parser/c-family/c-family-ast-builder'
-import type { NativeExtractorSession } from '../engine/parser/c-family/native-extractor'
-import type { FamilySymbol, UnitSymbolIndex } from '../engine/parser/c-family/symbol-index'
-import type { RuleEntrypoint } from '../engine/parser/c-family/rule-config'
-import { ExpandedPreambleCache } from '../engine/parser/c-family/expanded-preamble'
-import type { dumpEntry } from './compiler-dump'
+import type { BuildContext } from './build-context'
+import type { CompilerPreparedUnit } from './compiler-preprocess'
+import type { FamilyParsedUnit } from './c-family-ast-builder'
+import type { NativeExtractorSession } from './native-extractor'
+import type { FamilySymbol, UnitSymbolIndex } from './symbol-index'
+import type { RuleEntrypoint } from './rule-config'
+import { ExpandedPreambleCache } from './expanded-preamble'
+import type { dumpEntry } from './compiler-export'
 
 export interface CompilerSettings {
   mode: NativeExtractorSession['mode']
@@ -49,7 +49,7 @@ class CompilerSlot {
 
   constructor(settings: CompilerSettings, cache: ExpandedPreambleCache) {
     const extension = path.extname(__filename)
-    this.worker = new Worker(path.join(__dirname, 'c-family-compiler-worker' + extension), {
+    this.worker = new Worker(path.join(__dirname, 'compiler-worker' + extension), {
       workerData: settings,
       ...(extension === '.ts' ? { execArgv: ['--require', 'tsx/cjs'] } : {}),
     })

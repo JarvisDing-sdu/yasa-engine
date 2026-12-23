@@ -12,8 +12,8 @@ import { normalizeMarkerPaths } from '../engine/parser/c-family/source-map'
 import { alignHeaderOffsets } from '../engine/parser/c-family/expanded-preamble'
 import { modulePath } from '../engine/parser/c-family/c-family-ast-builder'
 import type { UnitSymbolIndex } from '../engine/parser/c-family/symbol-index'
-import type { CompilerPool, CompilerResults } from './c-family-compiler-pool'
-import { parallelMap } from './c-family-compiler'
+import type { CompilerPool, CompilerResults } from '../engine/parser/c-family/compiler-pool'
+import { parallelMap } from '../engine/parser/c-family/compiler'
 
 const execute = promisify(execFile)
 const digest = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')

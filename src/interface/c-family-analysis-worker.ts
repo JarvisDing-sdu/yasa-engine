@@ -2,7 +2,7 @@ import * as fs from 'fs'
 import { on } from 'events'
 import { workerData, isMainThread } from 'worker_threads'
 import { FunctionPool, FunctionShard } from './c-family-function-workers'
-import { readyUnits } from './c-family-backend'
+import { readyUnits } from '../engine/parser/c-family/unit-stream'
 
 const Config = require('../config')
 const ExceptionHandler = require('../engine/analyzer/common/exception-handler')

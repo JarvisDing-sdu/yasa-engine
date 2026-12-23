@@ -821,19 +821,24 @@ class Analyzer extends BaseAnalyzer {
   isTmpSymbolTableOpen: boolean
 
   /**
-   *
-   * @param checkerManager
-   * @param options
+   * @param checkerManager Checker manager for an in-process analysis.
+   * @param options Selected analyzer options.
+   * @param projectExecution Optional lifecycle for projects that analyze domains in isolated workers.
    */
-  constructor(checkerManager: any, options?: any) {
+  constructor(
+    checkerManager: any,
+    options?: any,
+    private readonly projectExecution?: (
+      root: string,
+      preProcess: (input: unknown) => Promise<unknown>
+    ) => Promise<unknown>
+  ) {
     super()
     this.options = options || {}
     this.isTmpSymbolTableOpen = false
     this.checkerManager = checkerManager // 关联的检查器管理器
     this.performanceTracker = performanceTracker // 使用单例
     this.enablePerformanceLogging = this.options.enablePerformanceLogging || false // 默认关闭
-    // 启用详细指令统计（如果启用了性能日志，输出 top 信息）
-    this.performanceTracker.setEnableDetailedInstructionStats(this.enablePerformanceLogging)
     this.lastReturnValue = null // 记录最后一次函数调用的返回值
     this._thisFClos = null // 当前分析函数的闭包（存储 UUID）
     this._entry_fclos = null // 最外层函数的闭包（存储 UUID）
@@ -841,8 +846,6 @@ class Analyzer extends BaseAnalyzer {
     this.ainfo = {} // 整个分析过程中的信息
     this.sourceCodeCache = new Map<string, string[]>() // 缓存的源代码（文件路径 -> 代码行数组）
     this.enableNestedSourceLineIsolation = false
-    // 设置全局 analyzer 引用，使 source-line.ts 可以访问 sourceCodeCache
-    SourceLine.setGlobalAnalyzer(this)
     this._lastProcessedNode = null // 最后处理的节点（存储 UUID 或 AST 节点）
     // 超时控制
     this.thisIterationTime = 0
@@ -851,8 +854,17 @@ class Analyzer extends BaseAnalyzer {
       numProcessedInstructions: 0,
     }
 
-    this.initValTreeStruct()
     this.entryPoints = []
+    // Only an interpreter owns process-wide tables and instrumentation.
+    // Starting a build must leave any live SDK analyzer in the host untouched.
+    if (projectExecution) {
+      this.libFuncTagPropagationRuleArray = []
+      this.libArgToThisSidBlacklistKeywords = []
+      return
+    }
+    this.performanceTracker.setEnableDetailedInstructionStats(this.enablePerformanceLogging)
+    SourceLine.setGlobalAnalyzer(this)
+    this.initValTreeStruct()
     this.libFuncTagPropagationRuleArray = this.loadLibFuncTagPropagationRule()
     this.libArgToThisSidBlacklistKeywords = this.loadLibArgToThisSidBlacklistKeywords()
   }
@@ -1340,6 +1352,12 @@ class Analyzer extends BaseAnalyzer {
    */
   async analyzeProject(processingDir: any) {
     this.scanStartTimestamp = Date.now()
+    // Each isolated domain executes the ordinary analysis pipeline. The host
+    // runs preprocessing once, without a second checker pass over merged scopes.
+    if (this.projectExecution) {
+      const root = processingDir ?? this.options.sourcePath
+      return this.projectExecution(root, (input) => this.preProcess(root, input))
+    }
     try {
       if (typeof this.preProcess === 'function' && typeof this.symbolInterpret === 'function') {
         if (typeof this.initAfterUsingCache !== 'function') {

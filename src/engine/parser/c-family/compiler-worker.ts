@@ -1,19 +1,19 @@
-import { PublishedLayouts } from '../engine/parser/c-family/c-graph-layout'
 import { parentPort, workerData } from 'node:worker_threads'
 import * as fs from 'node:fs'
-import { indexUnitSymbols, resolveLibraryBinding, type FamilySymbol } from '../engine/parser/c-family/symbol-index'
-import type { CompilerMessage, CompilerResults, CompilerSettings } from './c-family-compiler-pool'
-import { dumpEntry } from './compiler-dump'
-import { NativeExtractorSession } from '../engine/parser/c-family/native-extractor'
-import { CompilerVersionCache } from '../engine/parser/c-family/compiler-version'
+import { PublishedLayouts } from './c-graph-layout'
+import { indexUnitSymbols, resolveLibraryBinding, type FamilySymbol } from './symbol-index'
+import type { CompilerMessage, CompilerResults, CompilerSettings } from './compiler-pool'
+import { dumpEntry } from './compiler-export'
+import { NativeExtractorSession } from './native-extractor'
+import { CompilerVersionCache } from './compiler-version'
 import {
   DependencyDigestCache,
   preprocessUnit,
   type CompilerPreparedUnit,
-} from '../engine/parser/c-family/compiler-preprocess'
-import { prepareGraphUast, parsePreparedUnit } from '../engine/parser/c-family/c-family-ast-builder'
-import retainLibraryBodies from '../engine/parser/c-family/library-bodies'
-import { collectRuleEntrypoints, type RuleEntrypoint } from '../engine/parser/c-family/rule-config'
+} from './compiler-preprocess'
+import { prepareGraphUast, parsePreparedUnit } from './c-family-ast-builder'
+import retainLibraryBodies from './library-bodies'
+import { collectRuleEntrypoints, type RuleEntrypoint } from './rule-config'
 
 const layouts = new Map<string, PublishedLayouts>()
 const settings: CompilerSettings = workerData

@@ -6,23 +6,17 @@ import { promisify } from 'util'
 import globby from 'fast-glob'
 import { YASA_VERSION } from '../util/constant'
 import { writeCfamilyGraph, type CFamilyGraphFormat } from './c-family-graph-output'
-import { readCompilationDatabase } from '../engine/parser/c-family/compilation-database'
-import { selectBuildContexts } from '../engine/parser/c-family/build-selection'
 import type { CompilerPreparedUnit } from '../engine/parser/c-family/compiler-preprocess'
 import type { CompileEntry } from '../engine/parser/c-family/build-context'
-import { GraphCache, checkDependencies } from './c-family-graph-cache'
-import { orderedPublisher } from './c-family-backend'
-import { CompilerPool } from './c-family-compiler-pool'
-import { compilerSession, parallelMap } from './c-family-compiler'
-import type { NativeExtractorSession, NativeMode } from '../engine/parser/c-family/native-extractor'
-import { CompilerVersionCache } from '../engine/parser/c-family/compiler-version'
-import { DependencyDigestCache, preprocessUnit } from '../engine/parser/c-family/compiler-preprocess'
-import type { FamilyParsedUnit } from '../engine/parser/c-family/c-family-ast-builder'
-import { modulePath, parsePreparedUnit, prepareGraphUast } from '../engine/parser/c-family/c-family-ast-builder'
-import { buildSymbolIndex } from '../engine/parser/c-family/symbol-index'
+import type { BuildHooks, BuildOptions, BuildProject } from '../engine/parser/c-family/build-project'
+import type { BuildDomain, DomainSymbolIndex, ParsedUnitRecord } from '../engine/parser/c-family/parse-domain'
+import type { NativeMode } from '../engine/parser/c-family/native-extractor'
 import { mapOrigin } from '../engine/parser/c-family/source-map'
-import retainLibraryBodies from '../engine/parser/c-family/library-bodies'
-import { resolveRuleConfig, modeledAPIs, hasConfiguredEntrypoint, collectRuleEntrypoints, type RuleEntrypoint } from '../engine/parser/c-family/rule-config'
+import { resolveRuleConfig, modeledAPIs, hasConfiguredEntrypoint } from '../engine/parser/c-family/rule-config'
+import { GraphCache, checkDependencies } from './c-family-graph-cache'
+
+/** The analyzer owns preprocessing. This module only supplies report and domain hooks. */
+type PreprocessBuild = (options: BuildOptions) => Promise<BuildProject>
 
 /**
  * Check the backend concurrency limit before creating a report.
@@ -71,7 +65,7 @@ interface CFamilyRunState {
   results: any[]
   graphs: any[]
   entryPointCount: number
-  backend: { active: number; localParser: Promise<void> }
+  backend: { active: number }
   functionWorkers?: number
   cache?: GraphCache
   phaseTimings: {
@@ -83,17 +77,6 @@ interface CFamilyRunState {
     totalMs: number
     precompileUnitTotals: Record<string, number>
     uastConversionUnitTotals: Record<string, number>
-  }
-}
-
-// The worker reads the serialized UAST. Keep only the provenance it needs here.
-type ParsedUnitRecord = Omit<FamilyParsedUnit, 'ast'>
-
-type DomainSymbolIndex = ReturnType<typeof buildSymbolIndex>
-
-function addTimingTotals(target: Record<string, number>, timings: object | undefined): void {
-  for (const [name, value] of Object.entries(timings || {})) {
-    if (typeof value === 'number' && Number.isFinite(value)) target[name] = (target[name] || 0) + value
   }
 }
 
@@ -193,70 +176,6 @@ function findUncoveredSources(sourcePath: string, report: string, entries: Compi
 }
 
 /**
- * Parse one domain in selection order and save each unit's terminal parser state.
- * @param valid Prepared units in this domain.
- * @param index Symbol identities scoped to this domain.
- * @param state Scan artifacts and atomic manifest checkpoint.
- * @param backend Selected UAST backend.
- * @param entrypoints Destination for explicit rule entrypoint bindings, when needed.
- * @returns Units with a serialized AST, including partial parses.
- */
-async function parseDomainUnits(
-  valid: CompilerPreparedUnit[],
-  index: DomainSymbolIndex,
-  state: CFamilyRunState,
-  backend: 'tree-sitter' | 'clang' = 'clang',
-  entrypoints?: RuleEntrypoint[],
-  graphOnly = false,
-  pool?: CompilerPool,
-  publish?: (index: number, ready: boolean) => void
-): Promise<ParsedUnitRecord[]> {
-  const { manifest, save } = state
-  const rows = await parallelMap(valid, pool ? valid.length : 1, async (unit, position) => {
-    const unitId = unit.context.unitId
-    const symbols = index.get(unitId)!
-    const localEntries: RuleEntrypoint[] = []
-    let record: ParsedUnitRecord
-    let ready: boolean
-    if (pool) {
-      const cached = state.cache?.parsed(unit)
-      const parsed = cached ?? await pool.parse(unitId, symbols, !!entrypoints)
-      if (!cached) state.cache?.storeParsed(unit, parsed)
-      record = { ...parsed.parsed, prepared: unit }
-      ready = parsed.ready
-      localEntries.push(...parsed.entrypoints)
-    } else {
-      const { ast, ...parsed } = await parsePreparedUnit(
-        unit,
-        symbols,
-        backend,
-        graphOnly,
-        false,
-        state.manifest.cgAlgo === 'SUMMARY'
-      )
-      record = parsed
-      ready = !!ast
-      if (ready && entrypoints) collectRuleEntrypoints(ast, localEntries)
-    }
-    const row = manifest.units.find((r: any) => r.unitId === unitId)
-    row.status = record.status === 'failed' ? 'parse_failed' : record.status
-    // parsePreparedUnit includes the compiler diagnostics already.
-    row.diagnostics = record.diagnostics
-    row.functionDeclarations =
-      pool?.indexes.get(unitId)?.functionDeclarations ??
-      unit.metadata!.declarations.filter((d) => d.kind === 'FunctionDecl').length
-    pool?.indexes.delete(unitId)
-    save(record.status !== 'failed')
-    publish?.(position, ready)
-    return { record, ready, localEntries }
-  })
-  save()
-  // Preserve deterministic module and entrypoint ordering across workers.
-  for (const row of rows) entrypoints?.push(...row.localEntries)
-  return rows.filter((row) => row.ready).map((row) => row.record)
-}
-
-/**
  * Collect the compiler-resolved entry names without loading another checker.
  * @param request Project options.
  * @param rules Rule records after binding symbols for this domain.
@@ -278,30 +197,25 @@ function selectGraphEntries(request: CFamilyRequest, rules: any): string[] | und
  * @param request Scan options.
  * @param directory Domain artifact directory.
  * @param originalRules Unresolved rule configuration.
- * @param index Symbol identities scoped to this domain.
- * @param units Units selected for the worker in profile order.
- * @param entrypoints Function definitions used by explicit entrypoint rules.
+ * @param jobInput Parser-owned domain and ordered ready stream.
  * @param functionWorkers Worker limit for a single C link domain.
- * @param convert Publish completed units through the child pipe when pipelining.
  * @returns {Promise<string>} Directory containing the worker's raw reports.
  */
 async function executeDomainWorker(
   request: CFamilyRequest,
   directory: string,
   originalRules: any,
-  index: DomainSymbolIndex,
-  units: CompilerPreparedUnit[],
-  entrypoints: RuleEntrypoint[],
-  functionWorkers: number,
-  convert?: (publish: (index: number, ready: boolean) => void) => Promise<ParsedUnitRecord[]>
+  jobInput: BuildDomain,
+  functionWorkers: number
 ): Promise<string> {
+  const { units, index, entrypoints, stream, ready } = jobInput
   const workerReport = path.join(directory, 'report')
   const job = path.join(directory, 'request.json')
   const resolvedRules = path.join(directory, 'resolved-rules.json')
   const rules = resolveRuleConfig(originalRules, index, entrypoints, path.resolve(request.sourcePath))
   fs.writeFileSync(resolvedRules, JSON.stringify(rules, null, 2))
   const graphEntryNames = selectGraphEntries(request, rules)
-  const writeJob = (selected: CompilerPreparedUnit[]) => {
+  const writeJob = (selected: BuildDomain['units']) => {
     // Keep dependency membership per TU, including when a conversion fails.
     // The analyzer only needs filenames. Content checks use the original units.
     const paths = new Map<string, number>()
@@ -324,16 +238,11 @@ async function executeDomainWorker(
       callgraphOnly: request.callgraphOnly,
       leanGraph: request.leanGraph || undefined,
       cgAlgo: request.cgAlgo,
-      functionWorkers: functionWorkers > 1 && selected.every(u => u.context.language === 'c')
+      functionWorkers: functionWorkers > 1 && selected.every(u => u.language === 'c')
         ? functionWorkers : undefined,
-      units: selected.map((u) => ({
-        astFile: path.join(u.directory, 'uast.json'),
-        graphTransfer: !!request.callgraphOnly && request.astBackend === 'clang',
-        language: u.context.language,
-        moduleFile: modulePath(u),
-        projectTextFile: path.join(u.directory, 'project.txt'),
-        dependencies: request.leanGraph ? u.dependencies.map(fileIndex) : u.dependencies,
-      })),
+      units: request.leanGraph
+        ? selected.map(unit => ({ ...unit, dependencies: unit.dependencies.map(fileIndex) }))
+        : selected,
       dependencyFiles: request.leanGraph ? [...paths.keys()] : undefined,
     }
     fs.writeFileSync(job, JSON.stringify(payload))
@@ -346,12 +255,12 @@ async function executeDomainWorker(
   const args = worker.endsWith('.ts') ? ['--import', 'tsx', worker, job] : [worker, job]
   fs.writeFileSync(path.join(directory, 'argv.json'), JSON.stringify([process.execPath, ...args], null, 2))
   try {
-    const running = execute(process.execPath, convert ? [...args, '--stream-units'] : args, {
+    const running = execute(process.execPath, stream ? [...args, '--stream-units'] : args, {
       cwd: path.resolve(__dirname, '../..'),
       timeout: 600_000,
       maxBuffer: 128 * 1024 * 1024,
     })
-    if (convert) {
+    if (stream) {
       // Keep argv.json replayable without the pipe. The child reads the initial
       // manifest once. Rewrite it only after exit if a unit was skipped.
       const input = running.child.stdin
@@ -362,10 +271,13 @@ async function executeDomainWorker(
       }
       let streamError: Error | undefined
       input.on('error', (error) => { streamError = error })
-      const conversion = convert(orderedPublisher(units.length, input)).finally(() => input.end())
-      const [child, parsed] = await Promise.allSettled([running, conversion])
+      stream.pipe(input)
+      const [child, parsed] = await Promise.allSettled([running, ready])
       if (parsed.status === 'rejected') throw parsed.reason
-      if (parsed.value.length !== units.length) writeJob(parsed.value.map((u) => u.prepared))
+      if (parsed.value.length !== units.length) {
+        const selected = new Set(parsed.value.map(unit => unit.moduleFile))
+        writeJob(units.filter(unit => selected.has(unit.moduleFile)))
+      }
       if (child.status === 'rejected') throw child.reason
       if (streamError) throw streamError
     }
@@ -477,95 +389,134 @@ function recordDomainFailure(domain: any, valid: CompilerPreparedUnit[], state: 
 }
 
 /**
- * One isolated analyzer per domain. The shared manifest is checkpointed synchronously.
- * @param request Scan options.
- * @param state Scan artifacts and atomic manifest checkpoint.
- * @param profileId Selected build profile identity.
- * @param domainId Selected link-domain identity.
- * @param prepared All selected compiler products.
- * @param originalRules Unresolved rule configuration.
- * @returns {Promise<void>} Completion of this domain's success or failure checkpoint.
+ * Consume a bound domain, streaming only readiness bytes while the parser works.
+ * @param request Engine scan options.
+ * @param state Per-domain results and shared progress counters.
+ * @param domain Manifest record for this link domain.
+ * @param input Domain descriptor from Parser.parseProject.
+ * @param rules Original rule configuration.
  */
 async function analyzeDomain(
+  request: CFamilyRequest, state: CFamilyRunState, domain: any, input: BuildDomain, rules: any
+): Promise<void> {
+  const { manifest, report } = state
+  const directory = path.join(report, 'domains', createHash('sha256').update(input.domainId).digest('hex'))
+  fs.mkdirSync(directory, { recursive: true })
+  const started = Date.now()
+  const metrics = manifest.backend
+  if (input.stream) metrics.pipelinedDomains++
+  metrics.peakWorkers = Math.max(metrics.peakWorkers, ++state.backend.active)
+  let workerReport: string
+  try {
+    workerReport = await executeDomainWorker(request, directory, rules, input, state.functionWorkers ?? 1)
+  } finally {
+    state.backend.active--
+    state.phaseTimings.workerWallMs += Date.now() - started
+  }
+  const ready = await input.ready
+  collectDomainResults(state, manifest.profileId, domain, ready, input.index, workerReport, !!request.callgraphOnly)
+  const rows = manifest.units.filter((row: any) => row.domainId === input.domainId)
+  const incomplete = rows.some((row: any) => row.status === 'preprocess_failed')
+  for (const row of rows) {
+    if (row.status === 'parsed') row.status = incomplete ? 'partial' : 'analyzed'
+  }
+  domain.status = rows.every((row: any) => row.status === 'analyzed') ? 'complete' : 'partial'
+}
+
+/**
+ * Parser events update the report and launch the isolated Engine workers. Keep
+ * graph-cache policy, report ordering and worker diagnostics outside the parser.
+ * @param request Project request.
+ * @param state Aggregated scan state.
+ * @param ruleConfigFile Absolute rule configuration filename.
+ * @param preProcess Preprocessing stage of the selected analyzer.
+ * @returns {Promise<CompilerPreparedUnit[]>} Dependency records for final input verification.
+ */
+async function collectBuild(
   request: CFamilyRequest,
   state: CFamilyRunState,
-  profileId: string,
-  domainId: string,
-  prepared: CompilerPreparedUnit[],
-  originalRules: any,
-  pool?: CompilerPool
-): Promise<void> {
-  const { report, manifest, save } = state
-  const selected = prepared.filter((u) => u.context.domainId === domainId)
-  const valid = selected.filter((u) => u.status === 'prepared')
-  const domain: any = { domainId, status: 'running', units: selected.map((u) => u.context.unitId) }
-  manifest.domains.push(domain)
-  try {
-    if (!valid.length) throw new Error('No prepared translation units in this domain')
-    for (const unit of valid) {
-      if (!unit.libraryBodies) retainLibraryBodies(unit, modeledAPIs(originalRules))
-    }
-    const index = buildSymbolIndex(valid, pool?.indexes)
-    for (const unit of valid) addTimingTotals(state.phaseTimings.precompileUnitTotals, unit.timings)
-    const entrypoints: RuleEntrypoint[] = []
-    const needsEntries = hasConfiguredEntrypoint(originalRules)
-    const pipeline = (request.backendWorkers ?? 1) > 1 && !!pool && valid.length > 1 &&
-      !!request.callgraphOnly && !needsEntries
-    let ready: ParsedUnitRecord[] = []
-    const convert = async (publish?: (index: number, ready: boolean) => void) => {
-      const started = Date.now()
-      ready = await parseDomainUnits(valid, index, state, request.astBackend,
-        needsEntries ? entrypoints : undefined, !!request.callgraphOnly, pool, publish)
-      state.phaseTimings.uastConversionMs += Date.now() - started
-      for (const unit of ready) addTimingTotals(state.phaseTimings.uastConversionUnitTotals, unit.timings)
-      if (!ready.length) throw new Error('No parsed translation units in this domain')
-      return ready
-    }
-    if (!pool) {
-      // Multiple domains may be active, but the in-process parser has no
-      // isolated worker state. Release this slot as soon as its files exist.
-      const conversion = state.backend.localParser.then(() => convert())
-      state.backend.localParser = conversion.then(() => undefined, () => undefined)
-      await conversion
-    } else if (!pipeline) {
-      await convert()
-    }
-    const directory = path.join(report, 'domains', createHash('sha256').update(domainId).digest('hex'))
-    fs.mkdirSync(directory, { recursive: true })
-    const workerStarted = Date.now()
-    const metrics = manifest.backend
-    if (pipeline) metrics.pipelinedDomains++
-    metrics.peakWorkers = Math.max(metrics.peakWorkers, ++state.backend.active)
-    let workerReport: string
-    try {
-      workerReport = await executeDomainWorker(request, directory, originalRules, index,
-        pipeline ? valid : ready.map((u) => u.prepared), entrypoints, state.functionWorkers ?? 1, pipeline ? convert : undefined)
-    } finally {
-      state.backend.active--
-      state.phaseTimings.workerWallMs += Date.now() - workerStarted
-    }
-    collectDomainResults(state, profileId, domain, ready, index, workerReport, !!request.callgraphOnly)
-    for (const unit of ready) {
-      const row = manifest.units.find((r: any) => r.unitId === unit.prepared.context.unitId)
-      if (row.status === 'parsed') row.status = selected.length === valid.length ? 'analyzed' : 'partial'
-    }
-    domain.status = selected.every(
-      (u) => manifest.units.find((r: any) => r.unitId === u.context.unitId).status === 'analyzed'
-    )
-      ? 'complete'
-      : 'partial'
-  } catch (error: any) {
-    recordDomainFailure(domain, valid, state, error)
-  } finally {
-    for (const unit of selected) {
-      delete unit.unboundUast
-      if (unit.unboundUastFile) {
-        fs.rmSync(unit.unboundUastFile, { force: true })
-        delete unit.unboundUastFile
+  ruleConfigFile: string,
+  preProcess: PreprocessBuild
+) {
+  const { manifest, report, save } = state
+  const rules = read(ruleConfigFile)
+  const collectEntries = hasConfiguredEntrypoint(rules)
+  if (request.cgAlgo === 'SUMMARY' && (request.entrypointMode === 'ONLY_CUSTOM' || collectEntries))
+    throw new Error('--cgAlgo SUMMARY does not support explicit entrypoints')
+  const domains = new Map<string, { domainId: string; status: string; units: string[] }>()
+  const outputs = new Map<string, CFamilyRunState>()
+  const buildHooks: BuildHooks = {
+    checkpoint: save,
+    async start({ profileId, contexts, entries, units }, native) {
+      manifest.profileId = profileId
+      manifest.inputs = {
+        compileCommands: sha(request.compileCommands),
+        buildProfile: sha(request.buildProfile),
+        ruleConfig: sha(ruleConfigFile),
       }
-    }
+      manifest.units = units
+      const selected = new Set(contexts.map(context => context.entryId))
+      manifest.unselected = entries.filter(entry => !selected.has(entry.entryId))
+        .map(entry => ({ entryId: entry.entryId, sourceFile: entry.sourceFile, reason: 'not selected in build profile' }))
+      manifest.uncoveredSources = findUncoveredSources(request.sourcePath, report, entries)
+      for (const { domainId, unitId } of contexts) {
+        if (!domains.has(domainId)) domains.set(domainId, { domainId, status: 'running', units: [] })
+        domains.get(domainId)!.units.push(unitId)
+      }
+      if (domains.size === 1 && request.leanGraph && request.callgraphOnly && !collectEntries)
+        state.functionWorkers = request.backendWorkers ?? 1
+      manifest.domains = [...domains.values()]
+      if (request.leanGraph) manifest.leanGraph = true
+      save()
+      if (!request.cacheDir) return
+      if (!request.callgraphOnly || request.astBackend !== 'clang' || !native || collectEntries)
+        throw new Error('--cacheDir requires Clang graph-only analysis with native extraction and no explicit entrypoints')
+      const cache = new GraphCache(request.cacheDir, report, manifest.sourcePath, contexts, manifest.inputs,
+        native.helper, manifest.nativeExtractor)
+      state.cache = cache
+      manifest.cache = cache.stats
+      await cache.validate(request.workers, native)
+      const cached = cache.restoreGraph(manifest)
+      if (!cached) return cache
+      state.graphs = cached
+      return 'cached'
+    },
+    async consume(input) {
+      const local = { ...state, graphs: [], results: [], entryPointCount: 0 }
+      outputs.set(input.domainId, local)
+      await analyzeDomain(request, local, domains.get(input.domainId)!, input, rules)
+    },
+    failed(domainId, valid, error) {
+      recordDomainFailure(domains.get(domainId)!, valid, state, error)
+    },
   }
-  save()
+  const options: BuildOptions = {
+    language: request.language ?? 'c-cpp',
+    compileCommands: request.compileCommands,
+    buildProfile: request.buildProfile,
+    reportDir: report,
+    workers: request.workers,
+    backendWorkers: request.backendWorkers,
+    astBackend: request.astBackend,
+    nativeExtractor: request.nativeExtractor,
+    nativeExtractorPath: request.nativeExtractorPath,
+    callgraphOnly: request.callgraphOnly,
+    leanGraph: request.leanGraph,
+    cgAlgo: request.cgAlgo,
+    models: modeledAPIs(rules),
+    collectEntries,
+    buildHooks,
+  }
+  const parsed = await preProcess(options)
+  Object.assign(state.phaseTimings, parsed.timings)
+  for (const id of domains.keys()) {
+    const output = outputs.get(id)
+    if (!output) continue
+    state.graphs.push(...output.graphs)
+    for (const finding of output.results) state.results.push(finding)
+    state.entryPointCount += output.entryPointCount
+  }
+  return parsed.prepared
 }
 
 /**
@@ -605,9 +556,13 @@ function finalizeManifest(
 /**
  * Run one build profile, preserving a terminal record for every selected TU.
  * @param request Build profile, compiler inputs, and report options.
+ * @param preProcess Analyzer-owned parser invocation.
  * @returns {Promise<object>} Terminal scan status and manifest path.
  */
-export async function runCfamily(request: CFamilyRequest): Promise<{ status: string; manifestPath: string }> {
+export async function withBuildReport(
+  request: CFamilyRequest,
+  preProcess: PreprocessBuild
+): Promise<{ status: string; manifestPath: string }> {
   if (request.functionSummaries && request.cgAlgo && request.cgAlgo !== 'SUMMARY')
     throw new Error(`--functionSummaries conflicts with --cgAlgo ${request.cgAlgo}`)
   const cgAlgo = request.cgAlgo ?? (request.functionSummaries ? 'SUMMARY' : 'DEFAULT')
@@ -659,8 +614,6 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     fs.writeFileSync(temporary, JSON.stringify(manifest, null, 2))
     fs.renameSync(temporary, manifestPath)
   }
-  let candidate: NativeExtractorSession | undefined
-  let pool: CompilerPool | undefined
   const runStarted = Date.now()
   const state: CFamilyRunState = {
     report,
@@ -669,7 +622,7 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     results: [],
     graphs: [],
     entryPointCount: 0,
-    backend: { active: 0, localParser: Promise.resolve() },
+    backend: { active: 0 },
     phaseTimings: {
       domainWallMs: 0,
       preprocessMs: 0,
@@ -697,125 +650,10 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     }
     if (backendWorkers > 1 && !request.callgraphOnly)
       throw new Error('--backendWorkers > 1 requires --callgraphOnly')
-    const entries = await readCompilationDatabase(path.resolve(request.compileCommands))
-    const profile = read(path.resolve(request.buildProfile))
-    const contexts = selectBuildContexts(entries, profile)
-    if (language !== 'c-cpp' && contexts.some((context) => context.language !== language))
-      throw new Error(`Build profile does not match --language ${language}. Use --language c-cpp for mixed projects.`)
     const ruleConfigFile = path.resolve(
       request.ruleConfigFile || path.join(__dirname, '../../resource/example-rule-config/rule_config_c_family.json')
     )
-    const originalRules = read(ruleConfigFile)
-    if (cgAlgo === 'SUMMARY') {
-      if (contexts.some(context => context.language !== 'c'))
-        throw new Error('--cgAlgo SUMMARY requires a build profile selecting only C translation units')
-      if (request.entrypointMode === 'ONLY_CUSTOM' || hasConfiguredEntrypoint(originalRules))
-        throw new Error('--cgAlgo SUMMARY does not support explicit entrypoints')
-    }
-    manifest.profileId = profile.profileId
-    manifest.inputs = {
-      compileCommands: sha(request.compileCommands),
-      buildProfile: sha(request.buildProfile),
-      ruleConfig: sha(ruleConfigFile),
-    }
-    manifest.units = contexts.map((context) => ({
-      unitId: context.unitId,
-      domainId: context.domainId,
-      sourceFile: context.sourceFile,
-      language: context.language,
-      status: 'pending',
-      diagnostics: [],
-    }))
-    manifest.unselected = entries
-      .filter((e) => !contexts.some((c) => c.entryId === e.entryId))
-      .map((e) => ({ entryId: e.entryId, sourceFile: e.sourceFile, reason: 'not selected in build profile' }))
-    manifest.uncoveredSources = findUncoveredSources(request.sourcePath, report, entries)
-    save()
-    const products = path.join(report, 'units')
-    fs.mkdirSync(products)
-    const preprocessStarted = Date.now()
-    const dependencyCache = new DependencyDigestCache()
-    const versions = new CompilerVersionCache()
-    const mode = manifest.nativeExtractor
-    const models = modeledAPIs(originalRules)
-    const graphModels = request.callgraphOnly && manifest.astBackend === 'clang' ? models : undefined
-    candidate = compilerSession(
-      mode === 'off' ? mode : request.nativeExtractor,
-      request.nativeExtractorPath,
-      [...models],
-      !!graphModels,
-      request.leanGraph
-    )
-    const native = candidate
-    if (request.leanGraph) {
-      if (!graphModels || !native)
-        throw new Error('--leanGraph requires --callgraphOnly with Clang and native extraction')
-      manifest.leanGraph = true
-    }
-    if (request.cacheDir) {
-      if (!graphModels || !native || hasConfiguredEntrypoint(originalRules))
-        throw new Error('--cacheDir requires Clang graph-only analysis with native extraction and no explicit entrypoints')
-      const cache = new GraphCache(request.cacheDir, report, manifest.sourcePath, contexts, manifest.inputs,
-        native.helper, mode)
-      state.cache = cache
-      manifest.cache = cache.stats
-      await cache.validate(request.workers, native)
-      const cached = cache.restoreGraph(manifest)
-      if (cached) {
-        state.graphs = cached
-        finalizeManifest([], { compileCommands: request.compileCommands, buildProfile: request.buildProfile, ruleConfig: ruleConfigFile }, state)
-        return { status: manifest.status, manifestPath }
-      }
-    }
-    if (graphModels)
-      pool = CompilerPool.create(native, request.workers, contexts.length, !!state.cache, cgAlgo === 'SUMMARY')
-    const prepare = async (context: (typeof contexts)[number]) => {
-      const restored = pool && state.cache?.restoreUnit(context, products, pool)
-      const unit = restored ?? (pool
-        ? await pool.prepare(context, products)
-        : await preprocessUnit(
-            context,
-            products,
-            undefined,
-            dependencyCache,
-        graphModels ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, graphModels) : undefined, versions,
-            native,
-            native ? (preparedUnit, raw, root) => prepareGraphUast(preparedUnit, raw, root, models) : undefined
-          ))
-      if (!restored) state.cache?.stage(unit, pool?.indexes.get(context.unitId))
-      const row = manifest.units.find((r: any) => r.unitId === context.unitId)
-      row.status = unit.status === 'prepared' ? 'prepared' : 'preprocess_failed'
-      row.diagnostics = unit.diagnostics
-      row.artifactHash = unit.artifactHash
-      row.frontend = unit.frontend
-      save(unit.status === 'prepared')
-      return unit
-    }
-    const prepared = await parallelMap(contexts, request.workers, prepare)
-    const redo = state.cache?.invalidateBindings()
-    if (redo?.length) {
-      const replacements = await parallelMap(redo, request.workers, prepare)
-      for (const unit of replacements) prepared[contexts.findIndex(c => c.unitId === unit.context.unitId)] = unit
-    }
-    save()
-    state.phaseTimings.preprocessMs = Date.now() - preprocessStarted
-    const domainIds = [...new Set(contexts.map((c) => c.domainId))]
-    if (domainIds.length === 1 && request.leanGraph && request.callgraphOnly && !hasConfiguredEntrypoint(originalRules))
-      state.functionWorkers = backendWorkers
-    const domainsStarted = Date.now()
-    // Each job owns its output arrays. Completion order must never change the
-    // domain order in callgraph.json or the aggregate report.
-    const outputs = await parallelMap(domainIds, backendWorkers, async (domainId) => {
-      const local = { ...state, graphs: [], results: [], entryPointCount: 0 }
-      await analyzeDomain(request, local, profile.profileId, domainId, prepared, originalRules, pool)
-      return local
-    })
-    for (const output of outputs) {
-      state.graphs.push(...output.graphs)
-      for (const result of output.results) state.results.push(result)
-      state.entryPointCount += output.entryPointCount
-    }
-    state.phaseTimings.domainWallMs = Date.now() - domainsStarted
+    const prepared = await collectBuild(request, state, ruleConfigFile, preProcess)
     finalizeManifest(
       prepared,
       { compileCommands: request.compileCommands, buildProfile: request.buildProfile, ruleConfig: ruleConfigFile },
@@ -825,11 +663,12 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
   } catch (error: any) {
     manifest.status = 'failed'
     manifest.diagnostics.push({ code: 'configuration_failed', message: String(error.message) })
+    for (const domain of manifest.domains) {
+      if (domain.status === 'running') domain.status = 'failed'
+    }
     for (const unit of manifest.units)
       if (['pending', 'prepared', 'parsed'].includes(unit.status)) unit.status = 'analysis_failed'
   } finally {
-    await pool?.close()
-    await candidate?.close()
     const { results, graphs, entryPointCount } = state
     state.phaseTimings.totalMs = Date.now() - runStarted
     manifest.finished = new Date().toISOString()
@@ -877,22 +716,4 @@ export async function runCfamily(request: CFamilyRequest): Promise<{ status: str
     fs.unlinkSync(lock)
   }
   return { status: manifest.status, manifestPath }
-}
-
-/** One coordinator per project. Workers own the actual Engine and checker lifecycle. */
-export class CFamilyProjectAnalyzer {
-  /**
-   * Capture the build request without starting workers.
-   * @param request Validated compilation and Engine options.
-   */
-  constructor(private readonly request: CFamilyRequest) {}
-
-  /**
-   * Run all selected link domains.
-   * @param directory Source root, defaulting to the configured path.
-   * @returns {Promise<object>} Scan status and path of the project manifest.
-   */
-  analyzeProject(directory = this.request.sourcePath) {
-    return runCfamily({ ...this.request, sourcePath: directory })
-  }
 }

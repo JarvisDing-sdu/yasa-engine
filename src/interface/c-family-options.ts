@@ -1,7 +1,14 @@
 import * as fs from 'node:fs'
 import type { Command, OptionValues } from 'commander'
-import { compilerWorkers } from './c-family-compiler'
-import { backendWorkerCount, CFamilyProjectAnalyzer, type CFamilyRequest } from './c-family-runner'
+import type * as Compiler from '../engine/parser/c-family/compiler'
+import type * as Runner from './c-family-runner'
+import type { ProjectRegistration } from './analyzer-registry'
+
+type CFamilyRequest = Runner.CFamilyRequest
+
+const analyzerName = 'CFamilyAnalyzer'
+const projectAliases = ['CFamilyProjectAnalyzer']
+const supportedAnalyzers = [analyzerName, ...projectAliases]
 
 /**
  * Add build-specific options to the Engine command. Each domain worker receives
@@ -74,9 +81,11 @@ function graphOptions(options: OptionValues): Partial<CFamilyRequest> {
  * Resolve a build request without touching the report directory or Engine globals.
  * @param directory Default project path supplied by the SDK.
  * @param options Parsed Engine options, before modifying global Engine state.
- * @returns {CFamilyProjectAnalyzer} A build coordinator for the selected project.
+ * @returns {CFamilyRequest} Validated constructor options for the selected project.
  */
-export function initCfamilyProject(directory: string | null, options: OptionValues): CFamilyProjectAnalyzer {
+function projectOptions(directory: string | null, options: OptionValues): CFamilyRequest {
+  const { compilerWorkers }: typeof Compiler = require('../engine/parser/c-family/compiler')
+  const { backendWorkerCount }: typeof Runner = require('./c-family-runner')
   if (!['c', 'cpp', 'c-cpp'].includes(options.language))
     throw new Error('Build inputs require --language c, cpp or c-cpp')
   const sourcePath = options.sourcePath || directory
@@ -85,13 +94,13 @@ export function initCfamilyProject(directory: string | null, options: OptionValu
   if (!options.compileCommands || !options.buildProfile)
     throw new Error('Expected --compileCommands <file> and --buildProfile <file>')
   if (!options.report) throw new Error('Missing required --report <directory>')
-  if (options.analyzer && options.analyzer !== 'CFamilyAnalyzer')
+  if (options.analyzer && !supportedAnalyzers.includes(options.analyzer))
     throw new Error('C/C++ build profiles require --analyzer CFamilyAnalyzer')
   const astBackend = options.astBackend ?? 'clang'
   if (!['tree-sitter', 'clang'].includes(astBackend)) throw new Error('Unknown --astBackend')
   if (options.entrypointMode && !['BOTH', 'SELF_COLLECT', 'ONLY_CUSTOM'].includes(options.entrypointMode))
     throw new Error('Unknown --entrypointMode')
-  return new CFamilyProjectAnalyzer({
+  return {
     language: options.language,
     sourcePath,
     compileCommands: options.compileCommands,
@@ -111,5 +120,48 @@ export function initCfamilyProject(directory: string | null, options: OptionValu
     entrypointMode: options.entrypointMode,
     enablePerformanceLogging: options.enablePerformanceLogging,
     ...graphOptions(options),
-  })
+  }
+}
+
+/** Select only build requests. Workers have bound units and no compilation flags. */
+export const cFamilyProject: ProjectRegistration = {
+  name: analyzerName,
+  language: 'cpp',
+  projectAliases,
+  load: () => require('../engine/analyzer/c-family/c-family-analyzer'),
+  match(language, args) {
+    // Claim incomplete requests as well. They must fail before ordinary report cleanup.
+    const build = language === 'c-cpp' || args.some((arg) => /^--(compileCommands|buildProfile)(=|$)/.test(arg))
+    const dump = args.includes('--dumpAST') || args.includes('--dumpAllAST')
+    if (dump && (build || args.some((arg) => /^--cCompileCommands(=|$)/.test(arg)))) return 'export'
+    return build ? 'project' : undefined
+  },
+  validateStandalone(language, args) {
+    if (language !== 'c' && language !== 'cpp') return
+    const graph = args.some((arg, index) => {
+      if (['--dumpCG', '--dumpAllCG', '--callgraphOnly'].includes(arg)) return true
+      let ids: string | undefined
+      if (arg === '--checkerIds') ids = args[index + 1]
+      else if (typeof arg === 'string' && arg.startsWith('--checkerIds=')) ids = arg.slice('--checkerIds='.length)
+      return typeof ids === 'string' && ids.split(',').includes('callgraph')
+    })
+    if (graph)
+      return 'Use --language c-cpp --compileCommands <file> --buildProfile <file> --callgraphOnly --dumpAllCG for C/C++ project call graphs.'
+  },
+  configure: addCfamilyOptions,
+  options(directory, options) {
+    const request = projectOptions(directory, options)
+    const { withBuildReport }: typeof Runner = require('./c-family-runner')
+    return {
+      ...request,
+      projectExecution(root: string, preProcess: Parameters<typeof withBuildReport>[1]) {
+        return withBuildReport({ ...request, sourcePath: root }, preProcess)
+      },
+    }
+  },
+  exportAst: (options) => require('./compiler-dump').exportCompilerAst(options),
+  publish(result, print) {
+    process.exitCode = result.status === 'complete' ? 0 : 2
+    print(JSON.stringify(result))
+  },
 }

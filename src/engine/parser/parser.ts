@@ -697,7 +697,16 @@ class BaseParser {
       unit: 'translation-unit',
       supportsIncremental: false,
       filePatterns: [],
-      parseProject: async (_rootDir, options, sourceCodeCache) => {
+      parseProject: async (rootDir, options, sourceCodeCache) => {
+        if (options.cFamilyExport) {
+          const { exportCompilerAst } = require('./c-family/compiler-export')
+          return exportCompilerAst({ ...options, sourcePath: rootDir })
+        }
+        if (options.cFamilyUnits === undefined && (options.compileCommands || options.buildProfile)) {
+          const { parseBuildProject } = require('./c-family/build-project')
+          return parseBuildProject(rootDir, options, sourceCodeCache)
+        }
+        // A domain worker receives already-bound descriptors. Never recompile them.
         const { parseTranslationProject } = require('./c-family/translation-project')
         return parseTranslationProject(options, sourceCodeCache)
       },
@@ -823,13 +832,17 @@ class BaseParser {
     sourceCodeCache?: Map<string, string[]>
   ): Promise<any> {
     const language = options.language!
-    const config = this.registry.get(language)!
+    const compilerProject =
+      options.cFamilyExport ||
+      ((language === 'c' || language === 'cpp') &&
+        (options.cFamilyUnits !== undefined || options.compileCommands || options.buildProfile))
+    const config = this.registry.get(compilerProject ? 'c-cpp' : language)!
 
     let result: any
 
     switch (config.unit) {
       case 'translation-unit':
-        // Already bound by the compiler. Streaming avoids a second annotation pass and preserves node IDs.
+        // Compiler projects manage their own annotation and ordered module delivery.
         return config.parseProject!(rootDir, options, sourceCodeCache)
       case 'file': {
         if (config.parseAsFiles === false) {

@@ -577,7 +577,7 @@ async function prepareOnce(
   return result
 }
 
-type PrepareUast = (unit: CompilerPreparedUnit, raw: string, root: { inner?: Iterable<AstNode> }) => Promise<void>
+export type PrepareUast = (unit: CompilerPreparedUnit, raw: string, root: { inner?: Iterable<AstNode> }) => Promise<void>
 
 /** Retry the original CLI from its source and clean unit directory; failed products cannot enter symbol binding. */
 export async function preprocessUnit(

@@ -785,14 +785,11 @@ class CAnalyzer extends Analyzer {
    * @param options - 分析选项
    */
   constructor(options: any) {
-    const checkerManager = new CheckerManager(
-      options,
-      options.checkerIds,
-      options.checkerPackIds,
-      options.printers,
-      BasicRuleHandler
-    )
-    super(checkerManager, options)
+    const projectExecution = typeof options.projectExecution === 'function' ? options.projectExecution : undefined
+    const checkerManager = projectExecution
+      ? undefined
+      : new CheckerManager(options, options.checkerIds, options.checkerPackIds, options.printers, BasicRuleHandler)
+    super(checkerManager, options, projectExecution)
     this.enableNestedSourceLineIsolation = true
     this.options = options
     this.mainEntryPoints = []
