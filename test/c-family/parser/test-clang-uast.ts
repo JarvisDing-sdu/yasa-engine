@@ -1910,6 +1910,21 @@ describe('experimental Clang AST to UAST', function () {
     }
   })
 
+  it('schedules cleanup for const pointers and known enum fields without guessing opaque layouts', () => {
+    const code = `
+      enum class Mode { Run };
+      struct Counter { int *const p; const Mode m; ~Counter() { ++*p; } };
+      struct Nested { Counter item; ~Nested() { } };
+      void run(int* p) { Counter a{p,Mode::Run}; Nested b{{p,Mode::Run}}; }`
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('enum-cleanup-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const body = walk(tree, 'FunctionDefinition').find(f => f.id?.name === 'run').body
+      const cleanup = walk(body, 'CallExpression').filter(call => call._meta.clangAutomaticDestructor)
+      assert.deepStrictEqual(cleanup.map(c => c.callee.object.name), ['a'])
+      assert.strictEqual(cleanup[0].callee._meta.clangDestructorOwner, 'Counter')
+    }
+  })
+
   it('distinguishes a hidden exception copy input from ordinary initializers and catch references', () => {
     const tree = dumpCpp('catch-copy', `
       struct Copy {
@@ -3412,6 +3427,30 @@ describe('experimental Clang AST to UAST', function () {
     assert.strictEqual(ast._meta.clangBackend.unsupported.cpp_baseclass_semantics, undefined)
   })
 
+  it('matches top-level const on by-value overrides while preserving pointee and method qualifiers', () => {
+    const code = `
+      enum class Label { Run };
+      struct Base {
+        bool enabled;
+        explicit Base(bool b): enabled(b) {}
+        virtual void tick(const Label) {}
+        virtual void tick(const Label*) {}
+        virtual void read() const {}
+      };
+      struct Step : Base { Step():Base(false){} void tick(Label) override {} };
+      struct Pointer : Base { Pointer():Base(false){} void tick(Label*) {} };
+      struct Method : Base { Method():Base(false){} void read() {} };`
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('override-by-value-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const cls = (name: string) => walk(tree, 'ClassDefinition').find(c => c.id?.name === name)
+      assert.strictEqual(cls('Step')._meta.clangInheritance, 'single_nonvirtual')
+      const constructors = walk(cls('Step'), 'MemberAccess').filter(m => m._meta.clangBaseConstructor)
+      assert.deepStrictEqual(constructors.map(m => m._meta.clangBaseConstructor), ['Base'])
+      for (const name of ['Pointer', 'Method'])
+        assert.strictEqual(cls(name)._meta.clangInheritanceGap, 'hidden_member')
+    }
+  })
+
   it('distinguishes virtual overrides from name hiding and preserves unresolved constructor diagnostics', () => {
     const source = path.join(directory, 'override-and-construct.cpp')
     fs.writeFileSync(source, `struct Base {virtual int f(int) const=0;};
@@ -3565,6 +3604,43 @@ describe('experimental Clang AST to UAST', function () {
       const [call] = walk(fn('use').body, 'CallExpression')
       assert.strictEqual(call.arguments[0]._meta.clangTrivialCopy, 'copy')
       assert.strictEqual(walk(fn('forward_value').body, 'NewExpression')[0]._meta.clangTrivialCopy, 'move')
+    }
+  })
+
+  it('keeps the integer promotion of a C++ boolean separate from its truth conversion', () => {
+    const code = `int result(int x, bool y) { int a = !x, b = y, c = x; return a+b+c; }`
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('bool-value-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const body = walk(tree, 'FunctionDefinition').find(f => f.id?.name === 'result').body
+      const variables = walk(body, 'VariableDeclaration')
+      assert.deepStrictEqual(variables.filter(v => v.init?._meta.clangBooleanToInteger).map(v => v.id.name), ['a', 'b'])
+      assert.strictEqual(variables[0].init.expression.argument._meta.clangIntegralToBoolean, true)
+      assert.strictEqual(variables[0].init.expression.operator, '!')
+      assert.strictEqual(variables[1].init.expression.name, 'y')
+      assert.strictEqual(variables[2].init.name, 'x')
+    }
+  })
+
+  it('proves reference origins on concrete function template instances only', () => {
+    const code = `
+      template<class T> T& element(T& v) { return v; }
+      template<class T> T copy(T& v) { return v; }
+      template<class T> T& other(T&) { static T unrelated{}; return unrelated; }
+      void use(int& n) {
+        int& ref = element(n);
+        int value = copy(n);
+        int& independent = other(n);
+      }`
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('template-origin-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const defs = walk(tree, 'FunctionDefinition')
+      const concrete = defs.find(f => f.id?.name === 'element' && f.parameters[0]._meta.clangWritableReference)
+      assert.ok(concrete)
+      assert.deepStrictEqual(defs.filter(f => f._meta.clangReferenceResult).map(f => f._meta.clang.id),
+        [concrete._meta.clang.id])
+      const calls = walk(defs.find(f => f.id?.name === 'use').body, 'CallExpression')
+      assert.deepStrictEqual(calls.map(n => n._meta.clangReferenceResult), ['parameter', undefined, undefined])
+      assert.strictEqual(calls[0].callee._meta.clangDeclarationId, concrete._meta.clang.id)
     }
   })
 
@@ -4634,6 +4710,95 @@ describe('experimental Clang AST to UAST', function () {
     for (const i of [1,3]) assert.strictEqual(writes[i].right.value, null)
     assert.strictEqual(walk(tree,'CallExpression').filter(n => n.callee.name === 'read_local').length,1)
     assert.strictEqual(tree._meta.clangBackend.unsupported.CXXDefaultInitExpr,undefined)
+  })
+
+  it('bounds count parameters only for unmodified, unaliased declarations and a single step', () => {
+    const code = `
+      void forward(int n, int *x){ for(int i=0;i<n;++i) x[i]++; }
+      void down(unsigned n, int *x){ while(n--) *x++=7; }
+      void cast(int n,int *x){ typedef unsigned char U; int b=*((const U*) (const unsigned char*)x); }
+      void alias(int n){ int *p=&n; while(n--) *p=4; }
+      void bind(int n){ for(int i=0;i<n;i++) { n--; } }
+      void mutate(int n){ for(int i=0;i<n;i++) { ++i; } }
+      void increment(int n){ for(int i=0;i<n;i+=2){} }
+      void escape(int n){ while(n--){if(n==2) break;} }
+      void prefix(int n){ while(--n){} }
+      void observe(volatile int n){ while(n--){} }
+      void early(int n){ if(n>1) n=1; while(n--){} }
+    `
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('parameter-guard-' + mode, code, 'c', 'c11', [], true, mode)
+      const loops = [...walk(tree, 'ForStatement'), ...walk(tree, 'WhileStatement')]
+      assert.strictEqual(loops.length, 10)
+      const matched = loops.filter(n => n._meta.clangParameterLoop)
+      assert.deepStrictEqual(matched.map(n => n._meta.clangParameterLoop.down), [false, true])
+      assert.strictEqual(matched[0]._meta.clangParameterLoop.id, matched[0].test.right._meta.clangDeclarationId)
+      const binding = matched[0].test.left._meta.clangDeclarationId
+      assert.ok(binding)
+      assert.strictEqual(matched[0].init.expressions[0].id._meta.clangDeclarationId, binding)
+      assert.strictEqual(matched[0].update.argument._meta.clangDeclarationId, binding)
+      assert.deepStrictEqual(Object.keys(matched[0]._meta.clangParameterLoop).sort(), ['down', 'id'])
+      assert.strictEqual(matched[1]._meta.clangParameterLoop.id, matched[1].test.argument._meta.clangDeclarationId)
+      assert.ok(matched[1]._meta.clangParameterLoop.bits >= 16)
+      const pointers = walk(tree, 'CastExpression').filter(n => n._meta.clang?.kind === 'CStyleCastExpr')
+      assert.strictEqual(pointers.length, 2)
+      assert.deepStrictEqual(pointers.filter(n => n._meta.clangNoOpPointer).map(n => n._meta.clang.type), ['const U *'])
+    }
+  })
+
+  it('keeps returned receiver fields distinct from values, foreign references and narrowing index conversions', () => {
+    const code = `
+      struct Pair{
+        int first,second;
+        int &operator[](int i){ switch(i){case 3:return second; default:return first;} }
+        int &choose(int i){if(i==3) return second; return first;}
+        int &changing(int i){ ++first; if(i==3) return second; return first; }
+        int &action(int i){ if(copy(i)) return second; return first; }
+        int copy(int i){ if(i) return first; return second; }
+        int &other(int &x){ if(x) return first; return x; }
+      };
+      int read(Pair &p,int &x,double k){
+        p[3]=x; p.choose(3)=x; p.other(x)=7; p.changing(x)=8; p.action(x)=9;
+        return p.copy(x)+p[k];
+      }
+    `
+    for (const mode of ['auto', 'off'] as const) {
+      const tree = dumpLanguage('return-storage-' + mode, code, 'cpp', 'c++17', [], true, mode)
+      const selected = walk(tree, 'FunctionDefinition').filter(n => n._meta.clangReceiverReference)
+      assert.deepStrictEqual(selected.map(n => n.id.name).sort(), ['choose', 'operator[]'])
+      const calls = walk(tree, 'CallExpression').filter(n => n._meta.clangLvalueCall)
+      assert.deepStrictEqual(calls.map(n => n.callee.property.name).sort(), ['choose', 'operator[]'])
+      const writes = walk(tree, 'AssignmentExpression').map(w => w.left._meta.clangReferenceResult)
+      assert.deepStrictEqual(writes, ['field', 'field', undefined, undefined, undefined])
+      assert.strictEqual(tree._meta.clangBackend.unsupported.assignment_location_semantics, 3)
+    }
+  })
+
+  it('keeps nested angle includes from a user search root under a warning-only pragma', () => {
+    const user = path.join(directory, 'project-api')
+    const pkg = path.join(user, 'pkg')
+    const sdk = path.join(directory, 'outside-api')
+    fs.mkdirSync(pkg, { recursive: true })
+    fs.mkdirSync(sdk, { recursive: true })
+    fs.writeFileSync(path.join(pkg, 'wrapper.h'),
+      '#pragma GCC system_header\n#include <pkg/middle.h>\n#include <foreign.h>\n')
+    fs.writeFileSync(path.join(pkg, 'middle.h'), '#include "leaf.inl"\n')
+    fs.writeFileSync(path.join(pkg, 'leaf.inl'), 'static inline int local_fn(int x){return x+4;}\n')
+    fs.writeFileSync(path.join(sdk, 'foreign.h'), 'static inline int foreign_fn(int x){return x+5;}\n')
+    const code = '#include <pkg/wrapper.h>\nint entry(int x){ return local_fn(x); }'
+    for (const lang of ['c', 'cpp'] as const) {
+      const flags = lang === 'c' ? ['-I' + user] : ['-I', path.relative(directory, user)]
+      for (const mode of ['auto','off'] as const) {
+        const tree = dumpLanguage('angle-include-' + mode, code, lang, lang === 'cpp' ? 'c++17' : 'c11',
+          [...flags, '-isystem', sdk, '-I' + sdk], true, mode)
+        const defs = walk(tree, 'FunctionDefinition').filter(n => n.body)
+        assert.deepEqual(defs.map(n => n.id.name).sort(), ['entry', 'local_fn'])
+        const fn = defs.find(n => n.id.name === 'local_fn')
+        assert.strictEqual(fn._meta.originalLocation.physicalFile, path.join(pkg, 'leaf.inl'))
+        const call = walk(tree, 'CallExpression').find(n => n.callee?.name === 'local_fn')
+        assert.strictEqual(call.callee._meta.clangDeclarationId, fn._meta.clang.id)
+      }
+    }
   })
 
   it('preserves a quoted project header nested under a warning-only pragma in C and C++', () => {

@@ -13,10 +13,13 @@ const { EntityValue } = require('./value/entity-value')
 
 // Only the C full-graph interpreter opts into callable-only lexical variable joins.
 const localCallbackTrees = new WeakSet<object>()
+// Only C-family expression arms opt into exact sibling stores. Other joins
+// retain the normal overwritten-value history and callback semantics.
+const splitScalars = new WeakSet<object>()
 const callbackEntryValue = new WeakMap<object, any>()
 const continuingCallbackBranches = new WeakMap<object, boolean>()
 
-interface CallbackJoin {
+interface BranchJoin {
   prefix: string
   arms: string[]
   fallthrough: boolean
@@ -51,8 +54,10 @@ function snapshotCallback(value: any, state: any): any {
  * @param br_index
  * @param scope
  */
-function writeValueBVT(fields: any, index: any, value: any, br: any, br_index: any, scope: any, cCallbackBranch = false): void {
+function writeValueBVT(fields: any, index: any, value: any, br: any, br_index: any, scope: any,
+                       cCallbackBranch = false, expressionArm = false): void {
   const trackCallback = cCallbackBranch && scope.vtype === 'scope' && !!scope.parent && !scope.isCModule && isCallback(value)
+  const split = expressionArm && !trackCallback && value?.vtype === 'primitive' && /^[LR]+$/.test(br)
   /**
    *
    * @param tree
@@ -67,6 +72,10 @@ function writeValueBVT(fields: any, index: any, value: any, br: any, br_index: a
       tree = new BVTValue('', `<BVT_create>`, {})
       if (trackCallback) callbackEntryValue.set(tree, oldTree)
       tree.raw_value = oldTree
+      if (split && oldTree?.vtype === 'primitive' && splitScalars.has(parentBvt)) {
+        tree.setChild(br[i] === 'L' ? 'R' : 'L', oldTree)
+        splitScalars.add(tree)
+      }
       // 保留原始值的类型信息
       if (oldTree?.rtype) tree.rtype = oldTree.rtype
       parentBvt.setChild(pname, tree)
@@ -77,7 +86,7 @@ function writeValueBVT(fields: any, index: any, value: any, br: any, br_index: a
     } else {
       const c = br[br.length - 1]
       const oldVal = tree.getChild(c)
-      if (oldVal) {
+      if (oldVal && !splitScalars.has(tree)) {
         tree.setChild(`${c}_`, oldVal)
       }
       tree.setChild(c, value)
@@ -92,7 +101,8 @@ function writeValueBVT(fields: any, index: any, value: any, br: any, br_index: a
       old_value = new BVTValue(scope.qid, `<BVT_${index}>`, {})
       old_value.raw_value = oldValue  // 直接设置 raw_value，不通过 setter
     } else if (old_value.vtype !== 'BVT') {
-      old_value = createBVT(scope.qid, br, old_value, value.ast?.node, index, trackCallback)
+      old_value = createBVT(scope.qid, br, old_value, value.ast?.node, index, trackCallback,
+        split && old_value.vtype === 'primitive')
     }
     if (trackCallback) localCallbackTrees.add(old_value)
     fields[index] = old_value
@@ -117,14 +127,15 @@ function writeValueBVT(fields: any, index: any, value: any, br: any, br_index: a
  * @param old_value
  * @param node
  */
-function createBVT(qidPrefix: string, br: any, old_value: any, node: any, fieldIndex?: string, trackCallback = false): any {
+function createBVT(qidPrefix: string, br: any, old_value: any, node: any, fieldIndex?: string,
+                   trackCallback = false, split = false): any {
   if (!br || br.length === 0) {
     return old_value
   }
 
   const currentChar = br[0]
 
-  const nestedBVT = createBVT(qidPrefix, br.slice(1), old_value, node, undefined, trackCallback)
+  const nestedBVT = createBVT(qidPrefix, br.slice(1), old_value, node, undefined, trackCallback, split)
   let sig = '<NodeLocUnknown>'
   if (node?.loc?.sourcefile && typeof node?.loc?.sourcefile === 'string') {
     sig = `${node.loc?.sourcefile.substring((node.loc?.sourcefile.lastIndexOf('/') || 0) + 1, node.loc?.sourcefile.lastIndexOf('.'))}_${node.loc?.start?.line}_${node.loc?.start?.column}_${node.loc?.end?.line}_${node.loc?.end?.column}`
@@ -134,6 +145,11 @@ function createBVT(qidPrefix: string, br: any, old_value: any, node: any, fieldI
   const bvt = new BVTValue(qidPrefix, `<BVT_${sig}${indexPart}_${br}>`, { [currentChar]: nestedBVT })
   // 保留原始值的类型信息，供分支读取时传播
   if (trackCallback) callbackEntryValue.set(bvt, old_value)
+  // A nested first write (e.g. LR) leaves both LL and R at their entry value.
+  if (split) {
+    bvt.setChild(currentChar === 'L' ? 'R' : 'L', old_value)
+    splitScalars.add(bvt)
+  }
   if (old_value?.rtype) bvt.rtype = old_value.rtype
   return bvt
 }
@@ -300,7 +316,7 @@ function unionValue(v1: any, v2: any): any {
  * L_/R_ store overwritten values. For an untaken single arm the entry value survives.
  * Mixed scalar/callback values continue to use the general value join.
  */
-function mergeLocalCallback(root: any, join: CallbackJoin): any {
+function mergeAtPrefix(root: any, join: BranchJoin, scalar = false): any {
   let branch = root
   let owner: any
   for (const arm of join.prefix) {
@@ -312,7 +328,9 @@ function mergeLocalCallback(root: any, join: CallbackJoin): any {
   const incoming = callbackEntryValue.get(branch)
   const values = join.arms.map(arm => branch.getChild(arm) ?? incoming)
   if (join.fallthrough) values.push(incoming)
-  if (!values.length || !values.every(isCallback)) return undefined
+  if (scalar) {
+    if (!splitScalars.has(branch) || values.some(v => !v)) return undefined
+  } else if (!values.length || !values.every(isCallback)) return undefined
   const result = values.reduce(unionValue)
   if (!owner) return result
   owner.setChild(join.prefix.slice(-1), result)
@@ -329,14 +347,18 @@ function mergeLocalCallback(root: any, join: CallbackJoin): any {
  * @param visited
  * @returns {*}
  */
-function mergeLeafValues(scope: any, brs: any, br_index: any, parent: any, visited: Set<any>, callbackJoin?: CallbackJoin): any {
+function mergeLeafValues(scope: any, brs: any, br_index: any, parent: any, visited: Set<any>, callbackJoin?: BranchJoin): any {
   if (typeof scope !== 'object' || scope === null) return scope
   if (scope.type) return scope // expressions
 
   visited.add(scope)
   if (scope.vtype === 'BVT') {
     if (callbackJoin && localCallbackTrees.has(scope)) {
-      const joined = mergeLocalCallback(scope, callbackJoin)
+      const joined = mergeAtPrefix(scope, callbackJoin)
+      if (joined) return joined
+    }
+    if (splitScalars.has(scope)) {
+      const joined = mergeAtPrefix(scope, { prefix: brs.slice(0, br_index), arms: ['L', 'R'], fallthrough: false }, true)
       if (joined) return joined
     }
     const c = brs[br_index]

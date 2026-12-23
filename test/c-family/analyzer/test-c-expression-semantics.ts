@@ -7,6 +7,8 @@ import { after, before, describe, it } from 'mocha'
 import { countedLoopTest, exactIterations, fitsLoopBudget, foldConstant, maxExactIterations, maxTailSteps, proveTailSteps } from '../../../src/engine/analyzer/c-family/c/c-const-eval'
 import CFamilyAnalyzer = require('../../../src/engine/analyzer/c-family/c-family-analyzer')
 import { joinTargets } from '../../../src/engine/analyzer/c-family/c/storage-location'
+import { CTypeIndex } from '../../../src/engine/analyzer/c-family/c/c-types'
+import { impliedArm, indexCondition, type IndexCondition } from '../../../src/engine/analyzer/c-family/c/integer-choice'
 import { byteCount, elementSteps, integerCastOperand } from '../../../src/engine/analyzer/c-family/c/element-offset'
 const Analyzer = require('../../../src/engine/analyzer/common/analyzer')
 
@@ -246,6 +248,128 @@ describe('C expression and storage semantics', function () {
     assert.deepEqual(calls, [n, chosen])
   })
 
+  it('chooses a comparison only when all possible local integers agree', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    analyzer.flow = {}
+    const id = (name: string) => ({
+      type: 'Identifier', name, _meta: { clang: { kind: 'DeclRefExpr', type: 'int' }, clangDeclarationId: name },
+    })
+    const primitive = (value: number) => ({ type: 'Literal', vtype: 'primitive', value })
+    const choices = (...values: number[]) => ({ vtype: 'union', value: values.map(primitive) })
+    const choose = (operator: string, left: any, right: any, state = {}, a: any = id('x'), b: any = id('y')) =>
+      analyzer.conditionalChoice(
+        { type: 'BinaryExpression', operator, left: a, right: b, _meta: { clang: { kind: 'BinaryOperator', type: 'bool' } } },
+        { type: 'BinaryExpression', operator, left, right }, state)
+    assert.equal(choose('<', choices(-1, 2), choices(3, 4)), true)
+    assert.equal(choose('>=', primitive(2), choices(3, 4)), false)
+    assert.equal(choose('==', choices(1, 3), choices(2, 4)), false)
+    assert.equal(choose('!=', choices(2, 2), primitive(2)), false)
+    assert.equal(choose('>', choices(-1, 3), primitive(2)), undefined)
+    // Equal sets do not mean the two variables always take equal values.
+    assert.equal(choose('==', choices(1, 2), choices(1, 2)), undefined)
+    assert.equal(choose('<=', choices(0, 1), primitive(1)), true)
+    assert.equal(choose('<', primitive(1), primitive(2), { einfo: { loop_stack: [{}] } }), undefined)
+    const x = id('x')
+    for (const expr of [
+      { ...x, _meta: { ...x._meta, cFamilySymbol: { global: true } } },
+      { ...x, type: 'CallExpression' }, { ...x, _meta: { ...x._meta, clangDeclarationId: undefined } },
+      ...['volatile int', 'double', 'int *', 'T'].map(type => ({ ...x, _meta: { ...x._meta, clang: { ...x._meta.clang, type } } })),
+    ]) assert.equal(choose('<', primitive(1), primitive(2), {}, expr), undefined)
+    for (const v of [
+      { ...primitive(0), vtype: 'symbol' }, { ...primitive(1), cNumericTaint: true },
+      { ...primitive(0), taint: { isTaintedRec: true } }, { ...primitive(0), taint: { isTainted: true } },
+      primitive(1.5), primitive(65536), choices(), { ...choices(1), isTuple: true },
+      choices(...Array(17).fill(0)), { vtype: 'union', value: [primitive(0), undefined] },
+      { vtype: 'union', value: [primitive(0), { ...primitive(1), cNumericTaint: true }] },
+    ]) assert.equal(choose('<', v, primitive(2)), undefined)
+    analyzer.flow.uncertainWrites = new Set(['y'])
+    assert.equal(choose('<', primitive(1), primitive(2)), undefined)
+  })
+
+  it('uses evaluated nested integer selections without guessing through effects or conversions', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    analyzer.flow = {}
+    const local = (name: string, type = 'int') => ({
+      type: 'Identifier', name, _meta: { clang: { kind: 'DeclRefExpr', type }, clangDeclarationId: name },
+    })
+    const primitive = (value: number) => ({ type: 'Literal', vtype: 'primitive', value })
+    const comparison = (left: any, right: any) => ({
+      type: 'BinaryExpression', operator: '<', left, right, _meta: { clang: { kind: 'BinaryOperator', type: 'int' } },
+    })
+    const x = local('x'), y = local('y'), z = local('z', 'const int')
+    const selection = (left: any, right: any) => ({
+      type: 'ConditionalExpression', test: comparison(left, right), consequent: left, alternative: right,
+      _meta: { clang: { kind: 'ConditionalOperator', type: 'int' } },
+    })
+    const choose = (expr: any, value: any) =>
+      analyzer.conditionalChoice(comparison(expr, z), comparison(value, primitive(7)), {})
+    const inner = selection(x, y)
+    assert.equal(choose(inner, primitive(4)), true)
+    assert.equal(choose(selection(inner, z), primitive(7)), false)
+    let deep = inner
+    for (let i = 0; i < 6; i++) deep = selection(deep, z)
+    assert.equal(choose(deep, primitive(4)), undefined)
+    assert.equal(choose(inner, { vtype: 'union', value: [primitive(2), primitive(6)] }), true)
+    assert.equal(choose(inner, { vtype: 'union', value: [primitive(4), primitive(8)] }), undefined)
+    assert.equal(choose(inner, { ...primitive(4), cNumericTaint: true }), undefined)
+    for (const alternative of [
+      local('y', 'volatile int'), local('y', 'unsigned int'), { ...y, type: 'CallExpression' },
+      { ...y, type: 'UpdateExpression' }, { ...y, _meta: { ...y._meta, cFamilySymbol: {} } },
+    ]) assert.equal(choose({ ...inner, alternative }, primitive(4)), undefined)
+    assert.equal(choose({ ...inner, test: { ...inner.test, operator: '+' } }, primitive(4)), undefined)
+    assert.equal(choose({ ...inner, test: { ...inner.test, type: 'CallExpression' } }, primitive(4)), undefined)
+    analyzer.flow.uncertainWrites = new Set(['y'])
+    assert.equal(choose(inner, primitive(4)), undefined)
+  })
+
+  it('proves implications only between stable comparisons of the same input', () => {
+    const parameter = {}
+    const literal = (value: number) => ({ type: 'Literal', value, vtype: 'primitive',
+      _meta: { clang: { kind: 'IntegerLiteral', type: 'int' } } })
+    const earlier = literal(1), later = literal(3)
+    const order = { vtype: 'union', value: [earlier, later] }
+    const create = (operator: string, bound: number, input: object, result: any = order) => {
+      const test = { type: 'BinaryExpression', operator, left: { vtype: 'uninitialized' }, right: literal(bound) }
+      return indexCondition({ test, consequent: earlier, alternative: later }, test, result, input)
+    }
+    const ops = ['<', '<=', '>', '>=', '==', '!=']
+    const guards: IndexCondition[] = []
+    for (const op of ops) for (const n of [0, 1, 2, 5]) guards.push(create(op, n, parameter)!)
+    // Enumerate a whole domain on both sides of all test boundaries. No
+    // general implication follows where the previous result can be either.
+    for (const prior of guards) for (const current of guards) for (const select of [false, true]) {
+      const possible = new Set<boolean>()
+      for (let i = -20; i <= 20; ++i)
+        if (current.compare(i, current.bound) === select) possible.add(prior.compare(i, prior.bound))
+      assert.equal(impliedArm(prior, current, select), possible.size === 1 ? [...possible][0] : undefined)
+    }
+    assert.equal(impliedArm(guards[0], { ...guards[0], input: {} }, true), undefined)
+    assert.equal(create('==', 2, parameter, { ...order, value: [later, earlier] }), undefined)
+    assert.equal(create('==', 2, parameter, { ...order, value: [later] }), undefined)
+    assert.equal(create('==', 2, parameter, { ...order, cNumericTaint: true }), undefined)
+  })
+
+  it('rejects a mutable, escaping or volatile parameter as a shared guard', () => {
+    const id = () => ({ type: 'Identifier', name: 'k', _meta: { clangDeclarationId: 'p' } })
+    const test = () => ({ type: 'BinaryExpression', operator: '>', left: id(),
+      _meta: { clang: { kind: 'BinaryOperator' } }, right: { type: 'Literal', value: 1 } })
+    const stable = (type: string, extra?: any) => {
+      const index = new CTypeIndex()
+      const a = test(), b = test()
+      index.annotate({ body: [{ type: 'FunctionDefinition', parameters: [
+        { id: id(), _meta: { clang: { kind: 'ParmVarDecl', type, id: 'p' } } },
+      ], body: [a, extra, b] }] })
+      assert.equal(index.stableComparisons.has(a), index.stableComparisons.has(b))
+      return index.stableComparisons.has(a)
+    }
+    assert.equal(stable('int'), true)
+    assert.equal(stable('const int'), true)
+    for (const t of ['int &', 'volatile int', 'double', 'int *']) assert.equal(stable(t), false)
+    for (const use of [{ type: 'AssignmentExpression', left: id() }, { type: 'ReferenceExpression', argument: id() },
+      { type: 'UnaryExpression', operator: '++', argument: id() }, { type: 'CallExpression', arguments: [id()] }])
+      assert.equal(stable('int', use), false)
+  })
+
   it('bounds evaluated index arithmetic and preserves labelled, wrapping and target-specific results', () => {
     const analyzer = Object.create(CFamilyAnalyzer.prototype)
     analyzer.processInstruction = () => { throw new Error('an index was replayed') }
@@ -388,6 +512,35 @@ describe('C expression and storage semantics', function () {
     assert.equal(joinTargets(Array.from({ length: 16 }, (_, i) => at(i)), at(16)), undefined)
   })
 
+  it('tracks a saved finite index by identity and resolves all candidate array offsets', () => {
+    const analyzer = Object.create(CFamilyAnalyzer.prototype)
+    analyzer.arrayStorage = new WeakMap()
+    analyzer.arrayCursors = new WeakMap()
+    const array = () => ({ qid: 'arr', vtype: 'object',
+      ast: { node: { _meta: { isArray: true, clang: { type: 'int[5]' } } } } })
+    const arr = array(), ptr = {}
+    analyzer.arrayCursors.set(ptr, { array: arr, offset: 2, length: 5, type: 'int*' })
+    const union = (...ns: number[]) => ({ vtype: 'union', value: ns.map(value => ({
+      type: 'Literal', vtype: 'primitive', value,
+    })) })
+    const saved = union(0, 2)
+    const slots = (scope: any, key: any) => analyzer.indexTargets(scope, key, {})
+    const cells = slots(arr, saved)
+    assert.deepEqual(cells.map((c: any) => c.node.value), [0, 2])
+    assert.equal(slots(arr, saved), cells)
+    assert.notEqual(slots(arr, union(0, 2)), cells)
+    assert.notEqual(slots(array(), saved), cells)
+    assert.deepEqual(slots(ptr, saved).map((c: any) => c.node.value), [2, 4])
+    assert.deepEqual(slots(ptr, union(-2, 0)).map((c: any) => c.node.value), [0, 2])
+    assert.equal(slots(arr, union(1, 1)).node.value, 1)
+    assert.equal(slots(arr, union(-1, 1)), undefined)
+    assert.equal(slots(ptr, union(0, 3)), undefined)
+    assert.equal(slots({}, saved), undefined)
+    assert.equal(slots(arr, { ...saved, isTuple: true }), undefined)
+    saved.value[0].value = 1
+    assert.notEqual(slots(arr, saved), cells)
+  })
+
   it('keeps a weak store at either cell, but a precise read through that same saved reference', () => {
     const registry = require('../../../src/util/global-registry')
     const SymbolTable = require('../../../src/engine/analyzer/common/symbol-table-manager')
@@ -397,6 +550,7 @@ describe('C expression and storage semantics', function () {
       const { PrimitiveValue } = require('../../../src/engine/analyzer/common').valueUtil.ValueUtil
       const analyzer = Object.create(CFamilyAnalyzer.prototype)
       analyzer.possibleWrites = new WeakMap()
+      analyzer.referenceSequence = 0
       const id = (name: string) => ({ type: 'Identifier', name })
       const literal = (n: number) => new PrimitiveValue('frame', 'v' + n, n, 'number', 'Literal')
       const store = new Map([['x', literal(14)], ['y', literal(16)]])
@@ -418,6 +572,48 @@ describe('C expression and storage semantics', function () {
       assert.deepEqual(values(store.get('y')), [16,29])
       store.set('x', literal(41))
       assert.deepEqual(values(read()), [29,41])
+    } finally {
+      registry.setGlobalSymbolTable(previous)
+    }
+  })
+
+  it('reads the first selected element after a second possibly overlapping store', () => {
+    const registry = require('../../../src/util/global-registry')
+    const SymbolTable = require('../../../src/engine/analyzer/common/symbol-table-manager')
+    const previous = registry.getGlobalSymbolTable()
+    registry.setGlobalSymbolTable(new SymbolTable())
+    try {
+      const { PrimitiveValue } = require('../../../src/engine/analyzer/common').valueUtil.ValueUtil
+      const analyzer = Object.create(CFamilyAnalyzer.prototype)
+      analyzer.referenceSequence = 0
+      analyzer.possibleWrites = new WeakMap()
+      analyzer.indexConditions = new WeakMap()
+      const literal = (n: number) => new PrimitiveValue('frame', 'v' + n, n, 'number', 'Literal')
+      const store = [literal(17), literal(19), literal(23)]
+      analyzer.readLocation = (cell: any) => cell.scope[cell.node.value]
+      analyzer.writePointee = (cell: any, v: any) => { cell.scope[cell.node.value] = v }
+      const input = {}
+      const guard = (bound: number, yes: number, no: number) => {
+        const cells = [yes, no].map(n => ({ scope: store, member: true, node: literal(n) }))
+        analyzer.indexConditions.set(cells, { input, bound, yes, no, compare: (a: number, b: number) => a < b })
+        return cells
+      }
+      const i = guard(5, 0, 1)
+      const j = guard(2, 0, 1)
+      const node = { type: 'Identifier', name: 'index' }
+      const read = (cells: any[]) => {
+        const v = analyzer.readChoices(cells, {}, node)
+        return v.vtype === 'union' ? [...new Set(v.value.map((p: any) => p.value))].sort() : [v.value]
+      }
+      analyzer.writeTarget(i, literal(41), {}, node)
+      analyzer.writeTarget(j, literal(53), {}, node)
+      // Same slot for n < 2 and n >= 5, different slots for 2 <= n < 5.
+      assert.deepEqual(read(i), [41, 53])
+      assert.deepEqual(read(j), [53])
+      assert.deepEqual(read(guard(5, 0, 2)), [23, 41, 53])
+      store[0] = literal(67)
+      assert.deepEqual(read(i), [53, 67])
+      assert.deepEqual(read(j), [53, 67])
     } finally {
       registry.setGlobalSymbolTable(previous)
     }

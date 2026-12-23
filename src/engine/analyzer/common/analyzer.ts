@@ -2197,13 +2197,19 @@ class Analyzer extends BaseAnalyzer {
   processBinaryExpression(scope: ScopeType, node: BinaryExpression, state: State): BinaryExprValue {
     const new_left = this.processInstruction(scope, node.left, state)
     const new_right = this.processInstruction(scope, node.right, state)
+    return Analyzer.binaryExpressionResult(this, scope, node, state, new_left, new_right)
+  }
 
+  /** Share hooks and value construction with languages that evaluate operands conditionally. */
+  protected static binaryExpressionResult(
+    analyzer: Analyzer, scope: ScopeType, node: BinaryExpression, state: State, new_left: any, new_right: any
+  ): BinaryExprValue {
     const has_tag = (new_left && new_left.taint?.isTaintedRec) || (new_right && new_right.taint?.isTaintedRec)
 
     // checkerManager 需要 newNode 兼容对象
     const newNode: any = { ...node, ast: node, left: new_left, right: new_right, isTainted: has_tag || null }
-    if (this.checkerManager && this.checkerManager.checkAtBinaryOperation)
-      this.checkerManager.checkAtBinaryOperation(this, scope, node, state, { newNode })
+    if (analyzer.checkerManager?.checkAtBinaryOperation)
+      analyzer.checkerManager.checkAtBinaryOperation(analyzer, scope, node, state, { newNode })
 
     const result = new BinaryExprValue(scope.qid, node.operator, new_left, new_right, node, node.loc)
     if (has_tag) {
@@ -2412,7 +2418,8 @@ class Analyzer extends BaseAnalyzer {
   }
 
   /** As for if/switch, keep the evaluated test separate from the branch choice. */
-  protected processConditionalBranches(scope: ScopeType, node: ConditionalExpression, state: State, test: any): SymbolValueType {
+  protected processConditionalBranches(scope: ScopeType, node: ConditionalExpression, state: State, test: any,
+                                       joinWrites = false): SymbolValueType {
     // const rscope = scope;
     const rscope = MemState.cloneScope(scope, state)
     const substates = MemState.forkStates(state)
@@ -2420,6 +2427,7 @@ class Analyzer extends BaseAnalyzer {
     const rstate = substates[1]
     this.processLRScopeInternal(lstate, rstate, state, test)
 
+    if (joinWrites) lstate.expressionArm = rstate.expressionArm = true
     const res = new UnionValue(
       undefined,
       undefined,
@@ -2432,6 +2440,8 @@ class Analyzer extends BaseAnalyzer {
 
     res.appendValue(consequentVal)
     res.appendValue(alternativeVal)
+    // A conditional expression may also change storage in either arm.
+    if (joinWrites) MemState.unionValues([scope, rscope], substates, state.brs)
     return res
   }
 

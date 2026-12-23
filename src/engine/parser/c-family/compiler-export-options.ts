@@ -12,6 +12,7 @@ export function safeArguments(args: string[]): string[] {
     if (/^-(?:D|U|I).+/.test(arg) || /^-(?:isystem|iquote|idirafter|include|imacros).+/.test(arg) ||
         /^(?:--sysroot|--target|--std|-std)=.+/.test(arg) || /^-fvisibility=(?:default|hidden|protected|internal)$/.test(arg) ||
         /^-ffp-contract=(?:off|on|fast)$/.test(arg) ||
+        /^-ffp-model=(?:precise|strict|fast)$/.test(arg) ||
         /^-f(?:no-)?(?:associative-math|reciprocal-math|signed-zeros|trapping-math)$/.test(arg) ||
         /^-fcomment-block-commands=[A-Za-z][A-Za-z0-9_]*(?:,[A-Za-z][A-Za-z0-9_]*)*$/.test(arg) ||
         /^-fdiagnostics-color(?:=(?:always|auto|never))?$/.test(arg) ||
@@ -23,7 +24,8 @@ export function safeArguments(args: string[]): string[] {
         arg === '-fno-lto' || /^-m(?:32|64)$/.test(arg) ||
         // Keep ISA switches in order. Later -mno-... switches can change
         // predefined macros, even for two entries for the same file.
-        /^-m(?:no-)?(?:sse2?|ssse3|sse3|sse4\.[12]|popcnt|aes|pclmul|rtm|waitpkg|avx2?|fma|bmi2?|xsave|vpclmulqdq|avx512(?:f|dq|bw|vl|vnni))$/.test(arg) ||
+        /^-m(?:no-)?(?:sse2?|ssse3|sse3|sse4\.[12]|popcnt|aes|pclmul|rtm|waitpkg|avx2?|fma|f16c|lzcnt|bmi2?|xsave|vpclmulqdq|avx512(?:f|dq|bw|vl|vnni))$/.test(arg) ||
+        arg === '-mfpmath=sse' ||
         /^-mtune=[A-Za-z0-9][A-Za-z0-9_-]*$/.test(arg) ||
         arg === '-mbranches-within-32B-boundaries' || arg === '-mrecip=none' ||
         arg === '-momit-leaf-frame-pointer' || arg === '-march=native' ||

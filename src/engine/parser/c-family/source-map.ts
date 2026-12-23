@@ -150,7 +150,11 @@ export function decodeLineMarkers(
   raw: string,
   cwd: string,
   primary?: { file: string; bytes: Buffer },
-  dependencies?: { has(file: string): boolean; read(file: string): Buffer | undefined },
+  dependencies?: {
+    has(file: string): boolean
+    read(file: string): Buffer | undefined
+    userAngleInclude?(parent: string, spelling: string, resolved: string): boolean
+  },
 ): { text: string; sourceMap: SourceSegment[] } {
   const lines = raw.split('\n')
   const sourceMap: SourceSegment[] = []
@@ -162,11 +166,9 @@ export function decodeLineMarkers(
   // Clang propagates a wrapper's system_header diagnostic flag even to
   // siblings included by name. Verify the physical directive and resolved
   // path against the dependency snapshot before retaining a nested header.
-  function quotedChild(child: string, generated: number): boolean {
+  function projectChild(child: string, generated: number): boolean {
     if (!dependencies || !current?.origin.systemDiagnostics || !physicalFile ||
         current.origin.file !== physicalFile || !userInclude || !dependencies.has(child)) return false
-    const relative = path.relative(path.dirname(physicalFile), child)
-    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return false
     let source = headerLines.get(physicalFile)
     if (!source) {
       const bytes = dependencies.read(physicalFile)
@@ -176,8 +178,11 @@ export function decodeLineMarkers(
       headerLines.set(physicalFile, source)
     }
     const line = current.origin.line + generated - current.generatedStartLine
-    const quoted = /^[\t ]*#[\t ]*include[\t ]*"([^"\\]+)"[\t \r]*(?:\/\/.*)?$/.exec(source[line - 1] || '')
-    return !!quoted && quoted[1] === relative
+    const directive = /^[\t ]*#[\t ]*include[\t ]*(?:"([^"\\]+)"|<([^<>\\]+)>)[\t \r]*(?:\/\/.*)?$/.exec(source[line - 1] || '')
+    if (!directive) return false
+    if (directive[2]) return dependencies.userAngleInclude?.(physicalFile, directive[2], child) === true
+    const relative = path.relative(path.dirname(physicalFile), child)
+    return !!relative && !relative.startsWith('..') && !path.isAbsolute(relative) && directive[1] === relative
   }
   for (let index = 0; index < lines.length; index++) {
     const marker = /^#\s+(\d+)\s+"((?:\\.|[^"\\])*)"(.*)$/.exec(lines[index])
@@ -192,7 +197,7 @@ export function decodeLineMarkers(
     // return name is virtual (<command-line>) or changed by #line.
     if (flags.includes('1')) {
       includeStack.push({ physicalFile, userInclude })
-      userInclude = !virtual && (!markedSystem || quotedChild(file, index + 1))
+      userInclude = !virtual && (!markedSystem || projectChild(file, index + 1))
       if (!virtual) physicalFile = file
     } else if (flags.includes('2')) {
       const parent = includeStack.pop()
