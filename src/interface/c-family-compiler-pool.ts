@@ -15,6 +15,9 @@ export interface CompilerSettings {
   models: string[]
   budget: number
   graphOnly: boolean
+  graphCache: boolean
+  leanGraph: boolean
+  functionSummaries: boolean
 }
 
 export interface CompilerActions {
@@ -119,8 +122,8 @@ export class CompilerPool {
 
   private load = new Map<CompilerSlot, number>()
 
-  static create(native: NativeExtractorSession | undefined, workers: number, units: number): CompilerPool | undefined {
-    if (!native || workers < 2 || units < 4) return
+  static create(native: NativeExtractorSession | undefined, workers: number, units: number, graphCache = false, functionSummaries = false): CompilerPool | undefined {
+    if (!native || (!graphCache && (workers < 2 || units < 4))) return
     const count = Math.min(workers, units)
     const pool = new CompilerPool()
     // Bound *all* pending translation units together. Reserve most free RAM
@@ -137,6 +140,9 @@ export class CompilerPool {
           models: native.modeled,
           budget,
           graphOnly: native.graphOnly,
+          leanGraph: native.leanGraph,
+          graphCache,
+          functionSummaries,
         },
         pool.cache
       )

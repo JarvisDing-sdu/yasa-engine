@@ -25,6 +25,7 @@ export interface FrontendRoute {
 }
 
 interface Identity {
+  streamGraph?: boolean
   compactGraph?: boolean
   dumpMetadata?: boolean
   persistentC?: boolean
@@ -40,6 +41,7 @@ interface Identity {
 }
 
 interface NativeOutput {
+  streamedBytes?: number
   usedExpandedPch?: boolean
   dumpTransfer?: boolean
   tree: { kind: 'TranslationUnitDecl'; inner: AstNode[] }
@@ -106,7 +108,20 @@ export function parseNativeAstText(text: string): unknown {
   return tree
 }
 
-function readJson(file: string, digest?: {size: number; sha256: string}): any {
+type Descriptor = { size: number; sha256: string }
+
+// The file and resident-driver paths must agree on the byte contract, UTF-8
+// decoding and integer precision before validating any Clang record.
+function decodeArtifact(name: string, bytes: Buffer, digest?: Descriptor): any {
+  if (digest && (bytes.length !== digest.size || createHash('sha256').update(bytes).digest('hex') !== digest.sha256))
+    throw new Error('Native artifact hash or size mismatch: ' + name)
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  if (name === 'tree.json') return parseNativeAstText(text)
+  if (!preservesNativeIntegers(text)) throw new Error('Native artifact requires exact integer fallback: ' + name)
+  return JSON.parse(text)
+}
+
+function readJson(file: string, digest?: Descriptor): any {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0))
   try {
     const stat = fs.fstatSync(fd)
@@ -120,28 +135,31 @@ function readJson(file: string, digest?: {size: number; sha256: string}): any {
       if (!count) throw new Error('Truncated native artifact: ' + path.basename(file))
       offset += count
     }
-    if (fs.fstatSync(fd).size !== bytes.length || (digest && createHash('sha256').update(bytes).digest('hex') !== digest.sha256))
-      throw new Error('Native artifact hash or size mismatch: ' + path.basename(file))
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-    if (path.basename(file) === 'tree.json') return parseNativeAstText(text)
-    if (!preservesNativeIntegers(text)) throw new Error('Native artifact requires exact integer fallback: ' + path.basename(file))
-    return JSON.parse(text)
+    if (fs.fstatSync(fd).size !== bytes.length) throw new Error('Native artifact size changed: ' + path.basename(file))
+    return decodeArtifact(path.basename(file), bytes, digest)
   } finally { fs.closeSync(fd) }
 }
 
 function validLocation(value: unknown, bytes: number): boolean {
-  const todo: unknown[] = [value]
-  while (todo.length) {
-    const loc = todo.pop()
+  // Most nodes are plain points. Allocate a worklist only for macro and
+  // include origins, still validating nested locations without recursion.
+  let todo: unknown[] | undefined
+  let loc = value
+  for (;;) {
     if (!record(loc)) return false
-    for (const key of ['offset', 'tokLen', 'line', 'col']) {
-      if (loc[key] !== undefined && (!Number.isSafeInteger(loc[key]) || loc[key] < 0)) return false
-    }
-    if (loc.offset !== undefined && loc.offset + (loc.tokLen ?? 0) > bytes) return false
+    const { offset, tokLen, line, col } = loc
+    if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) return false
+    if (tokLen !== undefined && (!Number.isSafeInteger(tokLen) || tokLen < 0)) return false
+    if (line !== undefined && (!Number.isSafeInteger(line) || line < 0)) return false
+    if (col !== undefined && (!Number.isSafeInteger(col) || col < 0)) return false
+    if (offset !== undefined && offset + (tokLen ?? 0) > bytes) return false
     if (loc.file !== undefined && typeof loc.file !== 'string') return false
-    for (const key of ['spellingLoc', 'expansionLoc', 'includedFrom']) if (loc[key] !== undefined) todo.push(loc[key])
+    if (loc.spellingLoc !== undefined) (todo ??= []).push(loc.spellingLoc)
+    if (loc.expansionLoc !== undefined) (todo ??= []).push(loc.expansionLoc)
+    if (loc.includedFrom !== undefined) (todo ??= []).push(loc.includedFrom)
+    if (!todo?.length) return true
+    loc = todo.pop()
   }
-  return true
 }
 
 // PR #15 encodes a statement start as a byte offset and its end as
@@ -405,7 +423,10 @@ export class NativeExtractorSession {
     flags: string[],
     args: string[],
     context: BuildContext,
-    env: NodeJS.ProcessEnv
+    env: NodeJS.ProcessEnv,
+    payload?: Buffer[],
+    snapshot?: boolean,
+    dispatched?: () => void
   ) {
     const key = JSON.stringify([
       executable,
@@ -423,11 +444,16 @@ export class NativeExtractorSession {
       void channel.close(true)
     }, context.timeoutMs || 120_000)
     try {
-      const result = await channel.send(
-        args,
-        context.directory
-      )(async (stream) => {
-        for await (const data of stream) if (data.length) throw new Error('Unexpected native helper stdout')
+      const receive = channel.send(args, context.directory, snapshot)
+      dispatched?.()
+      const result = await receive(async (stream) => {
+        let length = 0
+        for await (const data of stream) {
+          if (!payload) throw new Error('Unexpected native helper stdout')
+          length += data.length
+          if (length > nativeCompilerAstBudget) throw new Error('Native stream exceeds the bounded JSON input budget')
+          payload.push(data)
+        }
       })
       idle.push(channel)
       return result.diagnostics
@@ -446,20 +472,31 @@ export class NativeExtractorSession {
     readonly modeled: string[],
     private readonly persistent = false,
     private readonly preambles: Pick<ExpandedPreambleCache, 'arguments' | 'close'> = new ExpandedPreambleCache(),
-    readonly graphOnly = false
+    readonly graphOnly = false,
+    readonly leanGraph = false
   ) {
     this.helper = path.resolve(helper || process.env.YASA_NATIVE_CLANG_EXTRACTOR ||
       path.join(__dirname, '../../../../native/clang-extractor/build/yasa-clang-extractor'))
   }
 
   private drivers = new Map<string, Promise<boolean>>()
+  private snapshotProbe?: Promise<boolean>
+
+  /** Older paired drivers ignore unknown request fields. Probe before spending a preprocessing pass. */
+  private supportsSnapshots(env: NodeJS.ProcessEnv): Promise<boolean> {
+    const executable = path.join(path.dirname(this.helper), 'yasa-clang-driver')
+    return this.snapshotProbe ??= execute(executable, ['--snapshot-version'], { env, timeout: 3000 })
+      .then(({ stdout }) => stdout.trim() === '1')
+      .catch(() => false)
+  }
 
   /** The same executable as the raw C fast path, only for Clang's -M and -E jobs. */
   async preprocess(
     driver: string,
     args: string[],
     context: BuildContext,
-    env: NodeJS.ProcessEnv
+    env: NodeJS.ProcessEnv,
+    snapshot?: Buffer[]
   ): Promise<string | undefined> {
     if (!this.persistent || process.platform === 'win32') return
     const executable = path.join(path.dirname(this.helper), 'yasa-clang-driver')
@@ -473,7 +510,7 @@ export class NativeExtractorSession {
       this.drivers.set(key, supported)
     }
     if (!(await supported)) return
-    return this.runInProcess(executable, driver, [], args, context, env)
+    return this.runInProcess(executable, driver, [], args, context, env, snapshot, snapshot ? true : undefined)
   }
 
   private async compatible(driver: string, compilerId: string, flags: string[], context: BuildContext, env: NodeJS.ProcessEnv) {
@@ -521,7 +558,15 @@ export class NativeExtractorSession {
         void probe.catch(() => this.probes.delete(key))
       }
     }
-    return { driver, flags, ...await probe }
+    const result = await probe
+    const { capabilities } = result
+    const persistent = context.language === 'cpp' ? capabilities.persistentCpp : capabilities.persistentC
+    const resident = this.persistent && persistent === true && !flags.some(flag => /^-mllvm(?:=|$)/.test(flag))
+    const streamGraph = this.leanGraph && this.graphOnly && resident &&
+      capabilities.compactGraph === true && capabilities.streamGraph === true
+    const singlePass = streamGraph && context.language === 'c' && process.platform !== 'win32' &&
+      await this.supportsSnapshots(env)
+    return { driver, flags, ...result, resident, streamGraph, singlePass }
   }
 
   async extract(context: BuildContext, job: Awaited<ReturnType<NativeExtractorSession['preflight']>>, env: NodeJS.ProcessEnv,
@@ -530,9 +575,10 @@ export class NativeExtractorSession {
     inputBytes: number,
     inputSha256: string,
     input?: Buffer,
-    purpose: 'analysis' | 'dump' = 'analysis'
+    purpose: 'analysis' | 'dump' = 'analysis',
+    dispatched?: () => void
   ): Promise<NativeOutput> {
-    const { driver, flags, capabilities, effectiveTarget } = job
+    const { driver, flags, capabilities, effectiveTarget, resident, streamGraph } = job
     const staging = fs.mkdtempSync(path.join(directory, '.native-'))
     try {
       const models = path.join(directory, 'native-models.txt')
@@ -546,8 +592,10 @@ export class NativeExtractorSession {
       // The dump consumer needs the full tree, but never binds a link domain.
       // An older paired helper simply supplies its complete metadata as before.
       const dump = !this.graphOnly && purpose === 'dump' && capabilities.dumpMetadata === true
+      const payload: Buffer[] | undefined = streamGraph ? [] : undefined
       const args = [
         ...(compact ? ['--compact-graph'] : []),
+        ...(streamGraph ? ['--stream-graph'] : []),
         ...(dump ? ['--uast-dump'] : []),
         ...preamble,
         '--input',
@@ -556,19 +604,21 @@ export class NativeExtractorSession {
         staging,
         '--context',
         path.join(directory, 'context.json'),
-        '--source-map', path.join(directory, 'source-map.json'), '--driver', driver, '--modeled', models, '--', ...flags]
+        '--source-map', path.join(directory, streamGraph ? 'selection-map.json' : 'source-map.json'), '--driver', driver, '--modeled', models, '--', ...flags]
       fs.writeFileSync(path.join(directory, 'native.argv.json'), JSON.stringify([this.helper, ...args], null, 2))
       try {
-        const persistent = context.language === 'cpp' ? capabilities.persistentCpp : capabilities.persistentC
         const stderr =
-          this.persistent && persistent === true && !flags.some((flag) => /^-mllvm(?:=|$)/.test(flag))
+          resident
             ? await this.runInProcess(
                 this.helper,
                 this.helper,
                 [capabilities.persistentCpp ? '--serve' : '--serve-c'],
                 args,
                 context,
-                env
+                env,
+                payload,
+                undefined,
+                dispatched
               )
             : (
                 await execute(this.helper, args, {
@@ -586,6 +636,7 @@ export class NativeExtractorSession {
       }
       const manifest = readJson(path.join(staging, 'manifest.json'))
       const producer = identity(manifest)
+      if (streamGraph !== (manifest.streamGraph === true)) throw new Error('Unexpected native stream mode')
       if (compact !== (manifest.graphTransfer === true)) throw new Error('Unexpected native graph transfer format')
       if (dump !== (manifest.dumpTransfer === true)) throw new Error('Unexpected native dump transfer format')
       if (producer.clangVersion !== capabilities.clangVersion || producer.llvmVersion !== capabilities.llvmVersion ||
@@ -604,7 +655,19 @@ export class NativeExtractorSession {
         return {size: info.size as number, sha256: info.sha256 as string}
       })
       if (totalBytes > nativeCompilerAstBudget) throw new Error('Native contract exceeds the bounded JSON input budget')
-      const [tree, metadata, constants] = artifactNames.map((name, i) => readJson(path.join(staging, name), descriptors[i]))
+      // The existing NUL-framed channel carries one TU at a time. Split the
+      // three adjacent JSON payloads by verified byte count, never by newline.
+      const frame = payload && (payload.length === 1 ? payload[0] : Buffer.concat(payload))
+      if (payload) payload.length = 0
+      if (frame && frame.length !== totalBytes) throw new Error('Native stream length mismatch')
+      let cursor = 0
+      const [tree, metadata, constants] = artifactNames.map((name, i) => {
+        const info = descriptors[i]
+        if (!frame) return readJson(path.join(staging, name), info)
+        const bytes = frame.subarray(cursor, cursor + info.size)
+        cursor += info.size
+        return decodeArtifact(name, bytes, info)
+      })
       if (!validTree(tree, inputBytes, compact || dump) || !metadataIsValid(metadata, inputBytes))
         throw new Error('Invalid native AST or declaration metadata')
       if (!record(constants) || !Object.values(constants).every(v => typeof v === 'boolean' || typeof v === 'string' && /^-?\d+$/.test(v)) ||
@@ -616,6 +679,7 @@ export class NativeExtractorSession {
         metadata,
         constants,
         unsupportedConstants: manifest.unsupportedConstants,
+        streamedBytes: frame?.length,
         usedExpandedPch: manifest.usedExpandedPch === true,
         dumpTransfer: dump,
       }

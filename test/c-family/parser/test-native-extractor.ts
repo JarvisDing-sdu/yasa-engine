@@ -68,9 +68,14 @@ process.exit(r.status ?? 1)
 `, {mode: 0o755})
     fs.writeFileSync(helper, `#!${process.execPath}
 const fs=require('fs'),path=require('path'),crypto=require('crypto'),args=process.argv.slice(2),fault=process.env.NATIVE_TEST_FAULT
-const opt=k=>args[args.indexOf(k)+1], sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex')
+const sha=bytes=>crypto.createHash('sha256').update(bytes).digest('hex')
 const caps={schemaVersion:1,driverPath:${JSON.stringify(driver)},llvmVersion:'23.1.7',clangVersion:${JSON.stringify(version)},target:${JSON.stringify(triple)},resourceDir:${JSON.stringify(resource)}}
 if(fault?.startsWith('compact-')) caps.compactGraph=true
+if(fault?.startsWith('stream-')) {
+ caps.compactGraph=true
+ caps.persistentC=true
+ if(fault!=='stream-legacy') caps.streamGraph=true
+}
 if(fault?.startsWith('dump-')) caps.dumpMetadata=true
 if(args[0]==='--capabilities'){
  if(fault==='version') caps.clangVersion='other vendor clang version 23.1.7'
@@ -78,6 +83,14 @@ if(args[0]==='--capabilities'){
  if(fault==='resource') caps.resourceDir=${JSON.stringify(root)}
  console.log(JSON.stringify(caps));process.exit(0)
 }
+if(args[0]==='--serve-c' || args[0]==='--serve') {
+ require('readline').createInterface({input:process.stdin}).on('line',line=>{
+   respond(JSON.parse(line).argv.slice(1))
+   process.stdout.write(Buffer.from([0]))
+ })
+} else respond(args)
+function respond(args) {
+const opt=k=>args[args.indexOf(k)+1]
 const dir=opt('--output'),cx=JSON.parse(fs.readFileSync(opt('--context'))),raw=fs.readFileSync(opt('--input'))
 if(fault==='crash') { fs.writeFileSync(path.join(dir,'tree.json'),'incomplete'); process.kill(process.pid,'SIGKILL') }
 if(fault==='timeout'){ setTimeout(()=>{},30000); return }
@@ -99,6 +112,8 @@ if(args.includes('--compact-graph')) {
  payload['tree.json'].inner[0].inner=[{kind:'CompoundStmt',range:{begin:fault==='compact-offset'?-1:0,end}}]
 }
 if(fault==='nested') payload['tree.json'].inner[0].inner=[{inner:17}]
+if(fault==='nested-location') payload['tree.json'].inner[0].loc={
+ spellingLoc:{offset:0}, expansionLoc:{includedFrom:{offset:raw.length,tokLen:1}}}
 if(fault==='wrong-cast') payload['tree.json'].inner[0].yasaUnsignedWidening=true
 if(fault==='wrong-sequence') payload['tree.json'].inner[0].yasaSequenceElement='vector'
 if(fault==='wrong-return-owner') payload['tree.json'].inner[0].yasaReturnsLValue=true
@@ -167,10 +182,18 @@ if(fault==='range') payload['tree.json'].inner[0].range={begin:{offset:0},end:{o
 if(fault==='filler') payload['tree.json'].inner[0].array_filler={kind:'Broken'}
 if(fault==='optional') payload['metadata.json'].declarations=[{id:'x',kind:'FunctionDecl',name:'x',type:'int ()',offset:0,range:{begin:0,end:1},scopeNames:[],languageLinkage:'C',hasBody:false,mangledName:17}]
 if(fault==='metadata') payload['metadata.json'].references=[{offset:raw.length+1,end:4,declarationId:'x',name:'x'}]
+const stream=args.includes('--stream-graph')
+if(stream && !caps.streamGraph) throw Error('unsupported stream request')
+if(!stream || fault==='stream-mode') delete doc.streamGraph
 for (const [name,value] of Object.entries(payload)) {
- const bytes=Buffer.from(JSON.stringify(value));fs.writeFileSync(path.join(dir,name),bytes)
+ const bytes=Buffer.from(JSON.stringify(value)+(stream?'\\n':''))
+ if(stream) process.stdout.write(bytes)
+ else fs.writeFileSync(path.join(dir,name),bytes)
  doc.files[name]={size:bytes.length,sha256:sha(bytes)}
 }
+if(fault==='stream-size') doc.files['metadata.json'].size++
+if(fault==='stream-hash') doc.files['constants.json'].sha256='0'.repeat(64)
+if(fault==='stream-budget') doc.files['tree.json'].size=96*1024*1024
 if(fault==='target') doc.effectiveTarget='aarch64-unknown-linux-gnu'
 if(fault==='input') doc.inputSha256='0'.repeat(64)
 if(fault==='hash') doc.files['constants.json'].sha256='0'.repeat(64)
@@ -178,6 +201,7 @@ if(fault==='budget') doc.files['metadata.json'].size=128*1024*1024
 if(fault==='truncated') fs.truncateSync(path.join(dir,'tree.json'),4)
 if(fault==='incomplete') doc.complete=false
 fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify(doc))
+}
 `, {mode: 0o755})
     context = {
       entryId: 'entry', unitId: 'unit', profileId: 'profile', domainId: 'app', directory: root, sourceFile: src,
@@ -191,6 +215,7 @@ fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify(doc))
     ['resource', /resource directory/], ['target', /target or translation unit/], ['input', /translation unit mismatch/],
     ['crash', /SIGKILL/], ['timeout', /SIGKILL|ETIMEDOUT/], ['hash', /hash or size mismatch/],
     ['budget', /budget/], ['truncated', /size mismatch/], ['nested', /Invalid native AST/],
+    ['nested-location', /Invalid native AST/],
     ['wrong-cast', /Invalid native AST/], ['bad-proof', /Invalid native AST/],
     ['wrong-sequence', /Invalid native AST/], ['fake-sequence', /Invalid native AST/],
     ['wrong-map', /Invalid native AST/], ['bad-map-key', /Invalid native AST/], ['map-method', /Invalid native AST/],
@@ -236,6 +261,40 @@ fs.writeFileSync(path.join(dir,'manifest.json'),JSON.stringify(doc))
       assert.ok(fs.existsSync(path.join(result.directory,'compiler-ast.json')))
       assert.ok(!fs.existsSync(path.join(result.directory,'native')))
       assert.strictEqual(fs.readFileSync(path.join(root,'full-dumps'),'utf8'),'dump\n')
+    })
+  }
+
+  for (const [fault, reason] of [
+    ['stream-size', /Native stream length mismatch/],
+    ['stream-hash', /hash or size mismatch: constants\.json/],
+    ['stream-budget', /bounded JSON input budget/],
+    ['stream-mode', /Unexpected native stream mode/],
+    ['stream-ok', null],
+    ['stream-legacy', null],
+  ] as const) {
+    it(`checks the resident graph protocol and falls back only on failure (${fault})`, async () => {
+      context.environment.NATIVE_TEST_FAULT = fault
+      const native = new NativeExtractorSession('auto', helper, [], true, undefined, true, true)
+      try {
+        const result = await preprocessUnit(context, path.join(root, 'units'), undefined, undefined,
+          undefined, undefined, native, async () => {})
+        assert.strictEqual(result.status, 'prepared', JSON.stringify(result.diagnostics))
+        const dumps = path.join(root, 'full-dumps')
+        if (reason) {
+          assert.strictEqual(result.frontend?.actual, 'cli-fallback')
+          assert.match(result.frontend!.reason!, reason)
+          assert.strictEqual(fs.readFileSync(dumps, 'utf8'), 'dump\n')
+          assert.ok(result.metadata?.declarations.some(d => d.name === 'leaf' && d.hasBody))
+          assert.ok(!fs.existsSync(path.join(result.directory, 'native')))
+        } else {
+          assert.strictEqual(result.frontend?.actual, 'native', result.frontend?.reason)
+          assert.strictEqual(result.timings?.streamedGraphUnits, fault === 'stream-ok' ? 1 : undefined)
+          assert.strictEqual(fs.existsSync(path.join(result.directory, 'native/tree.json')), fault === 'stream-legacy')
+          assert.ok(!fs.existsSync(dumps))
+        }
+      } finally {
+        await native.close()
+      }
     })
   }
 

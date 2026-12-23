@@ -7,13 +7,15 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { compilerConstantResolver, nativeConstantResolver } from './compiler-constants'
 import type { CompilerPreparedUnit } from './compiler-preprocess'
-import type { FamilySymbol } from './symbol-index'
+import { reuseSymbolInput, type FamilySymbol } from './symbol-index'
 import { projectText, mapOrigin, RawCoordinates } from './source-map'
+import { compactSummaryLayout, summaryMetadata, type PublishedLayouts } from './c-graph-layout'
 
 export interface UastConversionTimings {
   inputPreparationMs: number
   clangUastMs: number
   bindSymbolsMs: number
+  repeatedLayouts?: number
   processAstMs: number
   mapLocationsMs: number
   writeUastMs: number
@@ -29,7 +31,7 @@ export interface FamilyParsedUnit {
   timings?: UastConversionTimings
 }
 
-function modulePath(unit: CompilerPreparedUnit): string {
+export function modulePath(unit: CompilerPreparedUnit): string {
   return path.join(unit.directory, unit.context.unitId + (unit.context.language === 'cpp' ? '.cpp' : '.c'))
 }
 
@@ -45,21 +47,30 @@ export async function convertCompilerTree(
   unit: CompilerPreparedUnit,
   raw: string,
   root: { inner?: Iterable<Parameters<ClangUastConverter['add']>[0]> },
-  sourcefile: string
+  sourcefile: string,
+  leanGraph = false,
+  modeledNames?: Set<string>
 ): Promise<any> {
   const context = unit.context
+  // Wrapper selection and UAST conversion address the same expanded bytes.
+  const bytes = Buffer.from(raw)
+  const coordinates = new RawCoordinates(bytes)
+  if (modeledNames) retainLibraryBodies(unit, modeledNames, coordinates)
   const converter = new ClangUastConverter({
     raw,
+    leanGraph,
     resolveScalarLayout: () => scalarLayoutFor(unit),
     sourceMap: unit.sourceMap,
     sourcefile,
     originalSourcefile: context.sourceFile, language: context.language, languageVersion: context.standard || undefined,
-    retainedRanges: unit.libraryBodies })
+    retainedRanges: unit.libraryBodies }, bytes, coordinates)
   for (const node of root.inner || []) {
     converter.indexLibraryDeclarations(node)
     converter.add(node)
   }
-  return converter.finishWithCompilerValues(constantsFor(unit))
+  const ast = await converter.finishWithCompilerValues(constantsFor(unit))
+  if (leanGraph && unit.nativeGraphStream) reuseSymbolInput(unit, bytes, coordinates)
+  return ast
 }
 
 /** Select wrappers with complete TU metadata, leaving cross-unit binding to the domain index. */
@@ -69,11 +80,12 @@ export async function prepareGraphUast(
   root: { inner?: Iterable<Parameters<ClangUastConverter['add']>[0]> },
   modeledNames: Set<string>,
   handoffBudgetBytes = 256 * 1024 * 1024,
-  graphTransfer = false
+  graphTransfer = false,
+  functionSummaries = false
 ): Promise<void> {
-  retainLibraryBodies(unit, modeledNames, raw)
-  const ast = await convertCompilerTree(unit, raw, root, modulePath(unit))
-  if (graphTransfer && unit.context.language === 'c') projectCGraphUnit(ast)
+  const leanC = graphTransfer && unit.nativeGraphStream === true && unit.context.language === 'c'
+  const ast = await convertCompilerTree(unit, raw, root, modulePath(unit), leanC, modeledNames)
+  if (graphTransfer && unit.context.language === 'c') projectCGraphUnit(ast, functionSummaries)
   // Charge the entire current V8 heap (including earlier TUs) and external memory,
   // a conservative upper bound on the subset owned by pending converters. Check
   // *after* conversion, synchronously with the transfer. No sampling delta or
@@ -82,18 +94,57 @@ export async function prepareGraphUast(
   if (heap.used_heap_size + heap.external_memory <= Math.min(handoffBudgetBytes, heap.heap_size_limit / 4)) {
     // Each converter and its finished node graph are private to this TU.
     unit.unboundUast = ast
+    if (graphTransfer && unit.timings) unit.timings.inMemoryUastUnits = 1
     return
   }
   const file = path.join(unit.directory, 'unbound-uast.v8')
-  fs.writeFileSync(file, serialize(ast))
+  if (leanC) compactGraphSpill(ast)
+  const bytes = serialize(ast)
+  fs.writeFileSync(file, bytes)
+  if (graphTransfer && unit.timings) {
+    unit.timings.spilledUastUnits = 1
+    unit.timings.spilledUastBytes = bytes.length
+  }
   unit.unboundUastFile = file
+}
+
+// V8 repeats the full module path at each location. Symbol binding only needs
+// line and column. processParsedAst restores the generated path before hashing
+// and drops non-function origins on these same nodes in graph mode. Follow
+// typed children only, leaving embedded metadata and entrypoint origins intact.
+function compactGraphSpill(root: any): void {
+  const seen = new Set([root])
+  for (const node of seen) {
+    if (node !== root && node.type !== 'FunctionDefinition') {
+      if (node.loc?.sourcefile) node.loc.sourcefile = undefined
+      if (node._meta?.originalLocation) node._meta.originalLocation = undefined
+      if (node._meta?.originalColumnKnown === false) node._meta.originalColumnKnown = undefined
+      // processAst drops these records after hashing. Only function and
+      // class hashes inspect them. Keep every identifier here because its
+      // MemberAccess parent is not installed until the graph is bound.
+      if (
+        node._meta?.clang &&
+        node.type !== 'ClassDefinition' &&
+        node.type !== 'VariableDeclaration' &&
+        node.type !== 'MemberAccess' &&
+        node.type !== 'AssignmentExpression' &&
+        node.type !== 'Identifier'
+      ) node._meta.clang = undefined
+    }
+    for (const key in node) {
+      if (key === 'loc' || key === '_meta' || key === 'parent' || !Object.prototype.hasOwnProperty.call(node, key)) continue
+      const child = node[key]
+      if (child?.type) seen.add(child)
+      else if (Array.isArray(child)) for (const element of child) if (element?.type) seen.add(element)
+    }
+  }
 }
 
 // At this point Clang has bound the declarations and the converter has replaced
 // every use of a known enumerator by its exact literal. C prototypes have no
 // runtime operation. Keep typedefs, record layouts and any unresolved expression
 // for the type and callback indices. This is only the private graph handoff.
-function projectCGraphUnit(ast: any): void {
+function projectCGraphUnit(ast: any, functionSummaries: boolean): void {
   if (ast.type !== 'CompileUnit' || !Array.isArray(ast.body)) return
   ast.body = ast.body.filter((node: any) => {
     const kind = node?._meta?.clang?.kind
@@ -102,7 +153,9 @@ function projectCGraphUnit(ast: any): void {
     // The graph reader consumes only the ordered field names and types of a
     // plain C layout. Keep them at the same declaration position without
     // hashing and serializing a second AST for every field in every TU.
-    if (
+    if (functionSummaries && kind === 'RecordDecl' && node.body.length) {
+      compactSummaryLayout(node)
+    } else if (
       kind === 'RecordDecl' &&
       node.body.length &&
       node.id?.name &&
@@ -148,21 +201,36 @@ function bindCompilerSymbols(
   ast: any,
   prepared: CompilerPreparedUnit,
   symbols: Map<string, FamilySymbol>,
-  coordinates: RawCoordinates
+  coordinates: () => RawCoordinates
 ): void {
-  const definitions = new Map<string, FamilySymbol>()
-  for (const declaration of prepared.metadata!.declarations) {
-    const symbol = symbols.get(declaration.id)
-    if (symbol) definitions.set(position(coordinates.location(declaration.offset)), symbol)
-  }
-  const references = new Map<string, FamilySymbol>()
-  for (const reference of prepared.metadata!.references) {
-    const symbol = symbols.get(reference.declarationId)
-    if (!symbol) continue
-    references.set(position(coordinates.location(reference.offset)), symbol)
-    // A qualified UAST identifier may retain just the terminal token's range.
-    const terminal = reference.end - Buffer.byteLength(reference.name)
-    references.set(position(coordinates.location(terminal)), symbol)
+  // Compiler IDs normally resolve both kinds of identifier. Construct each
+  // fallback map only when a token actually needs a position-based lookup.
+  let definitions: Map<string, FamilySymbol> | undefined
+  let references: Map<string, FamilySymbol> | undefined
+  const byPosition = (isDeclaration: boolean, key: string): FamilySymbol | undefined => {
+    if (isDeclaration) {
+      if (!definitions) {
+        definitions = new Map()
+        for (const declaration of prepared.metadata!.declarations) {
+          const symbol = symbols.get(declaration.id)
+          if (symbol) definitions.set(position(coordinates().location(declaration.offset)), symbol)
+        }
+      }
+      return definitions.get(key)
+    }
+    if (!references) {
+      references = new Map()
+      for (const reference of prepared.metadata!.references) {
+        const symbol = symbols.get(reference.declarationId)
+        if (!symbol) continue
+        const source = coordinates()
+        references.set(position(source.location(reference.offset)), symbol)
+        // A qualified UAST identifier may retain just the terminal token's range.
+        const terminal = reference.end - Buffer.byteLength(reference.name)
+        references.set(position(source.location(terminal)), symbol)
+      }
+    }
+    return references.get(key)
   }
   const visit = (node: any, parent?: any): void => {
     if (!node || typeof node !== 'object') return
@@ -188,7 +256,7 @@ function bindCompilerSymbols(
       const declarationId = node._meta?.clangDeclarationId
       const byLocation = !fieldName && !declarationId && !node._meta?.clangDependent && !node._meta?.clangSynthetic
       let symbol = declarationId ? symbols.get(declarationId) : undefined
-      if (byLocation) symbol = (isDeclaration ? definitions : references).get(position(loc.start))
+      if (byLocation) symbol = byPosition(isDeclaration, position(loc.start))
       const candidates = node._meta?.clangCandidates
       if (!symbol && Array.isArray(candidates) && candidates.length) {
         const resolved = candidates.map((candidate: any) => symbols.get(candidate.id))
@@ -270,7 +338,10 @@ export async function parsePreparedUnit(
   prepared: CompilerPreparedUnit,
   symbols: Map<string, FamilySymbol>,
   backend: 'tree-sitter' | 'clang' = 'tree-sitter',
-  graphOnly = false
+  graphOnly = false,
+  stableGraphHashes = false,
+  functionSummaries = false,
+  published?: PublishedLayouts
 ): Promise<FamilyParsedUnit> {
   const { context } = prepared
   const moduleFile = modulePath(prepared)
@@ -289,20 +360,28 @@ export async function parsePreparedUnit(
   if (prepared.status !== 'prepared') return result
   try {
     const inputStarted = Date.now()
-    const raw = fs.readFileSync(
-      path.join(prepared.directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i'),
-      'utf8'
-    )
-    const coordinates = new RawCoordinates(raw)
+    const graphTransfer = graphOnly && backend === 'clang'
+    const rawFile = path.join(prepared.directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i')
+    let raw: string | undefined
+    let positions: RawCoordinates | undefined
+    const readRaw = () => (raw ??= fs.readFileSync(rawFile, 'utf8'))
+    const coordinates = () => (positions ??= new RawCoordinates(readRaw()))
+    // A streamed UAST already has generated locations. Keep the input
+    // availability check, but defer reading and scanning the expanded file.
+    if (graphTransfer && prepared.nativeGraphStream && (prepared.unboundUast || prepared.unboundUastFile))
+      fs.accessSync(rawFile, fs.constants.R_OK)
+    else coordinates()
     let text = projectText(prepared.text, prepared.sourceMap, context.sourceFile)
     if (prepared.libraryBodies?.length) {
+      const expanded = readRaw()
+      const source = coordinates()
       const parts: string[] = []
       let cursor = 0
       for (const range of [...prepared.libraryBodies].sort((a, b) => a.begin - b.begin)) {
-        const end = coordinates.stringOffset(range.end)
+        const end = source.stringOffset(range.end)
         if (end <= cursor) continue
-        const begin = Math.max(cursor, coordinates.stringOffset(range.begin))
-        parts.push(text.slice(cursor, begin), raw.slice(begin, end))
+        const begin = Math.max(cursor, source.stringOffset(range.begin))
+        parts.push(text.slice(cursor, begin), expanded.slice(begin, end))
         cursor = end
       }
       parts.push(text.slice(cursor))
@@ -321,7 +400,7 @@ export async function parsePreparedUnit(
         fs.unlinkSync(prepared.unboundUastFile)
         delete prepared.unboundUastFile
       } else ast = await require('./clang-uast').convertClangAstFile(path.join(prepared.directory, 'compiler-ast.json'), {
-        raw, sourceMap: prepared.sourceMap, sourcefile: moduleFile, originalSourcefile: context.sourceFile,
+        raw: readRaw(), sourceMap: prepared.sourceMap, sourcefile: moduleFile, originalSourcefile: context.sourceFile,
         language: context.language, languageVersion: context.standard || undefined, retainedRanges: prepared.libraryBodies,
         validated: true, resolveConstants: constantsFor(prepared),
         resolveScalarLayout: () => scalarLayoutFor(prepared),
@@ -334,16 +413,18 @@ export async function parsePreparedUnit(
       ast = parser.parsePreprocessed(text, { sourcefile: moduleFile, languageVersion: context.standard || undefined })
     }
     const bindStarted = Date.now()
-    const graphTransfer = graphOnly && backend === 'clang'
-    if (graphTransfer && context.language === 'c') projectCGraphUnit(ast)
+    if (graphTransfer && context.language === 'c') projectCGraphUnit(ast, functionSummaries)
     bindCompilerSymbols(ast, prepared, symbols, coordinates)
+    if (published) timings.repeatedLayouts = published.project(ast)
     timings.bindSymbolsMs = Date.now() - bindStarted
     const processStarted = Date.now()
     const { processParsedAst } = require('../parser-core')
     result.ast = processParsedAst(
       ast,
       text,
-      { sourcefile: moduleFile, language: context.language },
+      { sourcefile: moduleFile, language: context.language,
+        graphMetadata: functionSummaries && context.language === 'c' ? summaryMetadata : undefined,
+        graphIdentity: stableGraphHashes ? 'units/' + context.unitId + '/' + path.basename(moduleFile) : undefined },
       { unit: 'file', needsSourcefile: true },
       false,
       graphTransfer ? 'graph' : undefined
@@ -395,11 +476,11 @@ export async function parsePreparedUnit(
       // Filtered system declarations produce no converter diagnostics. A dynamic
       // initializer there can still execute before the project's entry point.
       for (const item of prepared.metadata!.unsupported) {
-        if (item.globalInitializer && !isAnalyzedOffset(prepared, coordinates, item.offset)) {
+        if (item.globalInitializer && !isAnalyzedOffset(prepared, coordinates(), item.offset)) {
           result.diagnostics.push({ code: 'unsupported_cpp_semantics', message: item.kind })
         }
       }
-    } else result.diagnostics.push(...collectDiagnostics(prepared, coordinates, ast))
+    } else result.diagnostics.push(...collectDiagnostics(prepared, coordinates(), ast))
     result.status = result.diagnostics.length ? 'partial' : 'parsed'
     const writeStarted = Date.now()
     fs.writeFileSync(path.join(prepared.directory, 'project.txt'), text)

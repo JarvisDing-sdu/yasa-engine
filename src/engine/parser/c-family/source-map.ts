@@ -215,7 +215,8 @@ export function decodeLineMarkers(
     }
     if (warningOnly) current.origin.systemDiagnostics = true
     sourceMap.push(current)
-    lines[index] = lines[index].replace(/[^\r]/g, ' ')
+    const line = lines[index]
+    lines[index] = line.includes('\r') ? line.replace(/[^\r]/g, ' ') : ' '.repeat(line.length)
   }
   if (primary) indexContinuations(lines, sourceMap, primary)
   return { text: lines.join('\n'), sourceMap }

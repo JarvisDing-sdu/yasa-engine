@@ -45,6 +45,21 @@ class CallgraphChecker extends CheckerCallgraph {
    */
   triggerAtStartOfAnalyze(analyzer: any, scope: any, node: any, state: any, info: any): void {
     if (configCallgraph.dumpAllCG) {
+      if (configCallgraph.cgAlgo === 'SUMMARY') {
+        if (typeof analyzer.makeSummaryGraph !== 'function') {
+          throw new Error('Analyzer does not support --cgAlgo SUMMARY')
+        }
+        analyzer.makeSummaryGraph((site: any, caller: any, fclos: any) => {
+          this.triggerAtFunctionCallBefore(
+            analyzer,
+            scope,
+            site,
+            { callstack: caller ? [caller] : [] },
+            { fclos, ainfo: analyzer.ainfo }
+          )
+        })
+        return
+      }
       const fullCallGraphFileEntryPoint = require('../common/full-callgraph-file-entrypoint')
       const typeResolver: TypeRelatedInfoResolver | undefined = this.getTypeResolver(analyzer)
       if (typeResolver) {

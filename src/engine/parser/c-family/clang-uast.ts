@@ -473,6 +473,8 @@ function hasTrivialStatementLifetime(root: Ast): boolean {
 export interface ClangUastOptions {
   sourcefile: string
   language: 'c' | 'cpp'
+  /** Project top-level C declarations for the private call graph consumer. */
+  leanGraph?: boolean
   languageVersion?: string
   raw: string
   sourceMap: SourceSegment[]
@@ -613,6 +615,9 @@ export class ClangUastConverter {
   private lastUsing?: { offset: number; targets: Ast[] }
   private readonly pendingDefaults: Array<{ arguments: any[]; index: number; key: string; context: Context; parameterIndex: number }> = []
   private readonly labelOffsets = new Map<string, number>()
+  // Field descriptors in _meta are read-only until JSON expands them into
+  // independent objects. Do not share ordinary UAST children or their IDs.
+  private readonly graphFieldTypes = new Map<string, any>()
 
   constructor(private options: ClangUastOptions, sourceBytes = Buffer.from(options.raw),
     coordinates = new RawCoordinates(sourceBytes)) {
@@ -1810,7 +1815,7 @@ export class ClangUastConverter {
     return fields
   }
 
-  private record(node: Ast, context: Context): any {
+  private record(node: Ast, context: Context, projectFields = false): any {
     const rootId = this.recordRoots.get(node.previousDecl) || node.previousDecl || node.id
     if (node.id && rootId) this.recordRoots.set(node.id, rootId)
     if (!node.completeDefinition) return this.attach(UAST.noop(), node)
@@ -1852,6 +1857,25 @@ export class ClangUastConverter {
           for (const field of fields) this.unionSlots.set(field.id!, fields[0].name!)
           result._meta.clangUnionStorage = fields[0].name
         }
+      }
+      // Match projectCGraphUnit after recording field identities, initializer
+      // positions and union storage. Nested tags, bit widths and attributes
+      // still go through declarations() for their side effects and diagnostics.
+      if (projectFields && node.inner?.length && node.inner.every(field =>
+        field.kind === 'FieldDecl' && field.id && field.name && field.type?.qualType &&
+        !field.isImplicit && !field.isBitfield && !field.inner?.length &&
+        !this.anonymousFields.has(field.id) && !this.hiddenFieldNames.has(field.id) &&
+        this.includesDeclaration(field))) {
+        result._meta.cGraphFields = node.inner.map(field => {
+          const spelling = field.type.desugaredQualType || field.type.qualType
+          let type = this.graphFieldTypes.get(spelling)
+          if (!type) {
+            type = this.type(spelling)
+            this.graphFieldTypes.set(spelling, type)
+          }
+          return [field.name, type]
+        })
+        return result
       }
       result.body.push(...this.declarations(node.inner || [], { ...context, scopes }))
       orderRecordFields(result.body)
@@ -2309,8 +2333,12 @@ export class ClangUastConverter {
       })
   }
 
-  private enumeration(node: Ast, context: Context): any {
-    const declarations = this.enumEntries(node).map(({ child, value, expression }) => {
+  private enumeration(node: Ast, context: Context, projectConstants = false): any {
+    const entries = this.enumEntries(node)
+    // enumEntries has already indexed each folded value by its TU-local ID.
+    // Preserve the entire declaration if even one initializer needs lowering.
+    if (projectConstants && entries.every(entry => entry.value !== undefined)) return
+    const declarations = entries.map(({ child, value, expression }) => {
       const numeric = Number(value)
       let literal: any
       if (value === undefined) {
@@ -4816,7 +4844,14 @@ export class ClangUastConverter {
   add(node: Ast): any[] {
     if (node.kind === 'UsingShadowDecl') this.indexImportedRecord(node, [])
     if (node.isImplicit || !this.includesDeclaration(node)) return []
-    const declarations = this.flatten([this.visit(node)])
+    // Only direct children of the compile unit participate in graph projection.
+    // Nested declarations and non-graph exports keep the full visitor.
+    const lean = this.options.leanGraph && this.options.language === 'c'
+    let converted
+    if (lean && node.kind === 'EnumDecl') converted = this.enumeration(node, { scopes: [], languageLinkage: 'C' }, true)
+    else if (lean && node.kind === 'RecordDecl') converted = this.record(node, { scopes: [], languageLinkage: 'C' }, true)
+    else converted = this.visit(node)
+    const declarations = this.flatten([converted])
     this.body.push(...declarations)
     return declarations
   }

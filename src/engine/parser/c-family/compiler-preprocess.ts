@@ -64,9 +64,16 @@ export interface CompilerPreprocessTimings {
   dumpHashMs?: number
   dumpSerializeMs?: number
   dumpWriteMs?: number
+  streamedGraphBytes?: number
+  streamedGraphUnits?: number
+  inMemoryUastUnits?: number
+  spilledUastUnits?: number
+  spilledUastBytes?: number
   expandedPchUnits?: number
   nativeExtractMs?: number
   residentDriverJobs?: number
+  singlePassUnits?: number
+  snapshotReplayUnits?: number
   nativeAttemptMs?: number
   fallbackMs?: number
   declarationReadMs: number
@@ -91,6 +98,7 @@ export interface CompilerPreparedUnit {
   unboundUastFile?: string
   nativeConstants?: Record<string, string | boolean>
   nativeUnsupportedConstants?: Record<string, string>
+  nativeGraphStream?: true
   frontend?: FrontendRoute
 }
 
@@ -168,6 +176,30 @@ export function dependencyFiles(text: string, directory: string): string[] {
   const body = text.replace(/\\\r?\n/g, '').replace(/^[^:]*:/, '')
   const names = body.match(/(?:\\.|[^\s])+/g) || []
   return [...new Set(names.map((name) => path.resolve(directory, name.replace(/\\(.)/g, '$1'))))]
+}
+
+/**
+ * The driver hashes the buffers Clang consumed, including the main file.
+ * Only accept a complete match for the dependency file from the same invocation.
+ * Keep its original spelling and order for the source map and artifact hash.
+ */
+function compilerSnapshot(
+  rows: unknown, directory: string, sourceFile: string, files: string[]
+): Map<string, string> | undefined {
+  if (rows && typeof rows === 'object' && 'inputChanged' in rows && rows.inputChanged === true)
+    throw new Error('Input dependencies changed during compiler preprocessing')
+  if (!Array.isArray(rows)) return
+  const digests = new Map<string, string>()
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' || !row[0] ||
+        typeof row[1] !== 'string' || !/^[0-9a-f]{64}$/.test(row[1])) return
+    const file = path.resolve(directory, row[0])
+    const prior = digests.get(file)
+    if (prior && prior !== row[1]) throw new Error('Input dependencies changed during compiler preprocessing')
+    digests.set(file, row[1])
+  }
+  if (digests.has(sourceFile) && digests.size === files.length && files.every(file => digests.has(file)))
+    return digests
 }
 
 /**
@@ -250,6 +282,27 @@ function decodeGraphAst(file: string, plan?: CompilerAstPlan): { metadata: Compi
 
 class NativeFrontendError extends Error {}
 
+// Native selection.cpp looks up just two properties of a generated line:
+// whether a declaration belongs to the project and whether its references
+// can select wrappers. The full physical provenance stays in unit.sourceMap.
+export function graphSelectionMap(segments: SourceSegment[], source: string) {
+  const ranges: { generatedStartLine: number; generatedEndLine: number; origin: { file: string; system: boolean } }[] = []
+  for (const { generatedStartLine, generatedEndLine, origin } of segments) {
+    if (generatedEndLine < generatedStartLine) continue
+    const main = origin.physicalFile === source
+    const system = !main && origin.system
+    const project = main || (!system && !!origin.file && !origin.file.startsWith('<'))
+    // The selector only checks for a non-empty, non-pseudo filename.
+    const file = project ? 'project' : ''
+    const last = ranges[ranges.length - 1]
+    if (last && last.generatedEndLine + 1 === generatedStartLine &&
+        last.origin.file === file && last.origin.system === system) {
+      last.generatedEndLine = generatedEndLine
+    } else ranges.push({ generatedStartLine, generatedEndLine, origin: { file, system } })
+  }
+  return ranges
+}
+
 /** Only failures inside the optional producer/adapter are eligible for a fresh CLI retry. */
 async function nativeStep<T>(work: () => T | Promise<T>): Promise<T> {
   try { return await work() } catch (error: any) { throw new NativeFrontendError(String(error.message || error)) }
@@ -291,12 +344,12 @@ async function prepareOnce(
   const timeout = context.timeoutMs || 120_000
   const env = { ...process.env, ...context.environment }
   let pairedDriver: string | undefined
-  const run = async (args: string[], name: string): Promise<string> => {
+  const run = async (args: string[], name: string, snapshot?: Buffer[]): Promise<string> => {
     fs.writeFileSync(path.join(directory, `${name}.argv.json`), JSON.stringify([compiler, ...args], null, 2))
     try {
       if (native && pairedDriver && (name === 'dependency-snapshot' || name === 'preprocess')) {
         const driver = pairedDriver
-        const diagnostics = await nativeStep(() => native.preprocess(driver, args, context, env))
+        const diagnostics = await nativeStep(() => native.preprocess(driver, args, context, env, snapshot))
         if (diagnostics !== undefined) {
           if (result.timings) result.timings.residentDriverJobs = (result.timings.residentDriverJobs || 0) + 1
           fs.writeFileSync(path.join(directory, `${name}.stderr`), diagnostics)
@@ -325,49 +378,46 @@ async function prepareOnce(
     pairedDriver = nativeJob?.driver
     const rawFile = path.join(directory, context.language === 'cpp' ? 'unit.ii' : 'unit.i')
     const depFile = path.join(directory, 'dependencies.d')
-    const beforeFile = path.join(directory, 'dependencies-before.d')
-    const dependencyStarted = Date.now()
-    await run(
-      [
-        ...compilerArguments(context),
-        '-x',
-        context.language === 'cpp' ? 'c++' : 'c',
-        '-M',
-        '-MF',
-        beforeFile,
-        '-MT',
-        'yasa',
-        context.sourceFile,
-      ],
-      'dependency-snapshot'
-    )
-    if (result.timings) result.timings.dependencySnapshotMs = Date.now() - dependencyStarted
+    const flags = [...compilerArguments(context), '-x', context.language === 'cpp' ? 'c++' : 'c']
+    const expand = async (snapshot?: Buffer[]) => {
+      const start = Date.now()
+      await run([...flags, '-E', '-MD', '-MF', depFile, '-MT', 'yasa', context.sourceFile, '-o', rawFile],
+        'preprocess', snapshot)
+      if (result.timings) result.timings.clangPreprocessMs += Date.now() - start
+      return dependencyFiles(fs.readFileSync(depFile, 'utf8'), context.directory)
+    }
     let primary: { file: string; bytes: Buffer } | undefined
-    const before = new Map(
-      dependencyFiles(fs.readFileSync(beforeFile, 'utf8'), context.directory).map((file) => [
-        file,
-        dependencyCache.digest(file, file === context.sourceFile ? bytes => { primary = { file, bytes } } : undefined),
-      ])
-    )
-    const preprocessStarted = Date.now()
-    await run(
-      [
-        ...compilerArguments(context),
-        '-x',
-        context.language === 'cpp' ? 'c++' : 'c',
-        '-E',
-        '-MD',
-        '-MF',
-        depFile,
-        '-MT',
-        'yasa',
-        context.sourceFile,
-        '-o',
-        rawFile,
-      ],
-      'preprocess'
-    )
-    if (result.timings) result.timings.clangPreprocessMs = Date.now() - preprocessStarted
+    const rememberPrimary = (bytes: Buffer) => { primary = { file: context.sourceFile, bytes } }
+    let snapshot: Map<string, string> | undefined
+    let files: string[] = []
+    if (nativeJob?.singlePass) {
+      // This request owns its Clang response frame. Never reuse a digest
+      // list from a previous job, even when writing to the same report.
+      const frame: Buffer[] = []
+      files = await expand(frame)
+      if (frame.length) {
+        const rows: unknown = JSON.parse(Buffer.concat(frame).toString('utf8'))
+        snapshot = compilerSnapshot(rows, context.directory, context.sourceFile, files)
+      }
+      if (snapshot) {
+        if (dependencyCache.digest(context.sourceFile, rememberPrimary) !== snapshot.get(context.sourceFile))
+          throw new Error('Input dependencies changed during compiler preprocessing')
+        if (result.timings) result.timings.singlePassUnits = 1
+      } else if (result.timings) result.timings.snapshotReplayUnits = 1
+    }
+    if (!snapshot) {
+      // A compiler response missing any dependency cannot stand in for -M.
+      // Run both stages from scratch, including a new expansion after -M.
+      const beforeFile = path.join(directory, 'dependencies-before.d')
+      const start = Date.now()
+      await run([...flags, '-M', '-MF', beforeFile, '-MT', 'yasa', context.sourceFile], 'dependency-snapshot')
+      if (result.timings) result.timings.dependencySnapshotMs = Date.now() - start
+      snapshot = new Map(dependencyFiles(fs.readFileSync(beforeFile, 'utf8'), context.directory).map(file => [
+        file, dependencyCache.digest(file, file === context.sourceFile ? rememberPrimary : undefined),
+      ]))
+      files = await expand()
+    }
+    const before = snapshot
     let nativeInput = nativeJob ? fs.readFileSync(rawFile) : undefined
     let raw = nativeInput
       ? await nativeStep(() => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(nativeInput))
@@ -391,25 +441,64 @@ async function prepareOnce(
     result.text = decoded.text
     result.sourceMap = decoded.sourceMap
     const systemFiles = new Set(decoded.sourceMap.filter((s) => s.origin.system).map((s) => s.origin.physicalFile))
-    result.dependencies = dependencyFiles(fs.readFileSync(depFile, 'utf8'), context.directory).map((file) => ({
-      file,
-      sha256: dependencyCache.digest(file),
-      system: systemFiles.has(file),
-    }))
-    if (
-      before.size !== result.dependencies.length ||
-      result.dependencies.some((d) => before.get(d.file) !== d.sha256)
-    ) {
-      throw new Error('Input dependencies changed during compiler preprocessing')
+    // The native helper consumes only the frozen .i file and its selection
+    // map. Check the original files while Clang parses that snapshot.
+    // A failed check must take precedence over a recoverable helper failure.
+    const validateInputs = () => {
+      result.dependencies = files.map((file) => ({
+        file,
+        sha256: dependencyCache.digest(file),
+        system: systemFiles.has(file),
+      }))
+      if (
+        before.size !== result.dependencies.length ||
+        result.dependencies.some((d) => before.get(d.file) !== d.sha256)
+      ) {
+        throw new Error('Input dependencies changed during compiler preprocessing')
+      }
+      const environmentNames = [
+        'PATH',
+        'CPATH',
+        'C_INCLUDE_PATH',
+        'CPLUS_INCLUDE_PATH',
+        'SDKROOT',
+        'MACOSX_DEPLOYMENT_TARGET',
+      ]
+      const actualEnvironment = Object.fromEntries(
+        environmentNames.filter((name) => env[name] !== undefined).map((name) => [name, env[name]])
+      )
+      fs.writeFileSync(path.join(directory, 'compiler-environment.json'), JSON.stringify(actualEnvironment, null, 2))
+      result.artifactHash = sha(JSON.stringify([raw, context, actualEnvironment, result.compilerId, result.dependencies]))
     }
+    const overlap = result.timings?.singlePassUnits === 1
+    if (!overlap) validateInputs()
     if (native && nativeJob && nativeInput) {
       if (!prepareUast || astConsumer) throw new Error('Native mode requires the mixed Clang consumer')
-      fs.writeFileSync(path.join(directory, 'source-map.json'), JSON.stringify(result.sourceMap))
+      if (nativeJob.streamGraph) {
+        fs.writeFileSync(path.join(directory, 'selection-map.json'), JSON.stringify(graphSelectionMap(result.sourceMap, context.sourceFile)))
+      } else fs.writeFileSync(path.join(directory, 'source-map.json'), JSON.stringify(result.sourceMap))
       const extractStarted = Date.now()
+      let verified = false
+      let validationError: unknown
+      const validateOnce = () => {
+        if (verified || !overlap) return
+        verified = true
+        try { validateInputs() } catch (error) { validationError = error }
+      }
       const contract = await nativeStep(() =>
-        native.extract(context, nativeJob, env, directory, rawFile, nativeInput.length, sha(nativeInput), nativeInput, purpose)
-      )
+        native.extract(context, nativeJob, env, directory, rawFile, nativeInput.length, sha(nativeInput), nativeInput,
+          purpose, overlap ? validateOnce : undefined)
+      ).finally(() => {
+        // Older helpers and failures before dispatch still verify the input.
+        validateOnce()
+        if (validationError) throw validationError
+      })
       if (result.timings) result.timings.nativeExtractMs = Date.now() - extractStarted
+      if (contract.streamedBytes) result.nativeGraphStream = true
+      if (result.timings && contract.streamedBytes) {
+        result.timings.streamedGraphBytes = contract.streamedBytes
+        result.timings.streamedGraphUnits = 1
+      }
       if (result.timings && contract.usedExpandedPch) result.timings.expandedPchUnits = 1
       if (result.timings && contract.dumpTransfer) result.timings.dumpMetadataUnits = 1
       result.metadata = contract.metadata
@@ -460,22 +549,9 @@ async function prepareOnce(
     }
     if (result.dependencies.some((d) => dependencyCache.digest(d.file) !== d.sha256))
       throw new Error('Input dependencies changed during declaration analysis')
-    const environmentNames = [
-      'PATH',
-      'CPATH',
-      'C_INCLUDE_PATH',
-      'CPLUS_INCLUDE_PATH',
-      'SDKROOT',
-      'MACOSX_DEPLOYMENT_TARGET',
-    ]
-    const actualEnvironment = Object.fromEntries(
-      environmentNames.filter((name) => env[name] !== undefined).map((name) => [name, env[name]])
-    )
-    fs.writeFileSync(path.join(directory, 'compiler-environment.json'), JSON.stringify(actualEnvironment, null, 2))
-    result.artifactHash = sha(JSON.stringify([raw, context, actualEnvironment, result.compilerId, result.dependencies]))
     result.status = 'prepared'
     const declarations = path.join(directory, 'declarations.json')
-    if (native && nativeJob && nativeInput) {
+    if (native && nativeJob && nativeInput && !result.nativeGraphStream) {
       // Both paths are immutable artifacts of this one translation unit.
       // The native contract has already checked the exact JSON and digest.
       // Keep the public filename without duplicating every header declaration.
@@ -484,7 +560,7 @@ async function prepareOnce(
       } catch {
         fs.writeFileSync(declarations, JSON.stringify(result.metadata))
       }
-    } else {
+    } else if (!result.nativeGraphStream) {
       fs.writeFileSync(path.join(directory, 'source-map.json'), JSON.stringify(result.sourceMap))
       fs.writeFileSync(declarations, JSON.stringify(result.metadata))
     }
@@ -547,9 +623,13 @@ export async function preprocessUnit(
     result.timings.totalMs = totalMs
     if (native) Object.assign(result.timings, { nativeAttemptMs, fallbackMs })
   }
-  fs.writeFileSync(path.join(result.directory, 'prepared.json'), JSON.stringify({
-    ...result, text: undefined, metadata: undefined, unboundUast: undefined, unboundUastFile: undefined, nativeConstants: undefined,
-    nativeUnsupportedConstants: undefined,
-  }, null, 2))
+  // A streamed unit already has validated in-memory metadata. Avoid a second
+  // serialization of the entire location map just for the debug snapshot.
+  if (!result.nativeGraphStream || result.status !== 'prepared') {
+    fs.writeFileSync(path.join(result.directory, 'prepared.json'), JSON.stringify({
+      ...result, text: undefined, metadata: undefined, unboundUast: undefined, unboundUastFile: undefined,
+      nativeConstants: undefined, nativeUnsupportedConstants: undefined,
+    }, null, 2))
+  }
   return result
 }

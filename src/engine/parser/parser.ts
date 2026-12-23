@@ -39,7 +39,7 @@ interface LanguageParserConfig {
   /** 语言标识：'java' 或 ['js', 'javascript'] */
   language: string | string[]
   /** 分析单元类型 */
-  unit: 'file' | 'package'
+  unit: 'file' | 'package' | 'translation-unit'
   /** 是否支持增量解析 */
   supportsIncremental: boolean
   /** 文件匹配模式，使用 glob 模式 */
@@ -47,7 +47,11 @@ interface LanguageParserConfig {
   /** 单文件解析回调 */
   parseSingleFile?: (code: string, options: Record<string, any>) => any
   /** 项目解析回调 */
-  parseProject?: (rootDir: string, options: Record<string, any>) => Promise<any>
+  parseProject?: (
+    rootDir: string,
+    options: Record<string, any>,
+    sourceCodeCache?: Map<string, string[]>
+  ) => Promise<any>
 
   /**
    * 是否需要设置 loc.sourcefile（默认 true）
@@ -687,6 +691,18 @@ class BaseParser {
       needsSourcefile: true,
     })
 
+    // 项目级 C/C++ 使用编译数据库选定的编译单元，保留独立 c / cpp 的文件解析行为。
+    this.registry.register({
+      language: 'c-cpp',
+      unit: 'translation-unit',
+      supportsIncremental: false,
+      filePatterns: [],
+      parseProject: async (_rootDir, options, sourceCodeCache) => {
+        const { parseTranslationProject } = require('./c-family/translation-project')
+        return parseTranslationProject(options, sourceCodeCache)
+      },
+    })
+
     // 注册 C 解析器（tree-sitter-c，头文件与源文件一起解析）
     this.registry.register({
       language: 'c',
@@ -812,6 +828,9 @@ class BaseParser {
     let result: any
 
     switch (config.unit) {
+      case 'translation-unit':
+        // Already bound by the compiler. Streaming avoids a second annotation pass and preserves node IDs.
+        return config.parseProject!(rootDir, options, sourceCodeCache)
       case 'file': {
         if (config.parseAsFiles === false) {
           result = await config.parseProject!(rootDir, options)

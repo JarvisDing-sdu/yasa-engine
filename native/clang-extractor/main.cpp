@@ -32,6 +32,7 @@ struct Options {
   fs::path input, output, context, map, models, driver, prefix;
   size_t prefixBody = 0, prefixEnd = 0;
   yasa::MetadataUse use = yasa::MetadataUse::Full;
+  bool streamGraph = false;
   std::vector<std::string> flags;
 };
 
@@ -42,6 +43,7 @@ json::Object capabilities() {
                       {"expandedPch", true},
                       {"expandedCppPch", true},
                       {"compactGraph", true},
+                      {"streamGraph", true},
                       {"dumpMetadata", true},
                       {"clangVersion", clang::getClangFullVersion()},
                       {"llvmVersion", LLVM_VERSION_STRING},
@@ -50,7 +52,7 @@ json::Object capabilities() {
                       {"resourceDir", YASA_RESOURCE_DIR}};
 }
 
-Options arguments(int argc, char **argv) {
+Options arguments(int argc, char **argv, bool serving = false) {
   Options o;
   int i = 1;
   for (; i < argc; ++i) {
@@ -58,6 +60,12 @@ Options arguments(int argc, char **argv) {
     if (name == "--") {
       ++i;
       break;
+    }
+    if (name == "--stream-graph") {
+      if (!serving || o.streamGraph)
+        throw std::runtime_error("--stream-graph requires a single request flag in server mode");
+      o.streamGraph = true;
+      continue;
     }
     if (name == "--compact-graph" || name == "--uast-dump") {
       if (o.use != yasa::MetadataUse::Full)
@@ -89,6 +97,8 @@ Options arguments(int argc, char **argv) {
     else
       throw std::runtime_error("unknown option " + name);
   }
+  if (o.streamGraph && o.use != yasa::MetadataUse::Graph)
+    throw std::runtime_error("--stream-graph requires --compact-graph");
   if (o.input.empty() || o.output.empty() || o.context.empty() ||
       o.map.empty() || !o.driver.is_absolute())
     throw std::runtime_error(
@@ -144,6 +154,36 @@ json::Object digestFile(const fs::path &p) {
                       {"sha256", llvm::toHex(hash.final(), true)}};
 }
 
+// Count and hash exactly the UTF-8 bytes sent to the resident client. The
+// manifest sizes delimit the three payloads inside the existing NUL frame.
+class GraphPayload final : public llvm::raw_ostream {
+  llvm::SHA256 hash;
+  uint64_t bytes = 0;
+
+  void write_impl(const char *data, size_t size) override {
+    hash.update(llvm::StringRef(data, size));
+    llvm::outs().write(data, size);
+    bytes += size;
+  }
+  uint64_t current_pos() const override { return bytes; }
+
+public:
+  GraphPayload() { SetBufferSize(65536); }
+  ~GraphPayload() override { flush(); }
+  json::Object finish() {
+    *this << '\n';
+    flush();
+    return json::Object{{"size", static_cast<int64_t>(bytes)},
+                        {"sha256", llvm::toHex(hash.final(), true)}};
+  }
+};
+
+json::Object streamJson(json::Value value) {
+  GraphPayload out;
+  out << value;
+  return out.finish();
+}
+
 struct Extraction {
   const Options &options;
   const json::Array &sourceMap;
@@ -153,6 +193,7 @@ struct Extraction {
   bool done = false;
   std::unique_ptr<llvm::MemoryBuffer> original;
   json::Object unsupportedConstants;
+  json::Object streamedFiles;
 
   void extract(clang::ASTContext &ctx, const std::string &resource) {
     auto &sm = ctx.getSourceManager();
@@ -171,20 +212,34 @@ struct Extraction {
       throw std::runtime_error("compiler resource directory mismatch: " +
                                resourceDir);
     auto collected = yasa::collectMetadata(ctx, options.prefix.string(), options.use);
-    const auto tree = options.output / "tree.json";
-    std::error_code ec;
-    llvm::raw_fd_ostream file(tree.string(), ec);
-    if (ec)
-      throw std::runtime_error(ec.message());
-    yasa::writeSelectedTree(ctx, sourceMap, source, collected.metadata,
-                            models, file, options.prefix.string(), options.use);
-    file << '\n';
-    file.close();
-    if (file.has_error())
-      throw std::runtime_error("write failed: " + tree.string());
-    writeJson(options.output / "metadata.json", std::move(collected.metadata));
-    writeJson(options.output / "constants.json",
-              std::move(collected.constants));
+    auto writeTree = [&](llvm::raw_ostream &out) {
+      yasa::writeSelectedTree(ctx, sourceMap, source, collected.metadata,
+                              models, out, options.prefix.string(), options.use, options.streamGraph);
+    };
+    if (options.streamGraph) {
+      GraphPayload tree;
+      writeTree(tree);
+      streamedFiles["tree.json"] = tree.finish();
+      streamedFiles["metadata.json"] = streamJson(std::move(collected.metadata));
+      streamedFiles["constants.json"] = streamJson(std::move(collected.constants));
+      llvm::outs().flush();
+      if (llvm::outs().has_error())
+        throw std::runtime_error("failed to stream native graph");
+    } else {
+      const auto tree = options.output / "tree.json";
+      std::error_code ec;
+      llvm::raw_fd_ostream file(tree.string(), ec);
+      if (ec)
+        throw std::runtime_error(ec.message());
+      writeTree(file);
+      file << '\n';
+      file.close();
+      if (file.has_error())
+        throw std::runtime_error("write failed: " + tree.string());
+      writeJson(options.output / "metadata.json", std::move(collected.metadata));
+      writeJson(options.output / "constants.json",
+                std::move(collected.constants));
+    }
     unsupportedConstants = std::move(collected.unsupportedConstants);
     done = true;
   }
@@ -309,10 +364,15 @@ int run(const Options &o) {
   manifest["complete"] = true;
   manifest["unsupportedReasons"] = json::Array{};
   manifest["unsupportedConstants"] = std::move(state.unsupportedConstants);
-  json::Object outputs;
-  for (const char *name : {"tree.json", "metadata.json", "constants.json"})
-    outputs[name] = digestFile(o.output / name);
-  manifest["files"] = std::move(outputs);
+  if (o.streamGraph) {
+    manifest["files"] = std::move(state.streamedFiles);
+  } else {
+    manifest.erase("streamGraph");
+    json::Object outputs;
+    for (const char *name : {"tree.json", "metadata.json", "constants.json"})
+      outputs[name] = digestFile(o.output / name);
+    manifest["files"] = std::move(outputs);
+  }
   writeJson(o.output / "manifest.tmp", std::move(manifest));
   fs::rename(o.output / "manifest.tmp", o.output / "manifest.json");
   return 0;
@@ -341,7 +401,7 @@ int main(int argc, char **argv) {
         }
         std::vector<char *> args;
         for (auto &v : storage) args.push_back(v.data());
-        run(arguments(static_cast<int>(args.size()), args.data()));
+        run(arguments(static_cast<int>(args.size()), args.data(), true));
         llvm::outs() << '\0';
         llvm::outs().flush();
       }

@@ -1,3 +1,4 @@
+import { PublishedLayouts } from '../engine/parser/c-family/c-graph-layout'
 import { parentPort, workerData } from 'node:worker_threads'
 import * as fs from 'node:fs'
 import { indexUnitSymbols, resolveLibraryBinding, type FamilySymbol } from '../engine/parser/c-family/symbol-index'
@@ -14,6 +15,7 @@ import { prepareGraphUast, parsePreparedUnit } from '../engine/parser/c-family/c
 import retainLibraryBodies from '../engine/parser/c-family/library-bodies'
 import { collectRuleEntrypoints, type RuleEntrypoint } from '../engine/parser/c-family/rule-config'
 
+const layouts = new Map<string, PublishedLayouts>()
 const settings: CompilerSettings = workerData
 const port = parentPort!
 const versions = new CompilerVersionCache()
@@ -37,7 +39,8 @@ const native = new NativeExtractorSession(
     },
     close() {},
   },
-  settings.graphOnly
+  settings.graphOnly,
+  settings.leanGraph
 )
 
 async function run(job: CompilerMessage): Promise<CompilerResults[keyof CompilerResults]> {
@@ -53,7 +56,7 @@ async function run(job: CompilerMessage): Promise<CompilerResults[keyof Compiler
         directory,
         undefined,
         dependencyCache,
-        (prepared, raw, root) => prepareGraphUast(prepared, raw, root, models, settings.budget, true),
+        (prepared, raw, root) => prepareGraphUast(prepared, raw, root, models, settings.budget, true, settings.functionSummaries),
         versions,
         native
       )
@@ -63,8 +66,8 @@ async function run(job: CompilerMessage): Promise<CompilerResults[keyof Compiler
         const started = Date.now()
         index = indexUnitSymbols(unit)
         if (unit.timings) unit.timings.symbolIndexMs = Date.now() - started
-        // The metadata on disk stays complete. After wrapper selection and
-        // indexing only bound positions and global-init diagnostics are used
+        // After wrapper selection and indexing, only bound positions and
+        // global-init diagnostics are used
         // by the private Clang graph handoff. Do not pin per-TU locals or the
         // compiler's constant table while waiting for the other units.
         const metadata = unit.metadata!
@@ -100,7 +103,15 @@ async function run(job: CompilerMessage): Promise<CompilerResults[keyof Compiler
       const { unit, symbols } = input
       let i = 0
       for (const symbol of symbols.values()) resolveLibraryBinding(symbol, !!external[i++])
-      const { ast, prepared, ...parsed } = await parsePreparedUnit(unit, symbols, 'clang', true)
+      // Parse requests for a given slot retain profile order. Each domain
+      // owns an independent first-definition index, even if jobs interleave.
+      const domain = unit.context.domainId
+      let published = layouts.get(domain)
+      if (!published && settings.functionSummaries) layouts.set(domain, published = new PublishedLayouts())
+      const { ast, prepared, ...parsed } = await parsePreparedUnit(
+        unit, symbols, 'clang', true, settings.graphCache, settings.functionSummaries, published
+      )
+      if (ast && parsed.status !== 'failed') published?.publish(ast)
       pending.delete(unitId)
       const entrypoints: RuleEntrypoint[] = []
       if (collectEntries && ast) collectRuleEntrypoints(ast, entrypoints)

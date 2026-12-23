@@ -18,6 +18,7 @@
 namespace yasa {
 struct ProjectCache {
   bool compactRanges = false;
+  bool compactCDeclarations = false;
   llvm::StringRef expandedPrefix;
   llvm::DenseMap<const void *, std::string> types;
   llvm::DenseMap<unsigned, std::string> points;
@@ -297,8 +298,91 @@ public:
     });
   }
 
+  // Only a complete top-level C enum whose values are all resolved can be
+  // projected away by the graph converter. Check the whole declaration first.
+  // Keep initializer absence and each ID, even when several values coincide.
+  bool emitGraphEnum(const clang::Decl *decl) {
+    if (!cache.compactCDeclarations) return false;
+    const auto *enumeration = llvm::dyn_cast<clang::EnumDecl>(decl);
+    if (!enumeration || !enumeration->isCompleteDefinition() || enumeration->isImplicit() ||
+        enumeration->isInvalidDecl() || enumeration->hasAttrs() ||
+        ctx.getLocalCommentForDeclUncached(enumeration)) return false;
+    int64_t next = 0;
+    for (const auto *member : enumeration->decls()) {
+      const auto *item = llvm::dyn_cast<clang::EnumConstantDecl>(member);
+      if (!item || !item->getIdentifier() || item->isImplicit() || item->isInvalidDecl() ||
+          item->hasAttrs() || ctx.getLocalCommentForDeclUncached(item)) return false;
+      const auto &value = item->getInitVal();
+      // Leave wide values and intervening casts to the normal AST visitor.
+      if (value.isSigned() ? !value.isSignedIntN(32) : !value.isIntN(31)) return false;
+      if (const auto *expr = item->getInitExpr()) {
+        const auto *constant = llvm::dyn_cast<clang::ConstantExpr>(expr);
+        if (!constant || constant->getResultAPValueKind() != clang::APValue::Int ||
+            llvm::APSInt::compareValues(value, constant->getResultAsAPSInt())) return false;
+      } else if (next != value.getExtValue()) {
+        return false;
+      }
+      next = value.getExtValue() + 1;
+    }
+    AddChild([this, enumeration] {
+      Visit(static_cast<const clang::Decl *>(enumeration));
+      JOS.attributeArray("inner", [&] {
+        for (const auto *item : enumeration->enumerators()) {
+          JOS.object([&] {
+            JOS.attribute("kind", "EnumConstantDecl");
+            JOS.attribute("id", "0x" + llvm::utohexstr(reinterpret_cast<uintptr_t>(item), true));
+            JOS.attribute("name", item->getName());
+            if (item->getInitExpr()) {
+              JOS.attributeArray("inner", [&] {
+                JOS.object([&] {
+                  JOS.attribute("kind", "ConstantExpr");
+                  JOS.attribute("value", std::to_string(item->getInitVal().getExtValue()));
+                });
+              });
+            }
+          });
+        }
+      });
+    });
+    return true;
+  }
+
+  // Types and members in a preprocessed C file need three token
+  // positions, but no repeated include stack. TS resolves the byte offsets
+  // against the original source map. Keep the upstream kind-specific visitor
+  // for names, types, bit fields and the usual children.
+  bool compactDeclaration(const clang::Decl *decl) {
+    if (!cache.compactCDeclarations || !decl ||
+        !llvm::isa<clang::FieldDecl, clang::EnumConstantDecl, clang::RecordDecl,
+                   clang::EnumDecl, clang::TypedefDecl>(decl) ||
+        decl->isImplicit() || decl->isInvalidDecl() || decl->getPreviousDecl() ||
+        decl->getLexicalDeclContext() != decl->getDeclContext())
+      return false;
+    const auto &sm = ctx.getSourceManager();
+    for (auto loc : {decl->getLocation(), decl->getBeginLoc(), decl->getEndLoc()})
+      if (!loc.isValid() || loc.isMacroID() || !sm.isWrittenInMainFile(loc)) return false;
+
+    auto position = [&](llvm::StringRef key, clang::SourceLocation loc) {
+      JOS.attributeObject(key, [&] {
+        JOS.attribute("offset", sm.getFileOffset(loc));
+        JOS.attribute("tokLen", clang::Lexer::MeasureTokenLength(loc, sm, ctx.getLangOpts()));
+      });
+    };
+    JOS.attribute("id", "0x" + llvm::utohexstr(reinterpret_cast<uintptr_t>(decl), true));
+    JOS.attribute("kind", std::string(decl->getDeclKindName()) + "Decl");
+    position("loc", decl->getLocation());
+    JOS.attributeObject("range", [&] {
+      position("begin", decl->getBeginLoc());
+      position("end", decl->getEndLoc());
+    });
+    if (decl->isUsed()) JOS.attribute("isUsed", true);
+    else if (decl->isReferenced()) JOS.attribute("isReferenced", true);
+    clang::ConstDeclVisitor<clang::JSONNodeDumper>::Visit(decl);
+    return true;
+  }
+
   void Visit(const clang::Decl *decl) {
-    clang::JSONNodeDumper::Visit(decl);
+    if (!compactDeclaration(decl)) clang::JSONNodeDumper::Visit(decl);
     if (const auto *field = llvm::dyn_cast_or_null<clang::FieldDecl>(decl);
         field && field->isAnonymousStructOrUnion())
       JOS.attribute("yasaAnonymousField", true);

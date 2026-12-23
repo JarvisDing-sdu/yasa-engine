@@ -5,8 +5,8 @@ import * as os from 'os'
 import { execFile } from 'child_process'
 import { once } from 'events'
 import { promisify } from 'util'
+import type { OptionValues } from 'commander'
 import { deepJsonChunks } from '../util/deep-json'
-import { Command } from 'commander'
 import { readCompilationDatabase, resolveLanguage } from '../engine/parser/c-family/compilation-database'
 import { selectBuildContexts } from '../engine/parser/c-family/build-selection'
 import type * as CBuilder from '../engine/parser/c-family/c-family-ast-builder'
@@ -239,39 +239,28 @@ export async function dumpEntry(context: BuildContext, session: DumpSession, rep
   }
 }
 
-/** The unified entry defaults to route B. Keep the legacy export flags for older reports. */
-export async function runCompilerDumpCLI(args: string[]): Promise<void> {
-  const program = new Command().exitOverride()
-  program
-    .requiredOption('--sourcePath <file>')
-    .requiredOption('--language <language>')
-    .option('--dumpAST')
-    .option('--dumpAllAST')
-    .option('--compileCommands <file>')
-    .option('--buildProfile <file>')
-    .option('--workerCount <number>')
-    .option('--astBackend <backend>')
-    .option('--nativeExtractor <mode>')
-    .option('--nativeExtractorPath <file>')
-    .option('--cAstBackend <backend>')
-    .option('--cCompileCommands <file>')
-    .option('--cCompileEntry <id>')
-    .option('--report <file>')
-    .option('--single')
+/**
+ * Export the selected units with the shared Engine options.
+ * @param opts Parsed CLI values, including legacy export aliases.
+ * @returns {Promise<void>} Resolves once all compiler workers have closed.
+ */
+export async function exportCompilerAst(opts: OptionValues): Promise<void> {
   let native: NativeExtractorSession | undefined
   let pool: CompilerPool | undefined
   try {
-    program.parse(args, { from: 'user' })
-    const opts = program.opts()
-    const unified = opts.language === 'c-cpp'
+    if (!opts.sourcePath) throw new Error('Expected --sourcePath <file or directory>')
+    const mixed = opts.language === 'c-cpp'
+    const unified = mixed || Boolean(opts.compileCommands)
     const backend = opts.astBackend ?? opts.cAstBackend ?? (unified ? 'clang' : 'tree-sitter')
     if (!['tree-sitter', 'clang'].includes(backend)) throw new Error('Unknown --cAstBackend or --astBackend')
-    if (!unified && !['c', 'cpp'].includes(opts.language)) throw new Error('--language must be c-cpp, c or cpp')
+    if (!mixed && !['c', 'cpp'].includes(opts.language)) throw new Error('--language must be c-cpp, c or cpp')
     if (opts.compileCommands && opts.cCompileCommands) throw new Error('Specify only one compilation database')
     if (opts.cAstBackend && opts.astBackend) throw new Error('Specify only one AST backend')
     if (backend !== 'clang' && (opts.nativeExtractorPath || (opts.nativeExtractor && opts.nativeExtractor !== 'off')))
       throw new Error('Native extraction requires --astBackend clang')
-    const workers = compilerWorkers(opts.workerCount ?? (unified ? undefined : '1'))
+    const workers = compilerWorkers(
+      opts.workerCount === '0' ? undefined : (opts.workerCount ?? (unified ? undefined : '1'))
+    )
     const source = fs.realpathSync(path.resolve(opts.sourcePath))
     if (!!opts.dumpAST === !!opts.dumpAllAST) throw new Error('Choose exactly one of --dumpAST or --dumpAllAST')
     const sourceIsDirectory = fs.statSync(source).isDirectory()
@@ -292,7 +281,7 @@ export async function runCompilerDumpCLI(args: string[]): Promise<void> {
     const distinct = [...new Map(matches.map((entry) => [entry.entryId, entry])).values()]
     const selected = distinct.filter((entry) =>
       opts.dumpAllAST
-        ? unified || resolveLanguage(entry) === opts.language
+        ? mixed || resolveLanguage(entry) === opts.language
         : !opts.cCompileEntry || opts.cCompileEntry === entry.entryId
     )
     if (!opts.dumpAllAST && selected.length !== 1)
@@ -300,7 +289,7 @@ export async function runCompilerDumpCLI(args: string[]): Promise<void> {
         `Expected exactly one matching compile command; found ${selected.length}. Use --cCompileEntry with an entry ID. Available IDs: ${distinct.map((e) => e.entryId).join(', ') || '(none)'}`
       )
     if (!selected.length) throw new Error('No matching compilation entries')
-    if (!unified && resolveLanguage(selected[0]) !== opts.language)
+    if (!mixed && resolveLanguage(selected[0]) !== opts.language)
       throw new Error(`Compile command language does not match --language ${opts.language}`)
     // A shared entry has identical flags and environment in all link domains.
     // Dump it once. Different macro configurations always have different IDs.
@@ -380,7 +369,6 @@ export async function runCompilerDumpCLI(args: string[]): Promise<void> {
     })
     process.exitCode = results.some((result) => result.exitCode !== 0) ? 2 : 0
   } catch (error: any) {
-    if (error.code === 'commander.helpDisplayed') { process.exitCode = 0; return }
     console.error(`Compiler AST export failed: ${error.message}`)
     process.exitCode = 2
   } finally {

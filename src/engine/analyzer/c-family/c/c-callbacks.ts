@@ -167,7 +167,11 @@ export class CCallbackIndex {
             : undefined
         this.fromInitializer(this.types.keyInitializer(node.init, node.varType), node.varType, file, 0, object)
       }
-      for (const [key, child] of Object.entries(node)) if (!SKIP_KEYS.has(key)) walk(child, owner)
+      for (const key in node) {
+        if (SKIP_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(node, key)) continue
+        const child = node[key]
+        if (child && typeof child === 'object') walk(child, owner)
+      }
     }
     walk(unit?.body)
   }
@@ -341,7 +345,7 @@ export class CCallbackIndex {
    * @param node - 表达式
    * @returns `struct名.字段名`；不是已知 struct 的字段访问时为 undefined
    */
-  private fieldKey(node: any): string | undefined {
+  fieldKey(node: any): string | undefined {
     if (node?.type !== 'MemberAccess' || node.computed || !node.property?.name) return undefined
     const field = this.typedFieldKey(node)
     if (field) return field

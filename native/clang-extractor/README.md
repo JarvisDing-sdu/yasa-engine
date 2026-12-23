@@ -58,6 +58,18 @@ Run from the translation unit’s compilation directory. The caller supplies the
 | `constants.json` | Supported compiler-evaluated constants keyed by the compiler symbol. Values use decimal strings or booleans. |
 | `manifest.json` | Compiler and effective target, unit/language/source identity, exact input size and SHA-256, output sizes and SHA-256, and unsupported-value reasons. This file is published last. |
 
+When `--capabilities` reports both `compactGraph` and `streamGraph`, a
+resident client can request `--compact-graph --stream-graph`. A successful
+response contains the UTF-8 JSON bytes for the tree, metadata and constants
+in that order, followed by the usual NUL terminator. The helper publishes
+`manifest.json` with `streamGraph: true` before terminating the response.
+Each entry in `files` describes a slice of the response, including its
+trailing newline. Only the manifest is written in the output directory.
+The client checks the total byte budget, individual lengths and SHA-256
+digests. For ordinary C fields and enumerators, locations can contain only
+byte offsets and token lengths. The client resolves these using its full
+source map. The standalone protocol is unchanged.
+
 A successful helper process certifies the artifact contract. YASA still performs cross-unit symbol binding, rule binding, status propagation, call-graph construction and taint analysis. An unsupported conversion can therefore remain `partial` on either backend. The consumer validates the manifest and artifacts before using them. In `auto` mode a native failure or an unrepresentable requested constant retries the CLI from the original input. In `required` mode the same failure is reported for the TU. External PCH/module inputs and payloads over the consumer's validation budget also require the CLI. Source and dependency changes are scan failures.
 
 For a successful native TU, `analysis-manifest.json` records `frontend.actual = "native"` and `frontend.constantProducer = "clang-ast-apvalue"`. The UAST retains its historical `valueSource` encoding for compiler-supplied template constants. Use the TU metadata to identify the actual producer. The native resolver consumes checked APSInt values directly without an IR-dump subprocess.

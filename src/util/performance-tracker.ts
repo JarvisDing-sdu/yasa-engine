@@ -1084,6 +1084,13 @@ class PerformanceTracker {
     }
   }
 
+  /** Number of completed instruction events, including repeated visits. */
+  instructionCount(): number {
+    let total = 0
+    for (const count of this.instructionStats.instructionCounts.values()) total += count
+    return total
+  }
+
   /**
    * 结束指令执行并更新统计（默认开启，总是更新计数；详细统计时才更新时间）
    * @param node - AST 节点（包含 type 属性）

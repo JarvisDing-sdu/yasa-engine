@@ -4,8 +4,18 @@ import CppAnalyzer = require('./cpp/cpp-analyzer')
 import type { CallInfo } from '../common/call-args'
 import { FunctionValue } from '../common/value/function'
 import { methodKey } from './c/c-callbacks'
+import { summaryFieldIdentity } from './c/c-summary-memory'
+import TaggedDispatch from './c/c-summary-dispatch'
+import { SummaryTables } from './c/c-summary-tables'
+import { CSummaryPool } from './c/c-summary-pool'
+import { solveSummaries, type FunctionSummary, type SummaryCall } from './c/c-function-summary'
+import replayAmbiguous from './c/c-summary-demand'
+import { isCLayout } from '../../parser/c-family/c-graph-layout'
+import type { TranslationProject } from '../../parser/c-family/translation-project'
 
-const AstUtil = require('../../../util/ast-util')
+const Parser = require('../../parser/parser')
+const EntryPoint = require('../common/entrypoint/entrypoint')
+const { ENGIN_START_FUNCALL } = require('../../../util/constant')
 const { lodashCloneWithTag } = require('../../../util/clone-util')
 
 // An inline getter can occur in hundreds of compilation units. Retain its
@@ -50,6 +60,10 @@ function readOnlyExpression(node: any): boolean {
 /** One instance contains exactly one selected link domain. */
 class CFamilyAnalyzer extends CppAnalyzer {
   protected override languageId: string = 'cpp'
+
+  get graphTypes() {
+    return this.types
+  }
 
   private staticKeys = new Set<string>()
 
@@ -242,30 +256,196 @@ class CFamilyAnalyzer extends CppAnalyzer {
     return selected
   }
 
+  private dispatch?: TaggedDispatch
+
+  private summaryTables?: SummaryTables
+  private summarySites?: Map<string, any>
+  private summaryRows?: FunctionSummary[]
+
+  /** Use the standard callgraph checker for all graph nodes, edges and source locations. */
+  makeSummaryGraph(emit: (site: any, caller: any, target: any) => void): void {
+    const sites = this.summarySites
+    const rows = this.summaryRows
+    if (!sites || !rows) throw new Error('Missing prepared C function summaries')
+    const stats = this.options.cFamilySummaryStats
+    const start = Date.now()
+    const names = (node: any): string[] =>
+      this.callbacks.candidatesFor(node).map((candidate: { name: string }) => candidate.name)
+    const exactRead = (node: any) =>
+      this.summaryTables?.read(node, this.types) ||
+      this.dispatch?.read(
+        node,
+        (n) => this.callbacks.fieldKey(n),
+        names,
+        (t, member) => this.summaryTables?.member(t, member, this.types)
+      )
+    const solve = (limits?: Map<SummaryCall, Set<string>>) =>
+      solveSummaries(
+        rows,
+        (hash) => {
+          const field = sites.get(hash)
+          const exact = exactRead(field)
+          const name = field?.property?.name
+          if (exact) return { candidates: exact, exact: true, name }
+          const key = this.callbacks.fieldKey(field) || summaryFieldIdentity(field)
+          const pointerValue = /\*\s*(?:const\s*)?$/.test(field?._meta?.clang?.type || '')
+          const overwritten = pointerValue && this.summaryTables?.invariants.mayOverwrite(field, key)
+          return { name, key: key && 'field:' + key, pointerValue, overwritten, candidates: names(field) }
+        },
+        (hash) => {
+          let node = sites.get(hash)?.callee
+          while (node?.type === 'DereferenceExpression' || node?.type === 'CastExpression')
+            node = node.argument || node.expression
+          return exactRead(node) || names(node)
+        },
+        limits
+      )
+    const initial = solve()
+    const solveMs = Date.now() - start
+    let direct = 0
+    let indirect = 0
+    let unresolved = 0
+    let internalTargets = 0
+    let externalTargets = 0
+    // A shared inline definition may have one link key but several UAST
+    // bodies. Attribute each site's caller to its own declaration instance.
+    const byHash = new Map<string, any>()
+    for (const f of Object.values<any>(this.topScope.context.funcs)) {
+      const hash = f.ast?.fdef?._meta?.nodehash
+      if (hash) byHash.set(hash, f)
+    }
+    const proof = replayAmbiguous(
+      rows,
+      initial.resolved,
+      sites,
+      (hash) => byHash.get(hash)?.ast?.fdef,
+      this.dispatch!,
+      (field) => this.callbacks.fieldKey(field)
+    )
+    // Filter at bind time, before a discarded callee can pass its arguments
+    // or return facts to downstream sites. Most domains need no second solve.
+    const { resolved, facts, constraints } = proof.limits.size ? solve(proof.limits) : initial
+    const refinedAt = Date.now()
+    const seen = new Set<string>()
+    for (const row of rows) {
+      if (row.key.startsWith('global:')) continue
+      const caller = byHash.get(row.hash)
+      if (!caller || caller.ast?.fdef?._meta?.nodehash !== row.hash)
+        throw new Error('Missing C summary definition for ' + row.key)
+      const def = caller.ast.fdef
+      seen.add(row.hash)
+      emit(def, undefined, caller)
+      for (const call of row.calls) {
+        const node = sites.get(call.site)
+        if (!node?.loc) throw new Error('Missing C summary call site ' + call.site)
+        this.astManager.register(node)
+        if (call.callee.startsWith('@')) direct++
+        else indirect++
+        const targets = resolved.get(call)!
+        if (!targets.size) {
+          // Keep the call site visible without inventing a project definition.
+          ++unresolved
+          emit(node, caller, { qid: caller.qid + '.<indirect:' + call.site + '>' })
+        }
+        for (const key of targets) {
+          const target = this.compilerFunctions.get(key)
+          if (target) internalTargets++
+          else externalTargets++
+          emit(node, caller, target || { qid: caller.qid + '.' + key })
+        }
+      }
+    }
+    Object.assign(stats, {
+      functions: seen.size,
+      direct,
+      indirect,
+      unresolved,
+      internalTargets,
+      externalTargets,
+      constraints,
+      facts,
+      solveMs: refinedAt - start,
+      emitMs: Date.now() - refinedAt,
+      replay: { ...proof.stats, initialSolveMs: solveMs, rerun: !!proof.limits.size },
+    })
+    this.summaryRows = undefined
+    this.summarySites = undefined
+    this.dispatch = undefined
+    this.summaryTables = undefined
+  }
+
   /**
    * Register each already-prepared translation unit in its own module.
    * @param directory
    */
   override async scanModules(directory: string): Promise<void> {
     this.recordProgress('scan-start', { directory })
-    const units = this.options.cFamilyUnits
-    if (!Array.isArray(units) || !units.length) throw new Error('Missing prepared C-family units')
-    for (const unit of units) {
-      for (const dependency of unit.dependencies) {
-        if (!this.sourceCodeCache.has(dependency.file)) {
-          this.sourceCodeCache.set(dependency.file, fs.readFileSync(dependency.file, 'utf8').split('\n'))
+    const parsed: TranslationProject = await Parser.parseProject(
+      directory,
+      { ...this.options, language: 'c-cpp' },
+      this.sourceCodeCache
+    )
+    // CTypeIndex keeps the first typedef and record per name. Drop only
+    // subsequent inert declarations from this private reader before parent
+    // links retain their entire layout. Preserve executable declarations.
+    const typedefs = new Set<string>()
+    const records = new Set<string>()
+    const project = (tree: any, file: string) => {
+      if (tree.type !== 'CompileUnit' || !Array.isArray(tree.body)) return
+      tree.body = tree.body.filter((node: any) => {
+        const alias = node?.type === 'Noop' && node._meta?.typedef?.name
+        if (alias && !node._meta.goto) {
+          if (typedefs.has(alias)) return false
+          typedefs.add(alias)
+        } else if (node?.type === 'ClassDefinition' && node.id?.name) {
+          if (records.has(node.id.name) && isCLayout(node, true)) return false
+          records.add(node.id.name)
         }
+        return true
+      })
+      this.options.cFamilyRootExecutor?.project?.(tree, file)
+    }
+    const leanC = this.options.cFamilyLeanGraph && parsed.cOnly
+    const pool = this.options.cgAlgo === 'SUMMARY'
+      ? new CSummaryPool(this.options.cFamilySummaryWorkers, parsed.unitCount)
+      : undefined
+    if (pool) {
+      this.summarySites = new Map()
+      this.summaryTables = new SummaryTables()
+      this.dispatch = new TaggedDispatch()
+    }
+    const record = (node: any) => {
+      this.dispatch!.record(node)
+      this.summaryTables!.record(node)
+      if (node.type === 'CallExpression' || node.type === 'MemberAccess')
+        this.summarySites!.set(node._meta.nodehash, node)
+    }
+    try {
+      // One analyzer per domain. Even when the compiler finishes out of order,
+      // module registration and all subsequent interpretation stay ordered.
+      const prepare = (tree: any, file: string, json: string) => {
+        project(tree, file)
+        pool?.project(tree, json)
       }
-      this.sourceCodeCache.set(unit.moduleFile, fs.readFileSync(unit.projectTextFile, 'utf8').split('\n'))
-      this.unitLanguage.set(unit.moduleFile, unit.language)
-      this.languageId = unit.language
-      this.graphTransfer = !!unit.graphTransfer
-      const json = fs.readFileSync(unit.astFile, 'utf8')
-      const ast = unit.graphTransfer ? AstUtil.readGraphAst(json, unit.moduleFile) : JSON.parse(json)
-      if (!unit.graphTransfer) AstUtil.annotateAST(ast, { skipSourcefile: true })
-      this.recordProgress('unit-start', { file: unit.moduleFile })
-      this.processModule(ast, unit.moduleFile)
-      this.recordProgress('unit-complete', { file: unit.moduleFile })
+      const modules = parsed.modules({
+        project: pool || leanC ? prepare : undefined,
+        visit: pool ? record : undefined,
+      })
+      for await (const { ast, moduleFile, language, graphTransfer } of modules) {
+        this.unitLanguage.set(moduleFile, language)
+        this.languageId = language
+        this.graphTransfer = graphTransfer
+        this.recordProgress('unit-start', { file: moduleFile })
+        this.processModule(ast, moduleFile)
+        this.recordProgress('unit-complete', { file: moduleFile })
+      }
+      if (pool) {
+        const { summaries, workers, peak } = await pool.finish()
+        this.summaryRows = summaries
+        this.options.cFamilySummaryStats = { workers, peak }
+      }
+    } finally {
+      if (pool) await pool.close()
     }
     for (const closure of Object.values<any>(this.topScope.context.funcs)) {
       const def = closure.ast?.fdef
@@ -316,21 +496,31 @@ class CFamilyAnalyzer extends CppAnalyzer {
     return /^[0-9a-f]{64}$/.test(stem) ? 'units/' + stem : super.moduleScopeId(file)
   }
 
+  // The compile-unit prepass already created and registered this closure.
+  // Reusing it for the same C definition avoids overload matching and cloning
+  // a pending __preprocess flag, which would dispatch the definition again.
+  createFuncScope(node: any, scope: any): any {
+    if (this.options?.cgAlgo === 'SUMMARY' && this.languageId === 'c' && this.graphTransfer &&
+        !this.preprocessState && scope?.isCModule && node.parent?.type === 'CompileUnit' &&
+        node.body && node.id?.name && !node._meta?.conditional && !node._meta?.decorators) {
+      const name = node.id.name
+      const existing = Object.prototype.hasOwnProperty.call(scope.value, name) && scope.value[name]
+      if (existing?.vtype === 'fclos' && existing.parent === scope && existing.ast?.fdef === node &&
+          existing.overloaded?.length === 1 && existing.overloaded.get(0) === node) {
+        existing.__preprocess = false
+        return existing
+      }
+    }
+    return super.createFuncScope(node, scope)
+  }
+
   override processCompileUnit(scope: any, node: any, state: any): any {
     // CTypeIndex and CCallbackIndex have already read the complete tree. A
     // field-only C tag describes a layout, not an object: declaring it runs
     // neither a field initializer nor a method. Never project C++ classes.
     if (this.languageId === 'c' && this.graphTransfer && Array.isArray(node.body)) {
-      const body = node.body.filter(
-        (item: any) =>
-          item?.type !== 'Noop' &&
-          !(
-            item?.type === 'ClassDefinition' &&
-            item._meta?.clang?.kind === 'RecordDecl' &&
-            Array.isArray(item.body) &&
-            item.body.every((field: any) => field?.type === 'VariableDeclaration' && !field.init)
-          )
-      )
+      const nested = this.options.cFamilyLeanGraph === true
+      const body = node.body.filter((item: any) => item?.type !== 'Noop' && !isCLayout(item, nested))
       if (body.length !== node.body.length) return super.processCompileUnit(scope, { ...node, body }, state)
     }
     return super.processCompileUnit(scope, node, state)
@@ -372,6 +562,14 @@ class CFamilyAnalyzer extends CppAnalyzer {
     }
   }
 
+  // A target found in the shard's symbol table can be shadowed by a
+  // different definition when all translation units have been linked.
+  matchesGraphCallee(key: string, uuid: string, hash: string): boolean {
+    const selected = this.compilerFunctions.get(key)
+    return !!selected && selected.uuid === uuid && selected.ast?.fdef?._meta?.nodehash === hash &&
+      !selected.runtime?.execute && !(selected.overloaded?.length > 1) && !this.hasGraphOutputs(selected.ast.fdef)
+  }
+
   /**
    * Resolve compiler-bound globals in the link-domain scope.
    * @param scope
@@ -390,7 +588,7 @@ class CFamilyAnalyzer extends CppAnalyzer {
     if (method) return method
     const symbol = node?._meta?.cFamilySymbol
     if (symbol?.kind === 'function') {
-      const definition = this.compilerFunctions.get(symbol.key)
+      const definition = this.compilerFunctions.get(symbol.key) ?? this.options.cFamilyRootExecutor?.imports?.get(symbol.key)
       if (definition) return definition
     }
     return super.processIdentifier(symbol?.kind === 'variable' && symbol.global ? this.topScope : scope, node, state)
@@ -431,6 +629,24 @@ class CFamilyAnalyzer extends CppAnalyzer {
     this.staticKeys.add(name)
     const init = node.init ? this.processInstruction(scope, node.init, state) : node.init
     return super.processVariableDeclaration(this.topScope, { ...node, init }, state)
+  }
+
+  /** A partial graph starts only at main and explicitly selected definitions. */
+  override startAnalyze(): void {
+    super.startAnalyze()
+    if (!this.options.cFamilyGraphEntryNames) return
+    for (const name of new Set<string>(this.options.cFamilyGraphEntryNames)) {
+      const closure = this.compilerFunctions.get(name)
+      if (!closure) continue
+      const entry = new EntryPoint(ENGIN_START_FUNCALL)
+      entry.scopeVal = closure.parent
+      entry.argValues = []
+      entry.functionName = name
+      entry.filePath = closure.ast.fdef.loc.sourcefile
+      entry.attribute = name === 'main' ? 'CMain' : 'CRuleConfig'
+      entry.entryPointSymVal = closure
+      this.entryPoints.push(entry)
+    }
   }
 
   /**

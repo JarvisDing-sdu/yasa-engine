@@ -233,9 +233,20 @@ int ordinary(void) { return 7; }
     assert.ok(!fs.existsSync(report))
   })
 
+  it('retains the native CPU flag for host builds', () => {
+    const flags = ['clang', '-march=native', '-c', source]
+    writeDb([flags])
+    const result = cli(['--cAstBackend', 'clang'])
+    assert.strictEqual(result.status, 0, result.stderr)
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(report, 'utf8'))._meta.compilerDump.argv, flags)
+  })
+
   it('preserves floating-point and CPU build flags through both AST backends', () => {
     fs.writeFileSync(source, '#if defined(__FAST_MATH__) && defined(__SSE2__) && defined(__FMA__)\nint selected(void){return 1;}\n#else\nint fallback(void){return 0;}\n#endif\n')
-    const flags = ['-ffast-math', '-fvisibility-inlines-hidden', '-fno-strict-aliasing', '-fno-semantic-interposition', '-fdiagnostics-color', '-funwind-tables', '-momit-leaf-frame-pointer', '-march=native', '-ffunction-sections', '-fdata-sections', '-fdiagnostics-color=always', '-mbranches-within-32B-boundaries', '-msse', '-msse2', '-mfma', '-mrecip=none', '-coverage', '-Qunused-arguments', '-Wa,--noexecstack']
+    // The fixture checks x86 feature macros. An ARM host cannot combine
+    // its native CPU with SSE/FMA, so select the same target as the test above.
+    const cpu = process.arch === 'x64' ? '-march=native' : '--target=x86_64-unknown-linux-gnu'
+    const flags = ['-ffast-math', '-fvisibility-inlines-hidden', '-fno-strict-aliasing', '-fno-semantic-interposition', '-fdiagnostics-color', '-funwind-tables', '-momit-leaf-frame-pointer', cpu, '-ffunction-sections', '-fdata-sections', '-fdiagnostics-color=always', '-mbranches-within-32B-boundaries', '-msse', '-msse2', '-mfma', '-mrecip=none', '-coverage', '-Qunused-arguments', '-Wa,--noexecstack']
     writeDb([['clang', ...flags, '-c', source, '-o', path.join(dir, 'unused.o')]])
     for (const backend of ['tree-sitter', 'clang']) {
       const result = cli(['--cAstBackend', backend])

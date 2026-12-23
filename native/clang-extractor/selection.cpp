@@ -7,9 +7,9 @@
 #include "clang/AST/JSONNodeDumper.h"
 #include "clang/Basic/SourceManager.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringMap.h"
 #include <algorithm>
 #include <limits>
-#include <map>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -44,9 +44,9 @@ class Selection {
       throw std::runtime_error("invalid offset: " + key.str());
     return static_cast<unsigned>(*n);
   }
-  static std::string text(const llvm::json::Object &o, llvm::StringRef key) {
+  static llvm::StringRef text(const llvm::json::Object &o, llvm::StringRef key) {
     if (auto v = o.getString(key))
-      return v->str();
+      return *v;
     throw std::runtime_error("missing string: " + key.str());
   }
   // Same closure as library-bodies.ts: a project reference may require an
@@ -58,7 +58,7 @@ class Selection {
     if (!decls || !refs)
       throw std::runtime_error("missing compiler metadata");
     using Obj = llvm::json::Object;
-    std::map<std::string, const Obj *> byId, byLink;
+    llvm::StringMap<const Obj *> byId, byLink;
     // The standalone adapter replays wrapper selection in declaration order.
     // Only prune the side index *after* computing the entire closure below.
     // Retain redeclaration chains so even unmangled C++ templates keep their
@@ -68,7 +68,7 @@ class Selection {
       while (keep.insert(d).second) {
         auto prev = d->getString("previousDecl");
         if (!prev) break;
-        auto it = byId.find(prev->str());
+        auto it = byId.find(*prev);
         if (it == byId.end()) break;
         d = it->second;
       }
@@ -77,17 +77,17 @@ class Selection {
       if (auto mangled = d.getString("mangledName"))
         return mangled->str();
       if (d.getString("languageLinkage") == "C")
-        return text(d, "name");
+        return text(d, "name").str();
       // Keep unmangled C++ overloads distinct from C declarations and each
       // other, matching the redeclaration key in library-bodies.ts.
       auto *first = &d;
       while (auto previous = first->getString("previousDecl")) {
-        auto it = byId.find(previous->str());
+        auto it = byId.find(*previous);
         if (it == byId.end())
           return "decl:" + previous->str();
         first = it->second;
       }
-      return "decl:" + text(*first, "id");
+      return "decl:" + text(*first, "id").str();
     };
     for (auto &v : *decls) {
       const auto &d = *v.getAsObject();
@@ -121,7 +121,7 @@ class Selection {
       auto *where = origin(integer(body, "offset"));
       if ((where && where->reference) || !seen.insert(&body).second)
         return;
-      std::string name = text(body, "name"), qualified;
+      std::string name = text(body, "name").str(), qualified;
       if (auto *scopes = body.getArray("scopeNames"))
         for (auto &s : *scopes)
           if (auto part = s.getAsString(); part && !part->empty())
@@ -133,6 +133,7 @@ class Selection {
       pending.push_back(&body);
     };
     std::vector<std::pair<unsigned, const Obj *>> sorted;
+    sorted.reserve(refs->size());
     for (auto &v : *refs) {
       auto &r = *v.getAsObject();
       unsigned off = integer(r, "offset");
@@ -140,8 +141,9 @@ class Selection {
       if (auto *s = origin(off); s && s->reference)
         add(r);
     }
-    std::sort(sorted.begin(), sorted.end(),
-              [](auto &a, auto &b) { return a.first < b.first; });
+    if (!pending.empty())
+      std::sort(sorted.begin(), sorted.end(),
+                [](auto &a, auto &b) { return a.first < b.first; });
     for (size_t i = 0; i < pending.size(); ++i) {
       auto &range = *pending[i]->getObject("range");
       unsigned begin = integer(range, "begin"), end = integer(range, "end");
@@ -329,7 +331,8 @@ void emit(CProjectDumper &dumper, const Node &n) {
 void writeSelectedTree(ASTContext &ctx, const llvm::json::Array &map,
                        const std::string &src, llvm::json::Object &meta,
                        const std::set<std::string> &models,
-                       llvm::raw_ostream &out, llvm::StringRef prefixFile, MetadataUse use) {
+                       llvm::raw_ostream &out, llvm::StringRef prefixFile, MetadataUse use,
+                       bool streamGraph) {
   Selection s(ctx, map, src, meta, models, prefixFile, use == MetadataUse::Dump);
   std::vector<Node> roots;
   auto *tu = ctx.getTranslationUnitDecl();
@@ -353,6 +356,7 @@ void writeSelectedTree(ASTContext &ctx, const llvm::json::Array &map,
   // arguments and specializations) intact even for deserialized declarations.
   ProjectCache cache;
   cache.expandedPrefix = prefixFile;
+  cache.compactCDeclarations = streamGraph && !ctx.getLangOpts().CPlusPlus && prefixFile.empty();
   // Both consumers use byte offsets and final token lengths. Only the
   // graph consumer may omit C prototypes above.
   cache.compactRanges = use != MetadataUse::Full;
@@ -360,8 +364,10 @@ void writeSelectedTree(ASTContext &ctx, const llvm::json::Array &map,
   dumper.setDeserialize(!prefixFile.empty());
   dumper.doGetNodeDelegate().AddChild([&] {
     dumper.doGetNodeDelegate().Visit(tu);
-    for (auto &r : roots)
+    for (auto &r : roots) {
+      if (r.mode == Mode::full && dumper.doGetNodeDelegate().emitGraphEnum(r.decl)) continue;
       emit(dumper, r);
+    }
   });
 }
 } // namespace yasa

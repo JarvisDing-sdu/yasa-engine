@@ -543,7 +543,10 @@ class Analyzer extends BaseAnalyzer {
 
   private readonly estimatedInstructionCountCache: WeakMap<object, number> = new WeakMap()
 
+  private instructionNames?: Record<string, string>
   private instructionFile?: { path: string; root: string; relative: string }
+  private instructionFileIds?: Map<string, string>
+  private instructionTypeIds?: Map<string, number>
   private instructionLocationKey?: (node: any, type: string) => string
 
   _lastProcessedNode: any // 内部存储，通过 getter/setter 访问
@@ -990,6 +993,17 @@ class Analyzer extends BaseAnalyzer {
           sourceFile = path.substring(root.length)
           if (sourceFile.startsWith('/')) sourceFile = sourceFile.substring(1)
         }
+        // Summary counts need exact file identity, but storing the whole
+        // generated path at every instruction makes the keys very large.
+        if (this.options.cFamilyLeanGraph && !this.enablePerformanceLogging) {
+          const ids = (this.instructionFileIds ??= new Map<string, string>())
+          let id = ids.get(sourceFile)
+          if (id === undefined) {
+            id = String(ids.size)
+            ids.set(sourceFile, id)
+          }
+          sourceFile = id
+        }
         this.instructionFile = { path, root, relative: sourceFile }
       }
     }
@@ -999,6 +1013,21 @@ class Analyzer extends BaseAnalyzer {
     const endLine = node.loc.end?.line || 0
     const endColumn = node.loc.end?.column || 0
 
+    // Summary mode reads only the count distribution. Six UTF-16 code units
+    // form an exact tuple. Text keys always have at least ten code units.
+    if (this.instructionFileIds && root && !this.enablePerformanceLogging && typeof instructionType === 'string') {
+      const types = (this.instructionTypeIds ??= new Map<string, number>())
+      let typeId = types.get(instructionType)
+      if (typeId === undefined) {
+        typeId = types.size
+        types.set(instructionType, typeId)
+      }
+      const fileId = Number(sourceFile)
+      if (typeId <= 0xffff && fileId <= 0xffff &&
+          fitsLocationWord(startLine) && fitsLocationWord(startColumn) &&
+          fitsLocationWord(endLine) && fitsLocationWord(endColumn))
+        return String.fromCharCode(typeId, fileId, startLine, startColumn, endLine, endColumn)
+    }
     return `${instructionType}:${sourceFile}:${startLine}:${startColumn}:${endLine}:${endColumn}`
   }
 
@@ -1485,8 +1514,16 @@ class Analyzer extends BaseAnalyzer {
       }
       return res
     }
-    const action = prePostFlag ? `${prePostFlag}Process` : 'process'
-    const inst = this.loadInstruction(action + node.type)
+    // Cache the name only. Dynamic overrides of the handler and the
+    // pre/post distinction must remain visible on every instruction.
+    const type = node.type
+    let name: string
+    if (prePostFlag) name = prePostFlag + 'Process' + type
+    else if (typeof type === 'string') {
+      const names = (this.instructionNames ??= Object.create(null))
+      name = names[type] ??= 'process' + type
+    } else name = 'process' + type
+    const inst = this.loadInstruction(name)
     if (!inst) {
       if (Config.saveContextEnvironment || Config.miniSaveContextEnvironment) {
         return new SymbolValue(scope.qid, { sid: '<unknownProcessTypeNode>' })
@@ -3647,7 +3684,7 @@ class Analyzer extends BaseAnalyzer {
       if (
         definition?.type === 'FunctionDefinition' &&
         (state.callstack?.length > 0
-          ? graphHasFunctionDefinition(this.ainfo.callgraph.nodes, definition, this.astManager)
+          ? this.options.cFamilyRequiredDefinitions?.has(fclos.uuid) || graphHasFunctionDefinition(this.ainfo.callgraph.nodes, definition, this.astManager)
           : node === definition && !fclos.runtime?.execute && this.isReadOnlyGraphLeaf?.(definition))
       ) {
         this.checkerManager.checkAtFunctionCallBefore(this, scope, node, state, {
@@ -5774,6 +5811,10 @@ function needCompileFirst(type: any) {
 }
 
 //* *******************************************
+
+function fitsLocationWord(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffff
+}
 
 module.exports = Analyzer
 export { Analyzer }

@@ -171,6 +171,15 @@ function isLibraryDeclaration(declaration: CompilerDeclaration, abiName: string,
   )
 }
 
+// Streamed graph workers index the same TU immediately after conversion.
+// Consume its validated UTF-8 input once, before the worker retains the TU
+// for domain binding. Never forward the bytes in the prepared-unit message.
+const convertedInputs = new WeakMap<CompilerPreparedUnit, { raw: Buffer; coordinates: RawCoordinates }>()
+
+export function reuseSymbolInput(unit: CompilerPreparedUnit, raw: Buffer, coordinates: RawCoordinates): void {
+  convertedInputs.set(unit, { raw, coordinates })
+}
+
 /**
  * Index one translation unit while collecting function definitions for link checks.
  * @param unit Prepared translation unit with compiler declaration metadata.
@@ -179,8 +188,10 @@ export function indexUnitSymbols(unit: CompilerPreparedUnit): UnitSymbolIndex {
   const definitions = new Map<string, SymbolDefinition[]>()
   const darwin = targetsDarwin(unit)
   let functionDeclarations = 0
-  const raw = fs.readFileSync(path.join(unit.directory, unit.context.language === 'cpp' ? 'unit.ii' : 'unit.i'))
-  const coordinates = new RawCoordinates(raw)
+  const input = convertedInputs.get(unit)
+  if (input) convertedInputs.delete(unit)
+  const raw = input?.raw ?? fs.readFileSync(path.join(unit.directory, unit.context.language === 'cpp' ? 'unit.ii' : 'unit.i'))
+  const coordinates = input?.coordinates ?? new RawCoordinates(raw)
   const symbols = new Map<string, FamilySymbol>()
   const { declarations } = unit.metadata!
   const byId = new Map(declarations.map((d) => [d.id, d]))

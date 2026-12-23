@@ -137,6 +137,8 @@ async function main(): Promise<void> {
     console.log(`arguments: ${args.join(' ')}`)
     if (!args.includes('--singleCommand')) {
       const analyzer = await initAnalyzer(null, args)
+      if (!analyzer) return
+      if (typeof analyzer.preProcess !== 'function') throw new Error('C/C++ build profiles require --singleCommand')
       await analyzer.preProcess(Config.maindir)
       const fullCallGraphFileEntryPoint = require('./checker/common/full-callgraph-file-entrypoint')
       fullCallGraphFileEntryPoint.makeFullCallGraph(analyzer)
@@ -145,7 +147,10 @@ async function main(): Promise<void> {
       const ioSession = new IoSession(analyzer)
       ioSession.listen()
     } else {
-      await execute(null, args)
+      await execute(
+        null,
+        args.filter((arg) => arg !== '--singleCommand')
+      )
     }
   } catch (e) {
     logger.error('Error', e)

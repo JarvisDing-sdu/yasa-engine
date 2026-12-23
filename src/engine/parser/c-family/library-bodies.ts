@@ -12,9 +12,10 @@ import { RawCoordinates, mapOrigin } from './source-map'
 export default function retainLibraryBodies(
   unit: CompilerPreparedUnit,
   modeledNames: Set<string>,
-  raw = fs.readFileSync(path.join(unit.directory, unit.context.language === 'cpp' ? 'unit.ii' : 'unit.i'), 'utf8')
+  coordinates = new RawCoordinates(fs.readFileSync(
+    path.join(unit.directory, unit.context.language === 'cpp' ? 'unit.ii' : 'unit.i'), 'utf8'
+  ))
 ): void {
-  const coordinates = new RawCoordinates(raw)
   const metadata = unit.metadata!
   const byId = new Map(metadata.declarations.map((d) => [d.id, d]))
   // A C symbol and an unrelated unmangled C++ template can have the same

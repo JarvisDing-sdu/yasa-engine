@@ -102,6 +102,16 @@ class GraphClass {
     this.edges = new Map()
   }
 
+  /** Merge already normalized nodes in root order without normalizing their IDs twice. */
+  mergeFunction(nodes: GraphNode[], edges: GraphEdge[]): void {
+    for (const node of nodes) {
+      this.nodes.set(node.id, node)
+      if (node.opts?.funcDef) hashOnlyGraphs.delete(this.nodes)
+      if (node.opts?.funcDefNodehash) definitionRepresentatives.get(this.nodes)?.set(node.opts.funcDefNodehash, node.id)
+    }
+    for (const edge of edges) this.edges.set(edge.id, edge)
+  }
+
   /**
    *
    * @param node_id

@@ -18,5 +18,6 @@ void writeSelectedTree(clang::ASTContext &context,
                        const std::string &sourceFile,
                        llvm::json::Object &metadata,
                        const std::set<std::string> &models,
-                       llvm::raw_ostream &output, llvm::StringRef prefixFile, MetadataUse use);
+                       llvm::raw_ostream &output, llvm::StringRef prefixFile, MetadataUse use,
+                       bool streamGraph);
 }

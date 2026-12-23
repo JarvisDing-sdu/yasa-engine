@@ -136,13 +136,11 @@ function isDataflowDbMode(mode: string): mode is DataflowDbMode {
 }
 
 /**
- * the main entry point of the usual scan
- * @param {any} dir - Source directory or file path
- * @param {any[]} args - Command line arguments (default: [])
- * @param {any} printf - Print function for output (optional)
- * @returns {Promise<any>} Analyzer results or undefined
+ * Inspect routing flags only. Commander parses and validates the actual command.
+ * @param args CLI arguments before parsing.
+ * @returns {object} The last language selection and the required option set.
  */
-async function execute(dir: any, args: any[] = [], printf?: any, publicCLI = false) {
+function scanTarget(args: string[]) {
   let selectedLanguage: string | undefined
   for (let index = 0; index < args.length && args[index] !== '--'; index++) {
     if (args[index] === '--language') selectedLanguage = args[++index]
@@ -152,18 +150,30 @@ async function execute(dir: any, args: any[] = [], printf?: any, publicCLI = fal
   }
   const optionEnd = args.indexOf('--')
   const optionArgs = optionEnd < 0 ? args : args.slice(0, optionEnd)
-  if ((optionArgs.includes('--dumpAST') || optionArgs.includes('--dumpAllAST')) &&
-    (selectedLanguage === 'c-cpp' ||
-      optionArgs.some(
-        (arg: unknown) =>
-          typeof arg === 'string' && (arg === '--cCompileCommands' || arg.startsWith('--cCompileCommands='))
-      ))
-  ) {
-    const { runCompilerDumpCLI } = require('./compiler-dump')
-    return runCompilerDumpCLI(args)
-  }
-  if (publicCLI && (selectedLanguage === 'c' || selectedLanguage === 'cpp')) {
+  // Route malformed build requests here too. A missing language must never
+  // fall through to the regular scanner's report-directory cleanup.
+  const hasBuildInputs =
+    selectedLanguage === 'c-cpp' || optionArgs.some((arg) => /^--(compileCommands|buildProfile)(=|$)/.test(arg))
+  const compilerDump =
+    (optionArgs.includes('--dumpAST') || optionArgs.includes('--dumpAllAST')) &&
+    (hasBuildInputs || optionArgs.some((arg) => /^--cCompileCommands(=|$)/.test(arg)))
+  return { selectedLanguage, optionArgs, compilerDump, buildProject: hasBuildInputs || compilerDump }
+}
+
+/**
+ * the main entry point of the usual scan
+ * @param {any} dir - Source directory or file path
+ * @param {any[]} args - Command line arguments (default: [])
+ * @param {any} printf - Print function for output (optional)
+ * @param publicCLI Enforce public project requirements for C/C++ graph scans.
+ * @returns {Promise<any>} Analyzer results or undefined
+ */
+async function execute(dir: any, args: any[] = [], printf?: any, publicCLI = false) {
+  const target = scanTarget(args)
+  const { selectedLanguage, optionArgs, buildProject, compilerDump } = target
+  if (publicCLI && !buildProject && (selectedLanguage === 'c' || selectedLanguage === 'cpp')) {
     const requestsGraph =
+      optionArgs.includes('--dumpCG') ||
       optionArgs.includes('--dumpAllCG') ||
       optionArgs.includes('--callgraphOnly') ||
       optionArgs.some((arg, i) => {
@@ -180,24 +190,42 @@ async function execute(dir: any, args: any[] = [], printf?: any, publicCLI = fal
       return
     }
   }
-  if (selectedLanguage === 'c-cpp') {
-    const { runCfamilyCLI } = require('./c-family-runner')
-    return runCfamilyCLI(dir, args)
+  if (!buildProject) {
+    // 启动 banner：版本 / heap 限制 / 主入口，放在 Begin execution 之前
+    yasaSeparator('Yet Another Static Analyzer (YASA)')
+    const heapLimitMb = Math.round(v8.getHeapStatistics().heap_size_limit / 1024 / 1024)
+    console.log(`Version   : ${YASA_VERSION}`)
+    console.log(`Heap size : ${heapLimitMb} MB`)
+    console.log(`main file : ${displayMainFile(require.main?.filename)}`)
+    yasaSeparator('')
+
+    // 记录整个程序开始时间（端到端时间）
+    performanceTracker.start()
   }
-  // 启动 banner：版本 / heap 限制 / 主入口，放在 Begin execution 之前
-  yasaSeparator('Yet Another Static Analyzer (YASA)')
-  const heapLimitMb = Math.round(v8.getHeapStatistics().heap_size_limit / 1024 / 1024)
-  console.log(`Version   : ${YASA_VERSION}`)
-  console.log(`Heap size : ${heapLimitMb} MB`)
-  console.log(`main file : ${displayMainFile(require.main?.filename)}`)
-  yasaSeparator('')
-
-  // 记录整个程序开始时间（端到端时间）
-  performanceTracker.start()
   let result: any
-
-  // 为了保证兼容性，目前 analyzer 只有 yasa analyzer 和 null 两种
-  const analyzer = await initAnalyzer(dir, args, printf)
+  let analyzer: any
+  try {
+    analyzer = await initAnalyzer(dir, args, printf, target)
+    if (compilerDump) return
+    if (buildProject) {
+      // Each domain runs executeAnalyzer and its output strategies in its own
+      // worker. The coordinator writes the combined report once.
+      result = await analyzer.analyzeProject()
+      process.exitCode = result.status === 'complete' ? 0 : 2
+      const print = typeof printf === 'function' ? printf : console.log
+      print(JSON.stringify(result))
+      return result
+    }
+  } catch (error: any) {
+    if (!buildProject) throw error
+    if (error.code === 'commander.helpDisplayed' || error.code === 'commander.version') {
+      process.exitCode = 0
+      return { status: 'help' }
+    }
+    if (!String(error.code).startsWith('commander.')) console.error(String(error.message))
+    process.exitCode = 2
+    return { status: 'failed' }
+  }
 
   if (Config.incrementalRuntime?.cacheDir) {
     const { tryCompleteIncrementalConsumerRun } = loadIncrementalManager()
@@ -337,11 +365,12 @@ async function outputAnalyzerResult(analyzer: any, printf: any) {
  * @param {any} dir - Source directory or file path
  * @param {any[]} args - Command line arguments (default: [])
  * @param {any} printf - Print function for output (optional, unused, kept for compatibility)
+ * @param selection Routing flags shared with execute.
  * @returns {Promise<any>} Analyzer instance
  * @note High complexity function - refactoring deferred per user request
  */
 // eslint-disable-next-line @typescript-eslint/no-unused-vars, complexity
-async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
+async function initAnalyzer(dir: any, args: any[] = [], printf?: any, selection = scanTarget(args)) {
   let sourcePath: any
   if (dir) {
     sourcePath = dir
@@ -355,39 +384,52 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
   // 标记是否显式设置了 --context-environment-dir
   let contextEnvironmentDirExplicitlySet = false
 
-  // load the basic configuration from e.g. 'config.json'
-  resetDataflowCliConfig()
-  loadConfig(Config.configFilePath)
+  const { buildProject, compilerDump } = selection
+  // A build coordinator passes the shared options to isolated workers. Only an
+  // Engine instance should mutate Config, resolve rules or clean a report.
+  if (!buildProject) {
+    resetDataflowCliConfig()
+    loadConfig(Config.configFilePath)
+  }
   const program = new Command()
+  const engineOptions = buildProject ? undefined : program
   let reportPath = ''
   configureCliHelp(program)
-  // 定义命令行选项
-  program
-    .optionsGroup('常用扫描')
-    .option('--sourcePath <dir>', '指定源代码目录（支持文件或目录）', (d: any) => {
-      try {
-        if (!fs.existsSync(d)) {
-          handleException(null, `Error !! no such file or directory: ${d}`, `Error !! no such file or directory: ${d}`)
-          initError = true
-          setExitCode(ErrorCode.config_error)
-          return
-        }
-        const stats = fs.statSync(d)
-        if (stats.isFile()) {
-          Config.single = true
-        }
-        sourcePath = d
-      } catch (err: any) {
-        handleException(
-          err,
-          'ERROR: an error occurred while reading source path',
-          'ERROR: an error occurred while reading source path'
-        )
+  const scanOption = (flags: string, description: string, apply: (value: any) => void) => {
+    if (buildProject) program.option(flags, description)
+    else program.option(flags, description, apply)
+  }
+  const analysisOption = (...option: Parameters<typeof scanOption>) => {
+    if (!compilerDump) scanOption(...option)
+  }
+  program.optionsGroup('常用扫描')
+  scanOption('--sourcePath <dir>', '指定源代码目录（支持文件或目录）', (d: any) => {
+    try {
+      if (!fs.existsSync(d)) {
+        handleException(null, `Error !! no such file or directory: ${d}`, `Error !! no such file or directory: ${d}`)
         initError = true
         setExitCode(ErrorCode.config_error)
+        return
       }
-    })
-    .option('--language <lang>', '指定语言（支持: javascript/typescript/golang/python/java/php/c/cpp/c-cpp）', (lang: any) => {
+      const stats = fs.statSync(d)
+      if (stats.isFile()) {
+        Config.single = true
+      }
+      sourcePath = d
+    } catch (err: any) {
+      handleException(
+        err,
+        'ERROR: an error occurred while reading source path',
+        'ERROR: an error occurred while reading source path'
+      )
+      initError = true
+      setExitCode(ErrorCode.config_error)
+    }
+  })
+  scanOption(
+    '--language <lang>',
+    '指定语言（支持: javascript/typescript/golang/python/java/php/c/cpp/c-cpp）',
+    (lang: any) => {
       const supported = ['javascript', 'typescript', 'js', 'ts', 'go', 'golang', 'python', 'java', 'php', 'c', 'cpp']
       if (!supported.includes(lang)) {
         handleException(
@@ -406,8 +448,10 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
         lang = 'golang'
       }
       Config.language = lang
-    })
-    .option('--cAstBackend <backend>', 'C 解析器：tree-sitter（默认）或 clang')
+    }
+  )
+  engineOptions
+    ?.option('--cAstBackend <backend>', 'C 解析器：tree-sitter（默认）或 clang')
     .option('--cCompileCommands <file>', 'Clang C 解析使用的 compile_commands.json')
     .option('--cCompiler <command>', '用于 C 解析的 Clang 可执行文件（默认 clang）')
     .option('--cClangPlugin <file>', '仅导出项目声明的可选 Clang 插件，须匹配 --cCompiler')
@@ -444,48 +488,53 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
       }
     )
     .option('--cIncludeDir <dirs>', 'C 头文件搜索目录，逗号分隔，等同 -I', (list: any) => {
-      for (const dir of String(list).split(',').filter(Boolean)) {
-        Config.cPreprocessor!.includeDirs.push(path.isAbsolute(dir) ? dir : path.resolve(process.cwd(), dir))
+      for (const include of String(list).split(',').filter(Boolean)) {
+        Config.cPreprocessor!.includeDirs.push(
+          path.isAbsolute(include) ? include : path.resolve(process.cwd(), include)
+        )
       }
     })
-    .option('--analyzer <analyzer>', '指定框架', (f: any) => {
-      Config.analyzer = f
-    })
-    .option('--single', '单文件模式', () => {
+  analysisOption('--analyzer <analyzer>', '指定框架', (f: any) => {
+    Config.analyzer = f
+  })
+  if (!buildProject || compilerDump) {
+    scanOption('--single', '单文件模式', () => {
       Config.single = true
     })
-    .option('--report <dir>', '指定报告输出目录或文件', (rdir: any) => {
-      reportPath = rdir
-    })
-    .option('--ruleConfigFile <file>', '指定规则配置文件', (file: any) => {
-      const ruleConfigFile = path.isAbsolute(file) ? file : path.resolve(path.join(process.cwd(), file))
-      Config.ruleConfigFile = ruleConfigFile
-      yasaLog(`Using rule config file: ${ruleConfigFile}`, 'init')
-    })
-    .option('--entrypointMode <mode>', '指定入口点模式（BOTH/SELF_COLLECT/ONLY_CUSTOM）', (mode: any) => {
-      const validModes = ['BOTH', 'SELF_COLLECT', 'ONLY_CUSTOM']
-      if (!validModes.includes(mode)) {
-        handleException(
-          null,
-          'EntrypointMode must be BOTH/SELF_COLLECT/ONLY_CUSTOM',
-          'EntrypointMode must be BOTH/SELF_COLLECT/ONLY_CUSTOM'
-        )
-      } else {
-        Config.entryPointMode = mode
-      }
-      yasaLog(`EntrypointMode set: ${mode}`, 'init')
-    })
-    .option('--checkerIds <list>', '指定检查器id列表（逗号分隔）', (list: any) => {
-      const checkerIds = list.split(',')
-      Config.checkerIds = _.assign(Config.checkerIds, checkerIds)
-      yasaLog(`Specified checker IDs: [${checkerIds.join(', ')}]`, 'init')
-    })
-    .option('--checkerPackIds <list>', '指定检查器组id列表（逗号分隔）', (list: any) => {
-      const checkerPackIds = list.split(',')
-      Config.checkerPackIds = _.assign(Config.checkerPackIds, checkerPackIds)
-      yasaLog(`Specified checker pack IDs: [${checkerPackIds.join(', ')}]`, 'init')
-    })
-    .optionsGroup('DB / Dataflow')
+  }
+  scanOption('--report <dir>', '指定报告输出目录或文件', (rdir: any) => {
+    reportPath = rdir
+  })
+  analysisOption('--ruleConfigFile <file>', '指定规则配置文件', (file: any) => {
+    const ruleConfigFile = path.isAbsolute(file) ? file : path.resolve(path.join(process.cwd(), file))
+    Config.ruleConfigFile = ruleConfigFile
+    yasaLog(`Using rule config file: ${ruleConfigFile}`, 'init')
+  })
+  analysisOption('--entrypointMode <mode>', '指定入口点模式（BOTH/SELF_COLLECT/ONLY_CUSTOM）', (mode: any) => {
+    const validModes = ['BOTH', 'SELF_COLLECT', 'ONLY_CUSTOM']
+    if (!validModes.includes(mode)) {
+      handleException(
+        null,
+        'EntrypointMode must be BOTH/SELF_COLLECT/ONLY_CUSTOM',
+        'EntrypointMode must be BOTH/SELF_COLLECT/ONLY_CUSTOM'
+      )
+    } else {
+      Config.entryPointMode = mode
+    }
+    yasaLog(`EntrypointMode set: ${mode}`, 'init')
+  })
+  analysisOption('--checkerIds <list>', '指定检查器id列表（逗号分隔）', (list: any) => {
+    const checkerIds = list.split(',')
+    Config.checkerIds = _.assign(Config.checkerIds, checkerIds)
+    yasaLog(`Specified checker IDs: [${checkerIds.join(', ')}]`, 'init')
+  })
+  analysisOption('--checkerPackIds <list>', '指定检查器组id列表（逗号分隔）', (list: any) => {
+    const checkerPackIds = list.split(',')
+    Config.checkerPackIds = _.assign(Config.checkerPackIds, checkerPackIds)
+    yasaLog(`Specified checker pack IDs: [${checkerPackIds.join(', ')}]`, 'init')
+  })
+  engineOptions
+    ?.optionsGroup('DB / Dataflow')
     .option('--dataflowDb', '生成离线数据流 SQLite 数据库（默认 incremental-facts，输出 <reportDir>/dataflow.db）', () => {
       Config.dataflowDb = true
       if (!Config.dataflowDbMode) Config.dataflowDbMode = 'incremental-facts'
@@ -504,26 +553,27 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
       Config.dataflowDbMode = mode
       Config.dataflowDb = true
     })
-    .optionsGroup('输出与导出')
-    .option('--dumpAST', 'dump单文件AST', () => {
-      Config.dumpAST = true
-    })
-    .option('--dumpAllAST', 'dump整个项目AST', () => {
-      Config.dumpAllAST = true
-    })
-    .option('--dumpCG', '输出函数调用图', () => {
-      Config.dumpCG = true
-      if (!Config.checkerIds) Config.checkerIds = []
-      Config.checkerIds = Array.isArray(Config.checkerIds) ? Config.checkerIds : [Config.checkerIds]
-      Config.checkerIds.push('callgraph')
-    })
-    .option('--dumpAllCG', '输出完整调用图输出', () => {
-      Config.dumpAllCG = true
-      if (!Config.checkerIds) Config.checkerIds = []
-      Config.checkerIds = Array.isArray(Config.checkerIds) ? Config.checkerIds : [Config.checkerIds]
-      Config.checkerIds.push('callgraph')
-    })
-    .option('--dumpEntrypoint', '输出入口点信息到 entrypoints.json', () => {
+  program.optionsGroup('输出与导出')
+  scanOption('--dumpAST', 'dump单文件AST', () => {
+    Config.dumpAST = true
+  })
+  scanOption('--dumpAllAST', 'dump整个项目AST', () => {
+    Config.dumpAllAST = true
+  })
+  analysisOption('--dumpCG', '输出函数调用图', () => {
+    Config.dumpCG = true
+    if (!Config.checkerIds) Config.checkerIds = []
+    Config.checkerIds = Array.isArray(Config.checkerIds) ? Config.checkerIds : [Config.checkerIds]
+    Config.checkerIds.push('callgraph')
+  })
+  analysisOption('--dumpAllCG', '输出完整调用图输出', () => {
+    Config.dumpAllCG = true
+    if (!Config.checkerIds) Config.checkerIds = []
+    Config.checkerIds = Array.isArray(Config.checkerIds) ? Config.checkerIds : [Config.checkerIds]
+    Config.checkerIds.push('callgraph')
+  })
+  engineOptions
+    ?.option('--dumpEntrypoint', '输出入口点信息到 entrypoints.json', () => {
       Config.dumpEntrypoint = true
     })
     .optionsGroup('解析器运行依赖')
@@ -605,11 +655,22 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
     .option('--impactEntrypointFile <file>', '调试用 EP changes/allowlist 文件', (filePath: string) => {
       Config.impactEntrypointFile = path.isAbsolute(filePath) ? filePath : path.resolve(path.join(process.cwd(), filePath))
     })
-    .optionsGroup('算法与分析策略')
-    .option('--cgAlgo <cgAlgo>', '指定构建CallGraph的算法', (cgAlgo: any) => {
+  program.optionsGroup('算法与分析策略')
+  analysisOption(
+    '--cgAlgo <cgAlgo>',
+    '调用图算法 DEFAULT、CHA（支持类型层次的语言）或 SUMMARY（C 工程）',
+    (cgAlgo: any) => {
+      if (cgAlgo === 'SUMMARY' && !Config.cFamilyUnits) {
+        console.error('--cgAlgo SUMMARY requires a C build with --compileCommands and --buildProfile')
+        setExitCode(ErrorCode.config_error)
+        initError = true
+        return
+      }
       Config.cgAlgo = cgAlgo
-    })
-    .option('--taintTraceOutputStrategy <strategy>', '污点追踪输出策略（callstack-only/full）', (strategy: any) => {
+    }
+  )
+  engineOptions
+    ?.option('--taintTraceOutputStrategy <strategy>', '污点追踪输出策略（callstack-only/full）', (strategy: any) => {
       Config.taintTraceOutputStrategy = strategy
     })
     .option('--call-summary <mode>', 'call summary模式：off|only-preprocess|on', (mode: string) => {
@@ -626,25 +687,26 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
       }
       applyCallSummaryStrategies(strategies)
     })
-    .optionsGroup('运行与性能')
-    .option('--workerCount <count>', '指定Worker数量（0表示自动计算，>0表示使用设置的值）', (count: any) => {
-      const workerCount = parseInt(count, 10)
-      if (Number.isNaN(workerCount) || workerCount < 0) {
-        handleException(
-          null,
-          'ERROR: --workerCount must be a non-negative integer',
-          'ERROR: --workerCount must be a non-negative integer'
-        )
-        initError = true
-        setExitCode(ErrorCode.config_error)
-        return
-      }
-      Config.workerCount = workerCount
-    })
-    .option('--enablePerformanceLogging', '启用性能监控日志输出', () => {
-      Config.enablePerformanceLogging = true
-    })
-    .optionsGroup('上下文缓存')
+  program.optionsGroup('运行与性能')
+  scanOption('--workerCount <count>', '指定Worker数量（0表示自动计算，>0表示使用设置的值）', (count: any) => {
+    const workerCount = parseInt(count, 10)
+    if (Number.isNaN(workerCount) || workerCount < 0) {
+      handleException(
+        null,
+        'ERROR: --workerCount must be a non-negative integer',
+        'ERROR: --workerCount must be a non-negative integer'
+      )
+      initError = true
+      setExitCode(ErrorCode.config_error)
+      return
+    }
+    Config.workerCount = workerCount
+  })
+  analysisOption('--enablePerformanceLogging', '启用性能监控日志输出', () => {
+    Config.enablePerformanceLogging = true
+  })
+  engineOptions
+    ?.optionsGroup('上下文缓存')
     .option('--contextEnvironmentDir <directory>', '指定上下文环境缓存目录路径', (contextEnvironmentDir: any) => {
       contextEnvironmentDirExplicitlySet = true
       // 检查如果目录为空，提示错误并禁用上下文环境功能
@@ -674,8 +736,12 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
     .option('--loadContextEnvironmentId <id>', '加载上下文环境模式', (id: any) => {
       Config.loadContextEnvironmentId = id
     })
+  if (buildProject) {
+    require('./c-family-options').addCfamilyOptions(program, compilerDump)
+    program.exitOverride()
+  }
   // 处理非选项参数（如直接传入的目录）
-  program.arguments('[paths...]').action((paths: any) => {
+  engineOptions?.arguments('[paths...]').action((paths: any) => {
     if (paths.length > 0) {
       for (const pathItem of paths) {
         try {
@@ -700,25 +766,30 @@ async function initAnalyzer(dir: any, args: any[] = [], printf?: any) {
   })
 
   // 处理未知选项
-  program.allowUnknownOption(true)
-  program.allowExcessArguments()
+  program.allowUnknownOption(!buildProject)
+  program.allowExcessArguments(!buildProject)
 
   // echo：与 --version 同型——commander 解析到此选项立即打印并退出，不进入 analyzer
   program.optionsGroup('帮助与版本')
   program.version(YASA_VERSION, '-V, --version', '显示版本号')
   program.helpOption('-h, --help', '显示帮助信息')
-  program.option('--echo', '致曾同行者', () => {
+  engineOptions?.option('--echo', '致曾同行者', () => {
     printMemorial()
     process.exit(0)
   })
 
-  if (args.includes('--help') || args.includes('-h')) {
+  if (!buildProject && (args.includes('--help') || args.includes('-h'))) {
     process.stdout.write(normalizeHelpText(program.helpInformation()))
     process.exit(0)
   }
 
   // 解析命令行参数
   program.parse(args, { from: 'user' })
+  if (compilerDump) {
+    await require('./compiler-dump').exportCompilerAst({ sourcePath, ...program.opts() })
+    return null
+  }
+  if (buildProject) return require('./c-family-options').initCfamilyProject(sourcePath, program.opts())
 
   // commander 回调中遇到致命错误，直接返回
   if (initError) return null

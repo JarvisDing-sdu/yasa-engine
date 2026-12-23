@@ -16,6 +16,8 @@ const SKIP_KEYS = new Set(['loc', '_meta', 'parent', 'varType', 'returnType', 'a
  */
 /** 编译单元中 struct/union、typedef 与变量的声明类型 */
 export class CTypeIndex {
+  constructor(private readonly scopedAliases = false) {}
+
   /** Does the source consequent contain a return or throw? Indexed before runtime annotations. */
   readonly branchExits = new WeakMap<object, boolean>()
 
@@ -24,6 +26,21 @@ export class CTypeIndex {
 
   /** typedef 名 → 类型 */
   private typedefs = new Map<string, any>()
+
+  // A function shard has only some of the original modules. Preserve
+  // first-definition order from the complete domain, including typedefs
+  // declared inside a sequence or a body that stayed on the coordinator.
+  graphDeclarations() {
+    return {
+      structs: Array.from(this.structs, ([name, fields]) => [name, Array.from(fields)] as const),
+      typedefs: Array.from(this.typedefs),
+    }
+  }
+
+  useGraphDeclarations(declarations: ReturnType<CTypeIndex['graphDeclarations']>): void {
+    this.structs = new Map(declarations.structs.map(([name, fields]) => [name, new Map(fields)]))
+    this.typedefs = new Map(declarations.typedefs)
+  }
 
   /**
    * 标注一个编译单元
@@ -130,12 +147,18 @@ export class CTypeIndex {
    */
   resolve(type: any): any {
     for (let i = 0; type && i < 16; i++) {
-      if (type.type !== 'Identifier') return type
-      const target = this.typedefs.get(type.name)
+      // Native C UAST also represents unqualified typedef names as ScopedType.
+      // Concrete tags take priority. Do not rewrite qualified C++ names.
+      const alias = this.scopedAliases && type.type === 'ScopedType' && !type.scope &&
+        !type.typeArguments?.length && !this.structs.has(type.id?.name)
+      if (type.type !== 'Identifier' && !alias) return type
+      const name = alias ? type.id?.name : type.name
+      const target = this.typedefs.get(name)
+      if (target === type) return type
       if (!target) return type
       // `typedef struct { ... } S;`：匿名 struct 以 typedef 名登记
-      if (target.type === 'ScopedType' && target.id?.name === 'struct' && this.structs.has(type.name)) {
-        return { type: 'ScopedType', id: { type: 'Identifier', name: type.name }, _meta: { kind: 'struct' } }
+      if (target.type === 'ScopedType' && target.id?.name === 'struct' && this.structs.has(name)) {
+        return { type: 'ScopedType', id: { type: 'Identifier', name }, _meta: { kind: 'struct' } }
       }
       type = target
     }

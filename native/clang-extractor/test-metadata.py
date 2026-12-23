@@ -39,6 +39,12 @@ def check_tu(exe, driver, root, name, capabilities):
     source = project / "common.cpp"
     source.write_text('''#include <sentinel.hpp>
 static int local(int a) { return a + 1; }
+enum Mode { ENABLED = 1 };
+int route(int arg) {
+  static int saved;
+  int (*callback)(int) = local;
+  return callback(arg + ENABLED + saved);
+}
 template<class T> T identity(T v) { return v; }
 struct C { int method(); int twice(int v) { int tmp = v; static int count; return tmp + count; } }; C obj;
 struct Ref { using slot = int&; slot element(int); };
@@ -95,6 +101,21 @@ int OUT(int a) { return wrapper(local(identity(a))) + safe<5> + flag<5> + plain<
                for m in t.get("inner", []) if m.get("name") == "element"}
     assert results == {"Ref": True, "Val": False, "Vol": False}, results
     assert any(n.get("name") == "local" and n.get("id") == local["id"] for n in children(tree))
+    # Graph mode prunes only side-index rows. The adapter must still see
+    # the local function pointer and enum, with their original bindings.
+    graph = project / "graph"
+    subprocess.run([exe, "--compact-graph", "--input", unit, "--output", graph, "--driver", driver, "--context",
+                    project / "context.json", "--source-map", project / "map.json", "--", *flags], check=True)
+    graph_meta = json.loads((graph / "metadata.json").read_bytes())
+    graph_tree = json.loads((graph / "tree.json").read_bytes())
+    rows = {ref["name"] for ref in graph_meta["references"]}
+    assert {"local", "saved"} <= rows
+    assert rows.isdisjoint({"arg", "callback", "ENABLED"})
+    refs = {n["referencedDecl"]["name"]: n["referencedDecl"]["id"] for n in children(graph_tree)
+            if n.get("kind") == "DeclRefExpr" and "name" in n.get("referencedDecl", {})}
+    assert {"arg", "callback", "ENABLED", "local", "saved"} <= refs.keys()
+    for symbol in ("callback", "saved", "arg"):
+        assert any(n.get("name") == symbol and n.get("id") == refs[symbol] for n in children(graph_tree))
     twice = next(n for n in children(tree) if n.get('name') == 'twice' and n.get('kind') == 'CXXMethodDecl')
     locals_ = {n['name']: n.get('functionId') for n in decls if n['name'] in ('tmp', 'count')}
     assert locals_ == {'tmp': twice['id'], 'count': twice['id']}, locals_
@@ -152,6 +173,67 @@ int OUT(int a) { return wrapper(local(identity(a))) + safe<5> + flag<5> + plain<
     assert canonical(tree) == canonical(projected)
     assert {n.get("name") for n in children(projected) if n.get("kind") == "FunctionDecl"} >= {"wrapper", "innerWrapper"}
     return name, local["mangledName"]
+
+
+def check_graph_enums(exe, driver, root):
+    """Only fold whole, plain C enum declarations in the private stream."""
+    project = root / "c-enums"
+    project.mkdir()
+    source = project / "values.c"
+    source.write_text("""
+enum Sequence { START, SECOND, NEG = -2, FOLLOW, AGAIN = -2, LAST };
+enum Wide { SMALL, HUGE = 9007199254740993ULL };
+enum Annotated { OLD __attribute__((deprecated)), CURRENT };
+typedef struct Forward Forward;
+struct Forward { int member; };
+typedef struct Point { int x; int y; } Point;
+typedef int (*Callback)(int);
+int use(void) {
+  enum Local { INNER, AFTER };
+  return NEG + AGAIN + LAST + AFTER;
+}
+""")
+    raw = subprocess.check_output([driver, "-E", "-std=c11", source], text=True)
+    unit = project / "unit.i"
+    unit.write_text(raw)
+    (project / "map.json").write_text(json.dumps(source_map(raw, project)))
+    (project / "context.json").write_text(json.dumps({
+        "sourceFile": str(source), "unitId": project.name, "language": "c",
+    }))
+    target = project / "stream"
+    args = [exe, "--compact-graph", "--stream-graph", "--input", unit, "--output", target,
+            "--driver", driver, "--context", project / "context.json", "--source-map", project / "map.json",
+            "--", "-x", "cpp-output", "-std=c11"]
+    request = {"directory": str(project), "argv": list(map(str, args))}
+    data = subprocess.check_output([exe, "--serve"], input=(json.dumps(request) + "\n").encode())
+    manifest = json.loads((target / "manifest.json").read_bytes())
+    assert manifest["streamGraph"] and data.endswith(b"\0")
+    tree = json.loads(data[:manifest["files"]["tree.json"]["size"]])
+    records = [n for n in tree["inner"] if n["kind"] == "RecordDecl"]
+    forward = [n for n in records if n.get("name") == "Forward"]
+    assert forward[1]["previousDecl"] == forward[0]["id"]
+    point = next(n for n in records if n.get("name") == "Point")
+    assert point["completeDefinition"] and point["tagUsed"] == "struct"
+    assert [field["name"] for field in point["inner"]] == ["x", "y"]
+    alias = next(n for n in tree["inner"] if n.get("name") == "Callback")
+    assert alias["type"]["qualType"] == "int (*)(int)"
+    for decl in (point, alias):
+        assert decl["name"] == raw[decl["loc"]["offset"]:][:decl["loc"]["tokLen"]]
+        assert set(decl["range"]["begin"]) == {"offset", "tokLen"}
+    enums = {node["name"]: node["inner"] for node in children(tree) if node.get("kind") == "EnumDecl"}
+    items = enums["Sequence"]
+    assert [item["name"] for item in items] == ["START", "SECOND", "NEG", "FOLLOW", "AGAIN", "LAST"]
+    assert all("range" not in item for item in items)
+    assert [item["inner"][0]["value"] if "inner" in item else None for item in items] == [
+        None, None, "-2", None, "-2", None,
+    ]
+    ids = {item["name"]: item["id"] for item in items}
+    assert len(set(ids.values())) == len(items)
+    refs = {node["referencedDecl"]["name"]: node["referencedDecl"]["id"]
+            for node in children(tree) if node.get("kind") == "DeclRefExpr"}
+    assert all(refs[name] == ids[name] for name in ("NEG", "AGAIN", "LAST"))
+    for name in ("Wide", "Annotated", "Local"):
+        assert all("range" in item for item in enums[name]), name
 
 
 def check_empty_selection(exe, driver, root, language, pp_language, std):
@@ -307,6 +389,7 @@ def main():
         check_unsigned_widening(exe, driver, root, "x86_64-unknown-linux-gnu", True)
         check_unsigned_widening(exe, driver, root, "i386-unknown-linux-gnu", False)
         check_default_templates(exe, driver, root)
+        check_graph_enums(exe, driver, root)
         check_empty_selection(exe, driver, root, "c", "cpp-output", "-std=c11")
         check_empty_selection(exe, driver, root, "cpp", "c++-cpp-output", "-std=c++17")
         headers = root / "include"

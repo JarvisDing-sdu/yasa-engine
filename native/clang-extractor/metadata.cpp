@@ -214,15 +214,17 @@ struct Collector {
         bodies[parent] = bytes(s->getSourceRange());
     }
     if (const auto *ref = dyn_cast<DeclRefExpr>(s)) {
-      // Keep references used by the link index and library-body selection.
-      // A parameter is never an external symbol. Its AST node (including
-      // the declaration ID used for callback registration) stays intact.
-      if (use == MetadataUse::Graph && isa<ParmVarDecl>(ref->getDecl())) return;
+      // The graph side index can bind only FunctionDecl and VarDecl rows.
+      // Automatic locals, parameters and enumerators still have their full
+      // DeclRefExpr in the tree, including IDs used by callback analysis.
+      auto *target = ref->getDecl();
+      if (use == MetadataUse::Graph && target->getKind() != Decl::Function &&
+          (target->getKind() != Decl::Var || cast<VarDecl>(target)->hasLocalStorage()))
+        return;
       // Selection::selectWrappers follows references to FunctionDecl only.
       // The actual DeclRefExpr stays in the selected AST in all modes.
-      if (use == MetadataUse::Dump && ref->getDecl()->getKind() != Decl::Function) return;
+      if (use == MetadataUse::Dump && target->getKind() != Decl::Function) return;
       if (const auto span = bytes(ref->getSourceRange())) {
-        auto *target = ref->getDecl();
         references.push_back(Object{{"offset", span->first},
                                     {"end", span->second},
                                     {"declarationId", pointerId(target)},
@@ -287,9 +289,6 @@ struct Collector {
     auto span = bytes(d->getSourceRange());
     if (!pos || !span)
       return;
-    auto *vd = cast<ValueDecl>(d);
-    const auto symbol = mangled(vd);
-    const auto name = vd->getNameAsString();
     const FunctionDecl *owner = nullptr;
     bool inFunctionTemplate = false, inRecord = false;
     llvm::StringRef linkage = "C++";
@@ -332,6 +331,9 @@ struct Collector {
         cast<VarDecl>(d)->getStorageClass() != SC_Static) return;
     if (d->getKind() == Decl::ParmVar && !owner)
       return;
+    auto *vd = cast<ValueDecl>(d);
+    const auto symbol = mangled(vd);
+    const auto name = vd->getNameAsString();
     if (d->getKind() == Decl::Function && !symbol.empty() &&
         (symbol == name || symbol == "_" + name))
       linkage = "C";

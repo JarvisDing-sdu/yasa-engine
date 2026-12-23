@@ -184,11 +184,11 @@ export function openClangChannel(executable: string, command: string, env: NodeJ
     } else child.kill()
   }
   let active = false
-  function send(args: string[], directory: string) {
+  function send(args: string[], directory: string, snapshot?: boolean) {
     if (active) throw new Error('Clang driver already has an active translation unit')
     active = true
     diagnostics = ''
-    const message = JSON.stringify({ directory, argv: [command, ...args] }) + '\n'
+    const message = JSON.stringify({ directory, argv: [command, ...args], snapshot }) + '\n'
     // Sending now lets Clang parse while the parent consumes an earlier TU. The OS
     // pipe bounds the amount of unread output; consume each driver in request order.
     const sent = new Promise<Error | null | undefined>(resolve => child.stdin.write(message, resolve))

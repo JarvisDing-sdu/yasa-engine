@@ -124,7 +124,7 @@ const defaultFilter = (nd: any, prop: string, from: any): boolean => {
  * 遍历 AST 节点树，为每个节点添加 parent 指针和 sourcefile 信息
  * @param sourceunit 根 AST 节点
  */
-function adjustASTNode(sourceunit: any, jsonTree = false): any[] {
+function adjustASTNode(sourceunit: any, jsonTree = false, visit?: (node: any) => void): any[] {
   // Only freshly parsed JSON is guaranteed to be alias- and cycle-free.
   // The parent links we install below are the sole new back edges.
   const visited = jsonTree ? undefined : new Set([sourceunit])
@@ -156,13 +156,8 @@ function adjustASTNode(sourceunit: any, jsonTree = false): any[] {
               `<anonymousFunc_${subNode?.loc?.start?.line}_${subNode?.loc?.start?.column}_${subNode?.loc?.end?.line}_${subNode?.loc?.end?.column}>`
           }
           subNode.parent = node
-          if (!subNode.loc) {
-            subNode.loc = {}
-          }
-          // 只在需要时设置 sourcefile（不跳过且 sourcefile 不为 null）
-          if (!skipSourcefile && sourcefile !== null) {
-            subNode.loc.sourcefile = sourcefile
-          }
+          if (!subNode.loc) subNode.loc = skipSourcefile || sourcefile === null ? {} : { sourcefile }
+          else if (!skipSourcefile && sourcefile !== null) subNode.loc.sourcefile = sourcefile
           worklist.push(subNode)
           visited?.add(subNode)
         }
@@ -179,19 +174,17 @@ function adjustASTNode(sourceunit: any, jsonTree = false): any[] {
                 `<anonymousFunc_${sn?.loc?.start?.line}_${sn?.loc?.start?.column}_${sn?.loc?.end?.line}_${sn?.loc?.end?.column}>`
             }
             sn.parent = node
-            if (!sn.loc) {
-              sn.loc = {}
-            }
-            // 只在需要时设置 sourcefile（不跳过且 sourcefile 不为 null）
-            if (!skipSourcefile && sourcefile !== null) {
-              sn.loc.sourcefile = sourcefile
-            }
+            if (!sn.loc) sn.loc = skipSourcefile || sourcefile === null ? {} : { sourcefile }
+            else if (!skipSourcefile && sourcefile !== null) sn.loc.sourcefile = sourcefile
             worklist.push(sn)
             visited?.add(sn)
           }
         }
       }
     }
+    // The direct children now have their source file. A declaration index
+    // can safely read node.id.loc without scanning this worklist a second time.
+    visit?.(node)
   }
   return worklist
 }
@@ -222,11 +215,14 @@ function annotateAST(node: any, options?: AnnotateOptions): any[] {
  * Parse here so callers cannot opt an existing, possibly shared AST into
  * the acyclic path.
  */
-function readGraphAst(json: string, file: string): any {
+function readGraphAst(
+  json: string, file: string, project?: (tree: any, file: string) => void, visit?: (node: any) => void
+): any {
   const ast = JSON.parse(json)
+  project?.(ast, file)
   sourcefile = file
   skipSourcefile = false
-  adjustASTNode(ast, true)
+  adjustASTNode(ast, true, visit)
   return ast
 }
 
@@ -247,12 +243,16 @@ function isPlainSourceLocation(loc: any): boolean {
  */
 function addNodeHash(
   obj: any, visited: WeakSet<any> = new WeakSet(), astManager = getGlobalASTManager(),
-  { skipPlainSourceLocations = false } = {}
+  { skipPlainSourceLocations = false, graphIdentity, skipHashes }: {
+    skipPlainSourceLocations?: boolean
+    graphIdentity?: string
+    skipHashes?: ReadonlySet<object>
+  } = {}
 ): void {
   const pending: any[] = [obj]
   while (pending.length) {
     obj = pending.pop()
-    if (!obj || typeof obj !== 'object' || visited.has(obj)) continue
+    if (!obj || typeof obj !== 'object' || skipHashes?.has(obj) || visited.has(obj)) continue
     visited.add(obj)
     if (Array.isArray(obj)) {
       for (let i = obj.length - 1; i >= 0; i--) pending.push(obj[i])
@@ -292,7 +292,7 @@ function addNodeHash(
         loc?.start?.column || '',
         loc?.end?.line || '',
         loc?.end?.column || '',
-        relateFilePath || '',
+        graphIdentity || relateFilePath || '',
         obj.type,
         parentHash,
       ]

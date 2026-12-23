@@ -731,7 +731,7 @@ class CAnalyzer extends Analyzer {
   private addresses = new WeakSet<object>()
 
   /** 声明类型索引 */
-  private types = new CTypeIndex()
+  protected readonly types = new CTypeIndex(config.cgAlgo === 'SUMMARY')
 
   /** Language id reported to the entrypoint executor */
   protected readonly languageId: string = 'c'
@@ -775,6 +775,11 @@ class CAnalyzer extends Analyzer {
   // the common checker visits them. A null value means the writes differ
   // or their values depend on the invocation.
   private readonly graphOutputs = new WeakMap<object, Map<number, number | null>>()
+
+  /** A previously interpreted pointer store can change a later caller. */
+  hasGraphOutputs(definition: object): boolean {
+    return this.graphOutputs.has(definition)
+  }
 
   /**
    * @param options - 分析选项

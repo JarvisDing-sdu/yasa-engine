@@ -2,13 +2,71 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import * as assert from 'assert'
+import { execFileSync } from 'child_process'
 import { readCompilationDatabase } from '../../../src/engine/parser/c-family/compilation-database'
 import { selectBuildContexts } from '../../../src/engine/parser/c-family/build-selection'
 import { DependencyDigestCache, preprocessUnit } from '../../../src/engine/parser/c-family/compiler-preprocess'
+import { NativeExtractorSession } from '../../../src/engine/parser/c-family/native-extractor'
 import { mapOrigin, projectText, RawCoordinates } from '../../../src/engine/parser/c-family/source-map'
 
 describe('real compiler preprocessing and library declarations', function () {
   this.timeout(120_000)
+  it('uses the consumed buffers once, replays incomplete snapshots and rejects changed inputs', async function () {
+    const helper = process.env.YASA_NATIVE_TEST_HELPER
+    if (!helper || process.platform === 'win32') this.skip()
+    const { driverPath } = JSON.parse(execFileSync(helper, ['--capabilities'], { encoding: 'utf8' }))
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa snapshot '))
+    const native = new NativeExtractorSession('auto', helper, [], true, undefined, true, true)
+    try {
+      const source = path.join(root, 'main.c'), header = path.join(root, 'value.h')
+      const probe = path.join(root, 'probe.h')
+      fs.writeFileSync(header, '#define VALUE 7\n')
+      fs.writeFileSync(probe, 'only the presence of this file matters\n')
+      fs.writeFileSync(source, '#include "value.h"\n#if __has_include("probe.h")\nint get(void) { return VALUE; }\n#endif\n')
+      const db = path.join(root, 'compile_commands.json')
+      fs.writeFileSync(db, JSON.stringify([{ directory: root, file: source, arguments: [driverPath, '-c', source] }]))
+      const entries = await readCompilationDatabase(db)
+      const [context] = selectBuildContexts(entries, { version: 1, profileId: 'one',
+        units: [{ entryId: entries[0].entryId, domainId: 'app' }] })
+      const prepare = (name: string) => preprocessUnit(context, path.join(root, name),
+        undefined, undefined, async () => {}, undefined, native)
+      const fast = await prepare('first')
+      assert.strictEqual(fast.status, 'prepared', JSON.stringify(fast.diagnostics))
+      assert.strictEqual(fast.timings?.singlePassUnits, 1)
+      assert.strictEqual(fast.timings?.residentDriverJobs, 1)
+      assert.ok(fast.dependencies.some(d => d.file === header))
+      assert.ok(!fs.existsSync(path.join(fast.directory, 'dependencies-before.d')))
+      const preprocess = native.preprocess.bind(native)
+      let fault = 'incomplete'
+      native.preprocess = async (driver, args, ctx, env, frame) => {
+        const diagnostics = await preprocess(driver, args, ctx, env, frame)
+        if (frame) {
+          if (fault === 'incomplete') frame.splice(0, frame.length, Buffer.from('[]'))
+          if (fault === 'conflict') frame.splice(0, frame.length, Buffer.from('{"inputChanged":true}'))
+          if (fault === 'edit') {
+            const time = fs.statSync(header).mtime
+            fs.writeFileSync(header, '#define VALUE 8\n')
+            fs.utimesSync(header, time, time)
+          }
+        }
+        return diagnostics
+      }
+      const retry = await prepare('retry')
+      assert.strictEqual(retry.timings?.snapshotReplayUnits, 1)
+      assert.strictEqual(retry.timings?.residentDriverJobs, 3)
+      assert.strictEqual(retry.artifactHash, fast.artifactHash)
+      for (fault of ['conflict', 'edit']) {
+        const result = await prepare(fault)
+        assert.strictEqual(result.status, 'failed')
+        assert.strictEqual(result.frontend?.actual, 'failed')
+        assert.match(result.diagnostics[0].message, /Input dependencies changed/)
+      }
+    } finally {
+      await native.close()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('rechecks shared header contents across changed macros and same-size edits', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'yasa-shared-header-'))
     try {

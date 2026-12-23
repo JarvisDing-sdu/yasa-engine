@@ -311,6 +311,7 @@ function processAst(
     }
   }
 
+  const metadata = workerMode === 'graph' && annotatedNodes ? options?.graphMetadata?.(annotatedNodes) : undefined
   try {
     if (skipHashIfExists && hasValidNodeHash(ast, fname)) {
       // hash 已存在且有效，跳过重新计算，但补注册到 astManager
@@ -325,7 +326,9 @@ function processAst(
       // Workers compute base hashes without a shared registry. A retry in the
       // main process must produce the same hashes even when locations collide.
       addNodeHash(ast, undefined, workerMode === 'serialize' || workerMode === 'graph' ? null : undefined, {
+        skipHashes: metadata?.skipHashes,
         skipPlainSourceLocations: workerMode === 'graph',
+        graphIdentity: workerMode === 'graph' ? options?.graphIdentity : undefined,
       })
     }
   } catch (e) {
@@ -343,12 +346,15 @@ function processAst(
           // paths of function definitions before the reader restores locations.
           const type = node.type
           if (type !== 'FunctionDefinition') {
-            if (node.loc?.sourcefile === fname) node.loc.sourcefile = undefined
+            // Keep exact call locations. For the other summary expressions the
+            // reader only needs the unit's source file, restored on receipt.
+            if (type !== 'CallExpression' && metadata?.omitRanges.has(node)) node.loc = undefined
+            else if (node.loc?.sourcefile === fname) node.loc.sourcefile = undefined
             if (node._meta?.originalLocation) node._meta.originalLocation = undefined
             if (node._meta?.originalColumnKnown === false) node._meta.originalColumnKnown = undefined
           }
           // Keep identities on declarations and typed member accesses. Other
-          // expressions already carry their UAST operator, node hash and all
+          // expressions already carry their UAST operator and all
           // dedicated Clang semantics (including clangDeclarationId). The
           // general-purpose dump retains the compiler record on every node.
           if (
@@ -404,6 +410,11 @@ function processParsedAst(
       return ast
     }
     return processAst(ast, code, options, config.needsSourcefile, skipHashIfExists, workerMode)
+  }
+  if (workerMode === 'graph' && code != null && options?.sourcefile) {
+    return SourceLine.withTemporaryCode(options.sourcefile, code, () =>
+      processAst(ast, null, options, config.needsSourcefile, skipHashIfExists, workerMode)
+    )
   }
   return processAst(ast, code, options, config.needsSourcefile, skipHashIfExists, workerMode)
 }

@@ -143,7 +143,10 @@ function makeFullCallGraph(analyzer: any): void {
 
 function interpretCallGraphFunctions(analyzer: any): void {
   analyzer.ainfo.callgraph = analyzer.ainfo.callgraph || new Graph()
-  if (analyzer.ainfo.callgraph && Object.keys(analyzer.topScope.context.funcs).length > 0) {
+  // Resolve the UUID-backed function table once. Both loops visit the same
+  // ordered snapshot, including any duplicate references to a closure.
+  const functions = Object.values<any>(analyzer.topScope.context.funcs)
+  if (functions.length || config.cFamilyRootExecutor) {
     const checkedFunctions = new Set<object>()
     for (const node of analyzer.ainfo.callgraph.nodes.values()) {
       // 从 UUID 还原 funcSymbol
@@ -155,7 +158,7 @@ function interpretCallGraphFunctions(analyzer: any): void {
       }
     }
     let totalCount = 0
-    Object.entries(analyzer.topScope.context.funcs).forEach(([key, funcSymbol]) => {
+    functions.forEach((funcSymbol) => {
       const funcSymbolAny = funcSymbol as any
       if (
         !checkedFunctions.has(funcSymbolAny) &&
@@ -169,8 +172,11 @@ function interpretCallGraphFunctions(analyzer: any): void {
     let already10Percent = false
     let already30Percent = false
     let already70Percent = false
+    const executor = analyzer.enablePerformanceLogging ? undefined : config.cFamilyRootExecutor
+    executor?.start(analyzer, totalCount, functions)
+    let ordinal = 0
     logger.info('makeAllCG-start')
-    Object.entries(analyzer.topScope.context.funcs).forEach(([key, funcSymbol]) => {
+    functions.forEach((funcSymbol) => {
       analyzedCount += 1
       if (analyzedCount > totalCount * 0.1 && !already10Percent) {
         logger.info('\tmakeAllCG-10%')
@@ -192,14 +198,17 @@ function interpretCallGraphFunctions(analyzer: any): void {
         funcSymbolAny2.ast.fdef.type === 'FunctionDefinition'
       ) {
         checkedFunctions.add(funcSymbolAny2)
-        analyzer.executeCall(
+        const run = () => analyzer.executeCall(
           funcSymbolAny2.ast.fdef,
           funcSymbolAny2,
           analyzer.initState(funcSymbolAny2.parent),
           funcSymbolAny2.parent
         )
+        if (executor) executor.execute(analyzer, funcSymbolAny2, ordinal++, run)
+        else run()
       }
     })
+    executor?.finish(analyzer)
     logger.info('\tmakeAllCG-100%')
   }
 }

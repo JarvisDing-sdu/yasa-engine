@@ -15,11 +15,12 @@ export function compilerSession(
   mode?: NativeMode,
   helper?: string,
   models: string[] = [],
-  graphOnly = false
+  graphOnly = false,
+  leanGraph = false
 ): NativeExtractorSession | undefined {
   if (mode === 'off') return
   if (mode !== undefined && mode !== 'auto' && mode !== 'required') throw new Error('Unknown nativeExtractor mode')
-  const session = new NativeExtractorSession(mode || 'auto', helper, models, true, undefined, graphOnly)
+  const session = new NativeExtractorSession(mode || 'auto', helper, models, true, undefined, graphOnly, leanGraph)
   if (mode || fs.existsSync(session.helper)) return session
 }
 

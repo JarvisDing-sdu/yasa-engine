@@ -514,13 +514,26 @@ function getNodeTrace(fdef: any, node: any) {
 function storeCode(sourcefile: string, code: string) {
   const codeCache = getSourceCodeCache()
   const fname = sourcefile ? sourcefile.toString() : `_f_${codeCache.size}`
-  const lines = (code as string).split(/\n/)
+  const lines = code.split('\n')
   codeCache.set(fname, lines)
   // 同时更新 analyzer.sourceCodeCache（如果存在）
   if (globalAnalyzer) {
     globalAnalyzer.sourceCodeCache = codeCache
   }
   return fname
+}
+
+/** The graph compiler needs expanded lines only while computing node hashes. */
+function withTemporaryCode<T>(file: string, code: string, process: () => T): T {
+  const cache = getSourceCodeCache()
+  const previous = cache.get(file)
+  cache.set(file, code.split('\n'))
+  try {
+    return process()
+  } finally {
+    if (previous !== undefined) cache.set(file, previous)
+    else cache.delete(file)
+  }
 }
 
 const TRACE_LINE_MAX_LEN = 200
@@ -632,6 +645,8 @@ function getCodeByLocation(loc: any) {
     if (lines) {
       const startIdx = startLine - 1
       const endIdx = endLine - 1
+      if (startIdx === endIdx && startIdx >= 0 && Number.isInteger(startIdx) && typeof lines[startIdx] === 'string')
+        return lines[startIdx]
       const targetLines = lines.slice(startIdx, endIdx + 1)
       if (targetLines.length === 0) return ''
       return targetLines.join('\n')
@@ -659,6 +674,7 @@ module.exports = {
   addSrcLineInfo,
   getNodeTrace,
   storeCode,
+  withTemporaryCode,
   formatTraces,
   formatSingleTrace,
   getCodeByLocation,

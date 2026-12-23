@@ -1,6 +1,32 @@
 # Experimental C/C++ build-profile scanning
 
-Use `--language c-cpp` for C, C++ and mixed targets. The compile command selects each unit's language. The same Clang frontend supplies `--dumpAST`, `--dumpAllAST` and the full call graph. Legacy single-language export flags remain available for reproducing older runs.
+Use `--language c` for a C profile, `--language cpp` for a C++ profile, or `--language c-cpp` for a mixed profile. The mixed form also accepts single-language profiles. The compile command selects each unit's language. The same Clang frontend supplies `--dumpAST`, `--dumpAllAST` and the full call graph. Legacy single-language export flags remain available for reproducing older runs.
+
+## Engine interface
+
+Run a full C graph from the Engine checkout with an empty or new report directory.
+
+```sh
+node --import tsx src/main.ts --language c \
+  --sourcePath /path/to/project \
+  --compileCommands /path/to/compile_commands.json \
+  --buildProfile /path/to/build-profile.json \
+  --report /path/to/graph \
+  --dumpAllCG --cgAlgo SUMMARY --workerCount 6 --backendWorkers 4
+```
+
+| Request | Behavior |
+| --- | --- |
+| `--dumpAllCG --cgAlgo DEFAULT` | Build the full graph with the existing Engine interpreter. Works for C, C++ and mixed profiles. |
+| `--dumpAllCG --cgAlgo SUMMARY` | Build a full graph from C UAST summaries. Selects lean graph-only mode automatically. Requires the native Clang helper. |
+| `--dumpCG --checkerIds callgraph` | Interpret from `main` and configured entry points. Use `--entrypointMode ONLY_CUSTOM` to restrict it to configured roots or `SELF_COLLECT` for `main`. |
+| `--dumpAST` or `--dumpAllAST` | Export the selected ASTs. A build profile is optional for exports. |
+
+Project scans use the Engine command parser and `initAnalyzer(dir, args)`. In the SDK, call `await analyzer.analyzeProject(dir)` to obtain `status` and `manifestPath`. The coordinator selects translation units, prepares the UASTs and binds symbols within each link domain. Each domain runs an isolated `CFamilyAnalyzer`. Its `preProcess` reads an ordered UAST stream through `Parser.parseProject`. The common callgraph checker dispatches the algorithm in `startAnalyze`. The Engine retains its usual interpretation and output phases. The coordinator leaves existing nonempty report directories intact.
+
+The standard `callgraph.json` exposes top-level `nodes` and `edges`. A single domain keeps the original Engine IDs. Multiple domains qualify the IDs and both edge endpoints with the profile/domain pair. For compatibility, `--language c-cpp` without `--cgAlgo` or `--dumpCG` retains the previous `domains[].graph` envelope. Select either representation explicitly with `--graphFormat standard` or `--graphFormat domains`. Both read the same internal graph cache. The project manifest records `cgAlgo` and `graphFormat`. The scan summary exposes `cgAlgorithm` and `totalTimeMs`.
+
+`--functionSummaries` remains an alias for `--cgAlgo SUMMARY`. The summary algorithm rejects C++ units, explicit entry points, entry-only graphs, additional checkers and `--cacheDir`. C/C++ profiles reject `--cgAlgo CHA`. For libraries without `main`, use a full graph or supply custom entry points for `--dumpCG`.
 
 ## Route B
 
@@ -163,9 +189,335 @@ node --import tsx src/main.ts --language c-cpp \
   --buildProfile /path/to/profile.json --callgraphOnly --dumpAllCG --report /path/to/graph
 ```
 
-The graph command accepts `--checkerIds callgraph` as an alternative to `--callgraphOnly`. Both invoke the common symbolic call-graph checker. A single `CFamilyAnalyzer` instance owns each link domain. It records direct calls, function-pointer assignments, callback registrations and candidate targets. No standalone graph is built from the compiler's direct references. Public project graph commands using the historical `--language c` or `--language cpp` show the migration command.
+The graph command accepts `--checkerIds callgraph` as an alternative to `--callgraphOnly`. Both invoke the common callgraph checker. One primary `CFamilyAnalyzer` owns the ordered graph in each link domain. It records direct calls, function-pointer assignments, callback registrations and candidate targets. No standalone graph is built from the compiler's direct references. Single-language project graph commands also require both build inputs.
 
-The public language is `c-cpp` for all three workloads. The isolated worker in `src/interface/c-family-analysis-worker.ts` uses the internal `cpp` runtime and explicitly selects `CFamilyAnalyzer`. This worker reads already converted UASTs. It takes each unit's language from its selected compile command and does not start a second source parser. Use `--callgraphOnly` or `--checkerIds callgraph` for graph-only timing. Adding just `--dumpAllCG` to a normal scan also runs the configured analysis.
+#### Optional parallel graph backend
+
+For graph-only analysis, add `--workerCount 6 --backendWorkers 4` to the graph
+command above. The first flag limits compilation tasks. The second limits
+the number of concurrent backend workers and defaults to one. With multiple
+domains each worker takes one domain. Keep the original build profile.
+
+For one all-C link domain, `--leanGraph --callgraphOnly --backendWorkers 4`
+uses the primary interpreter and up to three additional Node worker threads
+(subject to available CPU parallelism). This requires Clang and no explicit
+entrypoint rules. All threads run the Engine's symbolic interpreter. The
+primary reads each UAST once and processes roots in profile order. Before
+installing parent links it forwards eligible function bodies and ordered C
+type declarations to the other threads. Each thread receives declarations
+for its own direct callees. The primary handles empty bodies and retains
+all executable code for fallback. This projection is private to the reader.
+The UAST files on disk still contain the original declarations. With fewer
+units than workers each thread loads the same units and interprets a
+different range of function roots.
+
+Only local computations and eligible direct calls run on other threads.
+The primary verifies the callee binding and prior graph visibility before
+merging each root. It interprets the root locally if a dependency is missing,
+a pointer output matters, or a worker fails. Globals, indirect calls and
+callbacks stay on the primary. The extra heaps, module scans and merging
+can cost more than the parallel work saves. Use `--backendWorkers 1` for
+a serial reference.
+
+With a limit above one, the native Clang compiler pool can deliver completed
+UAST files while subsequent units are being converted. The analyzer waits
+for each file in profile order. Failed units keep their diagnostics and are
+skipped. Rules that resolve explicit entrypoints after conversion, domains
+with fewer than two prepared units, and runs without the compiler pool
+use the existing batch handoff. Independent domains can still overlap.
+Each active analyzer has its own heap. Reduce the limit on memory-constrained
+machines.
+
+Check `analysis-manifest.json` under `backend` for `workerLimit`, `peakWorkers`
+and `pipelinedDomains`. For function parallelism, inspect each domain's
+`functionWorkers`. Worker 0 is the primary in the domain process. `executed`
+counts root attempts, `committed` counts accepted roots, and `instructions`
+counts accepted interpretation events. A trivial leaf may have none. The
+`calls` field on auxiliary threads counts accepted call expressions.
+`interpretMs` sums time inside root execution and `waitMs` measures waiting
+for peer readiness or results. `peakWorkers` uses overlapping execution
+intervals of workers with accepted results. Compare `domainWallMs` in `phase-timings.json` to time
+the domain stage including conversion, analysis and collection. The other
+stage counters accumulate durations across domains and may overlap. Use
+fresh report directories and measure process start to exit for total latency.
+The stored `argv.json` uses the completed request and can be replayed without
+a readiness pipe while the unit files are retained.
+
+#### Experimental C function summaries
+
+Use `--dumpAllCG --cgAlgo SUMMARY` for a C-only profile. To compare the original interpreter on the same lean UAST pipeline, use `--dumpAllCG --cgAlgo DEFAULT --leanGraph`. Keep both worker counts and the build inputs fixed.
+
+The Engine reads the bound UAST, summarizes definitions and initializers,
+and collects assignments, calls and returns. Within a link domain a worklist
+propagates function addresses through parameters, return values, globals and
+typed fields. Discovering an indirect target connects its arguments and return
+slot, including values that arrived earlier. The common callgraph checker
+emits the graph using the original call sites. Targets without project
+definitions and unresolved calls must be excluded from internal edge counts.
+
+The local CFG preserves statement order, branches and joins. A simple
+return such as `return callback` is represented as a dependency on a formal
+parameter. Each caller substitutes its own arguments. This also works across
+forwarding calls. Cycles and unsupported expressions retain the shared
+fixed-point constraints.
+
+A field location consists of a declaration or global identity, an optional
+array index and a member path. Writes through formals are instantiated with
+the receiver and value from the same call. A read with an unknown index sees
+all tracked elements, and a write with an unknown index may affect each
+element.
+
+For a chain such as `view->channel->ops.run`, the solver first locates
+the `channel` field of this view, then follows its possible pointees before
+appending `.ops.run`. The index includes aggregate initializers and stores
+from the whole link domain. A helper that returns a pointer field is
+instantiated using the actual arguments at the call site. The same binding
+is used for the destination and the value of an indirect store. Indexes
+are built on demand. Cyclic dependencies, unknown stores, a pointer member
+whose address is taken, and unsupported array receivers prevent use of a
+partial index. A known whole-record store also invalidates the affected
+receiver type. This is a bounded analysis and some identifiers can still
+be merged across calls.
+
+For an automatic record, the CFG can keep the most recent explicit callback
+or object address and capture it at a read, including a copy by value.
+An explicit null assignment contributes no callback at a branch join.
+An unknown assignment discards the local snapshot. A private pointer
+initialized to that record's address can access the same binding. Passing
+the pointer on, entering a loop header, or joining a branch with an unknown
+definition drops the refinement. Other stores still accumulate possible
+targets. A repeated branch on an unchanged int parameter can select one
+of two known callback addresses. Small integer guards support simple local
+arithmetic, comparisons and masks.
+
+Within a closed link domain the analyzer can relate a record's tag to an
+immutable dispatch table. The two fields must have a unique paired assignment
+from formals and all known calls to the initializer must supply constant tags
+and known table addresses. Narrowing requires an equality at the call or the
+normal exit of a guarded search loop followed by a non-null check, and the
+tables must account for the full candidate set. Unknown tags or additional
+field writers keep the original candidates. This assumes all relevant writes
+are visible in the selected C units. Bytewise writes and unmodeled external
+mutation can invalidate that assumption.
+
+The analyzer also checks whether a global pointer to a constant table
+can ever leave its initial value. For example, assume `p` starts at
+`&a` and every write changing it follows an entry guard
+`if (p != &b) return;`. When `a` and `b` are distinct immutable tables,
+no such write can be the first change. Taking the address of `p` or
+adding an unguarded write of another value disables this refinement.
+Forwarding through a member additionally requires a unique table source
+and no other usable table of that type in the closed domain.
+
+Unknown aliases and excessive expansion fall back to the field index.
+Distinct runtime instances of one declaration can still share a location.
+The model tracks callback propagation only.
+
+After the ordinary fixed point, an indirect call through a guarded callback
+on the current frame can use a more precise set of targets. The reader and
+writer must load the frame through the same typed field, use the same bit
+test and agree on the transition from an active state back to idle. The
+solver checks the callback arguments at every observed registration. An
+explicit null registration can rule out even a single stale target. In
+that case the graph keeps the unresolved call site. An unknown argument
+leaves the existing set intact. Reads through other frames are unaffected.
+
+The model recognizes adjacent registration and dispatch, and a protected
+transfer that uses setjmp and longjmp. It assumes a closed set of typed
+registrations, representable state codes and no unobserved changes to the
+current frame during a transfer. Intervening effects, unrecognized guards
+and escaped registration functions can prevent refinement. The model does
+not reconstruct the entire suspended stack or prove arbitrary C aliases.
+
+For remaining calls with multiple candidates, the analyzer checks for a
+callback invoked through a successor node in an ordered list. In a pointer-to-pointer insertion loop
+the final comparison constrains the successor and the last successful
+comparison constrains the predecessor. The resulting relation is non-strict
+in either direction. Two neighboring nodes can use the same method.
+
+The analyzer pairs the constructor's immutable method table with the range
+of integer tags supplied at its call sites. A method shared between tables
+gets the union of their possible ranges. A dynamic table argument contributes
+to any table that might have escaped. For ascending order, a candidate is
+excluded only if its maximum rank is below the current handler's minimum.
+The rule also accepts descending order and one layer of direct forwarding.
+It requires the same receiver at all observed invocations of that method,
+a private insertion cursor and a newly allocated node. As elsewhere, this
+assumes a closed set of typed writes in the analyzed units. An allocator
+hook initialized from `calloc` is assumed to preserve its allocation
+contract when replaced by a supplied allocator. Bit-field tags, other
+link mutations, unknown receiver bindings and incomplete ranges cannot
+justify removing targets. Projects with opaque object mutations, unobserved
+constructors or incompatible allocator hooks can violate these assumptions.
+
+Remaining queries enter bounded symbolic replay. The interpreter uses the same bound C UAST
+and control-flow builder. It follows predecessors of the requested call,
+keeps paths separate at joins, and binds known helper arguments to a new
+frame while sharing the caller's memory. Equality predicates refer to the
+original integer input, so assigning a different value does not carry its
+old guard forward. For internal functions with no observed address escape,
+the interpreter can also replay the direct caller prefixes to recover the
+incoming state. Every caller must be accounted for.
+
+A replay uses at most 512 evaluation steps, three nested helper activations
+and eight direct caller contexts. Local replay and the retry from the
+callers have separate step budgets. Unsupported effects, unknown targets,
+loops in the prefix and exhausted budgets keep the original candidates.
+An empty result from symbolic replay is inconclusive. Only a complete, nonempty strict subset
+can replace a dispatch constraint. The solver then runs once more so a
+discarded target does not keep contributing arguments and return values.
+No second pass is needed when all candidates stay the same. This interpreter
+does not reconstruct a suspended stack across a nonlocal jump.
+
+In the manifest, `domains[].functionSummaries.replay` counts ambiguous
+sites, queries retried from callers, refined sites, removed candidates,
+unchanged results and fallback reasons. `ordered` counts the subset of refined
+sites resolved using ordered lists. `handoffs` counts current-frame refinements,
+including `emptyHandoffs` with no internal target. A single-target handoff
+contributes to `refined` but not to `ambiguous`. `ms` includes all refinements.
+`initialSolveMs` measures the first fixed point. `rerun` indicates a second
+solve. The enclosing `solveMs` includes lookup, replay and any second solve.
+The removed-candidate count excludes downstream effects of the second pass.
+
+For this mode the compiler keeps ordered fields grouped by their owning
+C record, including nested passive layouts. Declarations with initializers
+or executable children stay on the ordinary path. Within each link domain
+a compiler worker can omit duplicate passive tags and typedefs when an
+earlier unit on that worker already emitted the declaration successfully.
+The ordered Engine reader handles duplicates across workers. Consequently
+each private UAST file is part of a domain and must be replayed in the
+original profile order. The standalone AST export is unaffected.
+`uastConversionUnitTotals.repeatedLayouts` counts declarations omitted
+before hashing and writing the private UAST.
+
+The Engine still predeclares functions before processing global initializers.
+When a C definition matches its module's unique predeclared UAST node, the
+definition pass reuses that closure and clears its pending flag. Conditional
+definitions, different nodes sharing a name, and nested functions keep the
+normal registration logic. The type and callback indexes still see the
+entire module in profile order.
+
+In private C summary UASTs, the compiler keeps the parent hash chain
+for call sites, member accesses and declarations. It omits hashes from
+unreferenced subtrees and drops intermediate source ranges inside function
+bodies and signature types. Function definitions, call sites and file-scope
+initializers keep their ranges. The Engine restores module file names and
+parent pointers while indexing calls and tables in breadth-first order.
+The reader visits a declaration after restoring its direct children so
+local table identifiers can be distinguished by compilation unit.
+
+For one domain, `--backendWorkers` limits parallel summary extraction, including
+the primary thread. Propagation and graph emission run on the primary. Threads
+incur startup and UAST decoding costs. Test both one and four workers.
+Inspect `domains[].functionSummaries` in `analysis-manifest.json` for per-thread
+function counts, peak overlapping extraction batches, call sites, unresolved
+calls, propagated facts and solve/emit timings. Extraction overlaps module
+loading. Measure start to exit for the full cost.
+
+This approximation merges callers at shared formals and return slots. Mutable
+fields can merge separate objects of the same type. General pointer arithmetic,
+writes through pointer parameters and path conditions are only partly modeled.
+Check extra and missing targets against labelled sites before adopting it.
+The mode is intended for graph-only experiments.
+
+#### Stream native graph data
+
+Add `--leanGraph` to a Clang `--callgraphOnly` or `--checkerIds callgraph`
+command after rebuilding the native extractor. The flag is optional and
+can be combined with `--backendWorkers` and `--cacheDir`. A compatible
+resident helper sends the tree, declaration metadata and constants over
+its existing pipe. The compiler still converts the tree to UAST, binds
+cross-unit symbols and sends the result to `CFamilyAnalyzer`. The link
+index omits references to automatic locals, parameters and enumerators.
+Their expressions remain in the tree for conversion and callback analysis.
+Each payload is checked against the sizes and SHA-256
+digests in `native/manifest.json` before conversion. Older helpers and
+one-shot invocations keep the usual file handoff.
+
+For streamed C inputs, a paired driver supporting `--snapshot-version`
+can expand macros and collect dependencies in one `-E -MD` request.
+It hashes the compiler's input buffers and reports the digests over the
+same pipe. The caller checks them against the dependency file and reads
+the files again after expansion and after declaration analysis. When the
+input snapshot is complete, the first check overlaps Clang parsing the
+frozen preprocessed input. Both checks must pass. Missing
+coverage triggers a new `-M` and a fresh expansion. Conflicting digests
+fail the unit. C++, older drivers and ordinary AST dumps keep both passes.
+Check `singlePassUnits`, `snapshotReplayUnits` and `residentDriverJobs` in
+`precompileUnitTotals` to distinguish these cases. Rebuild both native
+executables when upgrading an existing installation.
+
+For each streamed unit, `selection-map.json` contains only the line ranges
+needed to select declarations. The complete source map stays in memory.
+The report omits `source-map.json`, `prepared.json`, `declarations.json`
+and the three native JSON payload files. It retains the UAST and project
+text for backend replay. Leave the flag off to inspect all intermediate
+files. Cache hits may skip unit generation entirely.
+
+Check `precompileUnitTotals.streamedGraphUnits` and `streamedGraphBytes`
+in `phase-timings.json` for the number of streamed units and the total
+payload bytes. Compare cold runs with fresh reports and no `--cacheDir`.
+
+The compiler pool keeps its existing memory budget. When a pending UAST
+exceeds that budget, the compiler serializes it to `unbound-uast.v8`
+until the domain symbol index is ready. For streamed C units, redundant
+paths and unused expression metadata are omitted from that temporary
+file. Conversion and symbol indexing share the same byte coordinates.
+The parser restores generated
+paths before hashing. Fully resolved top-level C enums and simple record
+layouts also skip construction of nodes the graph would discard.
+
+In the private C stream, Clang sends each eligible top-level enumerator's
+name and declaration ID, plus the folded value for explicit initializers.
+The extractor checks every value, including implicit successors, before
+shortening any member. Wide values, casts it cannot verify, attributes
+and local enums keep their initializer trees. Type declarations can use
+byte offsets and token lengths in place of repeated include stacks.
+The converter resolves those positions using the original source map.
+These changes leave C++ and the full AST export unchanged.
+
+Check `inMemoryUastUnits`, `spilledUastUnits` and `spilledUastBytes` in
+`precompileUnitTotals`. A missing counter means zero. Temporary files
+are removed after binding, so the final report size excludes these writes.
+Memory availability can change the number of spills between runs.
+
+In lean mode the instruction summary uses compact keys for the instruction
+type, source file and four coordinates. Large coordinates use the full
+text key. Detailed performance logs always keep readable file paths.
+
+The engine now builds for ES2022 to keep native private fields on Node 18
+and newer. Across analysis modes, each Unit keeps its symbol identity in
+a private field. Proxies and prototype-based clones use a separate weak
+map so that registering a copy cannot reuse the original object's token.
+
+#### Optional local call graph cache
+
+Add `--cacheDir /path/to/local-cache` to the Clang graph command. Reuse the
+cache directory across runs and give each run a fresh, separate `--report`
+directory. The cache is opt-in and works with native extraction on macOS or
+Linux, graph-only runs and rules without explicit entrypoints. Keep the cache
+private. It contains project text, compiler contexts, generated UASTs and
+graph data. Old objects are retained. Delete the cache directory between
+runs to reclaim space.
+
+The first run writes a snapshot after validating the scan inputs. Later runs
+check the engine, native executables, build contexts, configuration and
+dependency contents. They repeat Clang preprocessing to detect changed
+include resolution and macro expansion. An unchanged scan reuses the graph
+and emits the top-level reports without recreating per-unit files or domain
+worker logs. For a partial hit, the compiler pool restores the matching
+UASTs and local indexes, then merges symbols and rebuilds domain graphs.
+A changed set of function definitions additionally invalidates reused units
+in that link domain. Omit the flag when you need all intermediate files or
+worker replay. Generated call-site hashes in cache mode use unit identities
+so they remain stable when the report directory changes.
+
+Read `cache` in `analysis-manifest.json` or `scan_summary.json` for
+`graphHit`, `unitHits`, `unitMisses`, `validationMs` and `stored`. A hit
+retains the original unit diagnostics and partial status. Compare end-to-end
+process time including validation, report output and cold cache writes.
+
+The public language can be `c`, `cpp`, or `c-cpp` with a matching profile. The isolated worker in `src/interface/c-family-analysis-worker.ts` uses the internal `cpp` runtime and explicitly selects `CFamilyAnalyzer`. This worker reads already converted UASTs. It takes each unit's language from its selected compile command and does not start a second source parser. Use `--callgraphOnly` or `--checkerIds callgraph` for graph-only timing. The legacy `--language c-cpp --dumpAllCG` command without an algorithm or checker selection continues to run the configured analysis as well.
 
 The graph includes candidates from function-pointer parameters, forwarded
 callbacks, and typed callback fields. Supported C++ patterns include local
